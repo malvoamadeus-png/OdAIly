@@ -6,6 +6,67 @@ import os
 import pytest
 
 
+def test_postgres_live_posts_are_fresh_at_collection_and_at_every_claim(postgres_runtime, investment_schema):
+    from datetime import UTC, datetime, timedelta
+
+    from packages.common.pg_native import connect_postgres
+    from packages.hottopic.postgres_repository import HotTopicPostgresRepository
+    from packages.investment_leads import analysis
+    from packages.investment_leads.postgres_repository import InvestmentLeadPostgresRepository
+
+    repository = InvestmentLeadPostgresRepository(schema=investment_schema, settings=postgres_runtime)
+    now = datetime(2026, 11, 29, 4, tzinfo=UTC)
+    cutover = now - timedelta(minutes=45)
+    repository.initialize(capture_started_at=cutover)
+
+    def post(post_id, timestamp, *, relation="original", role="source_post"):
+        return {
+            "material_id": post_id, "created_at_iso": timestamp.isoformat(), "activity_at": now.isoformat(),
+            "activity_time_complete": True, "role": role, "relation": relation, "text": post_id,
+        }
+
+    with connect_postgres(schema=investment_schema, application_name="investment-freshness-test", settings=postgres_runtime) as conn:
+        with conn.transaction():
+            conn.execute("INSERT INTO hottopic_accounts VALUES('alice','followed',true)")
+            def persist(*materials, freshness_at=None):
+                return HotTopicPostgresRepository._persist_investment_materials(
+                    conn, account_lower="alice", materials=list(materials), observed_at=now, capture_started_at=cutover,
+                    account_created_at=cutover - timedelta(days=1), enabled_at=cutover - timedelta(days=1),
+                    freshness_at=freshness_at,
+                )
+
+            assert persist(post("before-cutover", cutover - timedelta(seconds=1))) == 0
+            assert persist(post("old-repost", now - timedelta(hours=2), relation="repost")) == 0
+            assert persist(post("spooled", cutover), freshness_at=now + timedelta(minutes=16)) == 0
+            assert persist(post("valid", cutover), post("old-quote", cutover - timedelta(seconds=1), role="quoted_post")) == 1
+            conn.execute("UPDATE investment_lead_tasks SET prompt_version=%s", (analysis.SCAN_PROMPT_VERSION + "_old",))
+            assert persist(post("valid", cutover)) == 0
+            conn.execute(
+                "INSERT INTO investment_lead_events(material_id,content_hash,classification,actual_model,prompt_version,created_at) "
+                "SELECT material_id,content_hash,'driver_candidate','test','scan-test',%s FROM investment_lead_materials",
+                (now,),
+            )
+            for stage in ("derive", "supplement", "playbook"):
+                conn.execute(
+                    "INSERT INTO investment_lead_tasks(material_id,content_hash,stage,prompt_version,status,created_at,updated_at) "
+                    "SELECT material_id,content_hash,%s,'test','pending',%s,%s FROM investment_lead_materials",
+                    (stage, now, now),
+                )
+
+    aged_out = cutover + timedelta(hours=1, seconds=1)
+    claim_options = {"now": aged_out, "lease": timedelta(minutes=5), "max_attempts": 3}
+    assert repository.claim_scan_batch(**claim_options, limit=10) == []
+    assert repository.claim_derive_batch(**claim_options, limit=10) == []
+    assert repository.claim_playbook_batch(**claim_options, limit=10) == []
+    assert repository.claim_supplement(**claim_options) is None
+    claim_options["now"] = aged_out - timedelta(seconds=1)
+    assert repository.claim_playbook_batch(**claim_options, limit=10)[0]["material_id"] == "valid"
+    repository.expire_old_post_tasks(now=aged_out)
+    with connect_postgres(schema=investment_schema, application_name="investment-freshness-test", settings=postgres_runtime) as conn:
+        assert conn.execute("SELECT count(*) AS n FROM investment_lead_materials").fetchone()["n"] == 1
+        assert conn.execute("SELECT count(*) AS n FROM investment_lead_tasks WHERE status='expired'").fetchone()["n"] == 3
+
+
 @pytest.fixture
 def postgres_runtime():
     dsn = os.getenv("ODAILY_TEST_POSTGRES_DSN")
@@ -144,13 +205,14 @@ def test_scan_claim_uses_lease_and_skip_locked(postgres_runtime, investment_sche
     now = datetime.now(UTC)
     with connect_postgres(schema=investment_schema, application_name="odaily-investment-claim-test", settings=postgres_runtime) as conn:
         with conn.transaction():
+            conn.execute("INSERT INTO investment_leads_meta VALUES('global',%s)", (now,))
             conn.execute("INSERT INTO hottopic_accounts(screen_name_lower,status,investment_leads_enabled) VALUES('alice','followed',true)")
             for index in range(2):
                 material_id, content_hash = f"material:{index}", f"hash:{index}"
                 conn.execute(
-                    "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at) "
-                    "VALUES(%s,%s,'original',%s,%s,%s)",
-                    (material_id, content_hash, Jsonb({"body": str(index)}), now, now),
+                    "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at,posted_at) "
+                    "VALUES(%s,%s,'original',%s,%s,%s,%s)",
+                    (material_id, content_hash, Jsonb({"body": str(index)}), now, now, now),
                 )
                 conn.execute(
                     "INSERT INTO investment_lead_observations(material_id,content_hash,screen_name_lower,relation,first_observed_at,last_observed_at) "
@@ -212,9 +274,9 @@ def test_postgres_service_processes_scan_and_records_usage(postgres_runtime, inv
             conn.execute("INSERT INTO investment_leads_meta(singleton_key,capture_started_at) VALUES('global',%s)", (now,))
             conn.execute("INSERT INTO hottopic_accounts(screen_name_lower,status,investment_leads_enabled) VALUES('alice','followed',true)")
             conn.execute(
-                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at) "
-                "VALUES('material:service','hash:service','original',%s,%s,%s)",
-                (Jsonb({"material_id": "material:service", "text": "A company announced a concrete supply agreement."}), now, now),
+                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at,posted_at) "
+                "VALUES('material:service','hash:service','original',%s,%s,%s,%s)",
+                (Jsonb({"material_id": "material:service", "text": "A company announced a concrete supply agreement."}), now, now, now),
             )
             conn.execute(
                 "INSERT INTO investment_lead_observations(material_id,content_hash,screen_name_lower,relation,first_observed_at,last_observed_at) "
@@ -258,11 +320,12 @@ def test_postgres_supplement_save_checks_lease_and_requeues_scan(postgres_runtim
     now = datetime.now(UTC)
     with connect_postgres(schema=investment_schema, application_name="odaily-investment-supplement-test", settings=postgres_runtime) as conn:
         with conn.transaction():
+            conn.execute("INSERT INTO investment_leads_meta VALUES('global',%s)", (now,))
             conn.execute("INSERT INTO hottopic_accounts(screen_name_lower,status,investment_leads_enabled) VALUES('alice','followed',true)")
             conn.execute(
-                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at) "
-                "VALUES('material:supplement','hash:supplement','original',%s,%s,%s)",
-                (Jsonb({"text": "Post body", "links": ["https://example.com"]}), now, now),
+                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at,posted_at) "
+                "VALUES('material:supplement','hash:supplement','original',%s,%s,%s,%s)",
+                (Jsonb({"text": "Post body", "links": ["https://example.com"]}), now, now, now),
             )
             conn.execute(
                 "INSERT INTO investment_lead_observations(material_id,content_hash,screen_name_lower,relation,first_observed_at,last_observed_at) "
@@ -275,12 +338,12 @@ def test_postgres_supplement_save_checks_lease_and_requeues_scan(postgres_runtim
             )
 
     repository = InvestmentLeadPostgresRepository(schema=investment_schema, settings=postgres_runtime)
-    job = repository.claim_supplement(now=now, lease=timedelta(minutes=60), max_attempts=3)
+    job = repository.claim_supplement(now=now, lease=timedelta(minutes=1), max_attempts=3)
     assert job is not None
     material = {**job["payload_json"], "supplement_attempted": True, "supplement_materials": [{"url": "https://example.com", "text": "Evidence"}]}
-    expired_at = now + timedelta(minutes=61)
+    expired_at = now + timedelta(minutes=2)
     assert not repository.save_supplement_result(job=job, material=material, now=expired_at, usage_calls=1)
-    repository.reclaim_stale(now=expired_at, lease=timedelta(minutes=60), max_attempts=3)
+    repository.reclaim_stale(now=expired_at, lease=timedelta(minutes=1), max_attempts=3)
     reclaimed = repository.claim_supplement(now=expired_at, lease=timedelta(minutes=60), max_attempts=3)
     assert reclaimed is not None and reclaimed["attempts"] == 2
     material = {**reclaimed["payload_json"], "supplement_attempted": True, "supplement_materials": [{"url": "https://example.com", "text": "Evidence"}]}
@@ -347,10 +410,11 @@ def test_scan_claim_waits_for_young_partial_batch(postgres_runtime, investment_s
     now = datetime.now(UTC)
     with connect_postgres(schema=investment_schema, application_name="odaily-investment-batch-wait-test", settings=postgres_runtime) as conn:
         with conn.transaction():
+            conn.execute("INSERT INTO investment_leads_meta VALUES('global',%s)", (now,))
             conn.execute("INSERT INTO hottopic_accounts(screen_name_lower,status,investment_leads_enabled) VALUES('alice','followed',true)")
             conn.execute(
-                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at) "
-                "VALUES('material:young','hash:young','original',%s,%s,%s)", (Jsonb({"text": "body"}), now, now),
+                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at,posted_at) "
+                "VALUES('material:young','hash:young','original',%s,%s,%s,%s)", (Jsonb({"text": "body"}), now, now, now),
             )
             conn.execute(
                 "INSERT INTO investment_lead_observations(material_id,content_hash,screen_name_lower,relation,first_observed_at,last_observed_at) "
@@ -382,10 +446,11 @@ def test_stale_scan_owner_cannot_overwrite_reclaimed_lease(postgres_runtime, inv
     now = datetime.now(UTC)
     with connect_postgres(schema=investment_schema, application_name="odaily-investment-stale-lease-test", settings=postgres_runtime) as conn:
         with conn.transaction():
+            conn.execute("INSERT INTO investment_leads_meta VALUES('global',%s)", (now,))
             conn.execute("INSERT INTO hottopic_accounts(screen_name_lower,status,investment_leads_enabled) VALUES('alice','followed',true)")
             conn.execute(
-                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at) "
-                "VALUES('material:stale','hash:stale','original',%s,%s,%s)", (Jsonb({"text": "Evidence"}), now, now),
+                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at,posted_at) "
+                "VALUES('material:stale','hash:stale','original',%s,%s,%s,%s)", (Jsonb({"text": "Evidence"}), now, now, now),
             )
             conn.execute(
                 "INSERT INTO investment_lead_observations(material_id,content_hash,screen_name_lower,relation,first_observed_at,last_observed_at) "
@@ -430,10 +495,11 @@ def test_scan_result_is_ignored_if_source_account_is_disabled(postgres_runtime, 
     now = datetime.now(UTC)
     with connect_postgres(schema=investment_schema, application_name="odaily-investment-source-race-test", settings=postgres_runtime) as conn:
         with conn.transaction():
+            conn.execute("INSERT INTO investment_leads_meta VALUES('global',%s)", (now,))
             conn.execute("INSERT INTO hottopic_accounts(screen_name_lower,status,investment_leads_enabled) VALUES('alice','followed',true)")
             conn.execute(
-                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at) "
-                "VALUES('material:disabled','hash:disabled','original',%s,%s,%s)", (Jsonb({"text": "Evidence"}), now, now),
+                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at,posted_at) "
+                "VALUES('material:disabled','hash:disabled','original',%s,%s,%s,%s)", (Jsonb({"text": "Evidence"}), now, now, now),
             )
             conn.execute(
                 "INSERT INTO investment_lead_observations(material_id,content_hash,screen_name_lower,relation,first_observed_at,last_observed_at) "
@@ -479,9 +545,9 @@ def test_postgres_service_derives_lead_and_enriches_asset_identity(postgres_runt
             conn.execute("INSERT INTO investment_leads_meta(singleton_key,capture_started_at) VALUES('global',%s)", (now,))
             conn.execute("INSERT INTO hottopic_accounts(screen_name_lower,status,investment_leads_enabled) VALUES('alice','followed',true)")
             conn.execute(
-                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at) "
-                "VALUES('material:derive','hash:derive','original',%s,%s,%s)",
-                (Jsonb({"material_id": "material:derive", "text": "Acme announced a binding supply agreement."}), now, now),
+                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at,posted_at) "
+                "VALUES('material:derive','hash:derive','original',%s,%s,%s,%s)",
+                (Jsonb({"material_id": "material:derive", "text": "Acme announced a binding supply agreement."}), now, now, now),
             )
             conn.execute(
                 "INSERT INTO investment_lead_observations(material_id,content_hash,screen_name_lower,relation,first_observed_at,last_observed_at) "
@@ -555,9 +621,9 @@ def test_postgres_service_releases_checkout_during_supplement_fetch(postgres_run
             conn.execute("INSERT INTO investment_leads_meta(singleton_key,capture_started_at) VALUES('global',%s)", (now,))
             conn.execute("INSERT INTO hottopic_accounts(screen_name_lower,status,investment_leads_enabled) VALUES('alice','followed',true)")
             conn.execute(
-                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at) "
-                "VALUES('material:fetch','hash:fetch','original',%s,%s,%s)",
-                (Jsonb({"material_id": "material:fetch", "text": "A post with a source link.", "links": ["https://example.com/source"]}), now, now),
+                "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at,posted_at) "
+                "VALUES('material:fetch','hash:fetch','original',%s,%s,%s,%s)",
+                (Jsonb({"material_id": "material:fetch", "text": "A post with a source link.", "links": ["https://example.com/source"]}), now, now, now),
             )
             conn.execute(
                 "INSERT INTO investment_lead_observations(material_id,content_hash,screen_name_lower,relation,first_observed_at,last_observed_at) "

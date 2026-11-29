@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from packages.common.pg_native import connect_postgres
 from packages.common.storage import PostgresSettings
+from packages.investment_leads.freshness import fresh_capture_materials
 
 
 class HotTopicAggregationUnitOfWork:
@@ -1988,6 +1989,7 @@ class HotTopicPostgresRepository:
                             connection, account_lower=account_lower, materials=post["investment_materials"],
                             observed_at=now_value, capture_started_at=current["capture_started_at"],
                             account_created_at=current["created_at"], enabled_at=current["investment_leads_enabled_at"],
+                            freshness_at=datetime.now(UTC) if spool_id else None,
                         )
                     if created_at < deployment_value:
                         continue
@@ -2235,13 +2237,14 @@ class HotTopicPostgresRepository:
     def _persist_investment_materials(
         connection: Any, *, account_lower: str, materials: list[dict[str, Any]], observed_at: datetime,
         capture_started_at: datetime, account_created_at: datetime, enabled_at: datetime | None,
+        freshness_at: datetime | None = None,
     ) -> int:
         if not enabled_at:
             return 0
-        enabled_time = _utc_datetime(enabled_at)
-        created_time = _utc_datetime(account_created_at)
-        cutoff = max(_utc_datetime(capture_started_at),
-                     enabled_time - timedelta(hours=24) if enabled_time == created_time else enabled_time)
+        materials = fresh_capture_materials(
+            materials, now=max(observed_at, freshness_at or observed_at), capture_started_at=capture_started_at,
+            account_created_at=account_created_at, enabled_at=enabled_at,
+        )
         related = [item for item in materials if item.get("role") != "source_post"]
         saved = 0
         for original in materials:
@@ -2251,15 +2254,6 @@ class HotTopicPostgresRepository:
             material_id = str(material.get("material_id") or "").strip()
             if not material_id:
                 continue
-            if material.get("role") == "source_post":
-                activity_at = ((material.get("activity_at") if material.get("activity_time_complete")
-                                else material.get("created_at_iso"))
-                               if material.get("relation") == "repost" else material.get("created_at_iso"))
-                try:
-                    if not activity_at or _utc_datetime(activity_at) < cutoff:
-                        continue
-                except (TypeError, ValueError):
-                    continue
             identity = {
                 "id": material.get("material_id"), "author": material.get("author_screen_name"),
                 "text": material.get("text"), "url": material.get("url"),
@@ -2308,8 +2302,10 @@ class HotTopicPostgresRepository:
 
                 cursor = connection.execute(
                     "INSERT INTO investment_lead_tasks(material_id,content_hash,stage,prompt_version,status,created_at,updated_at) "
-                    "VALUES(%s,%s,'scan',%s,'pending',%s,%s) ON CONFLICT DO NOTHING RETURNING id",
-                    (material_id, content_hash, SCAN_PROMPT_VERSION, observed_at, observed_at),
+                    "SELECT %s,%s,'scan',%s,'pending',%s,%s WHERE NOT EXISTS("
+                    "SELECT 1 FROM investment_lead_tasks WHERE material_id=%s AND content_hash=%s AND stage='scan') "
+                    "ON CONFLICT DO NOTHING RETURNING id",
+                    (material_id, content_hash, SCAN_PROMPT_VERSION, observed_at, observed_at, material_id, content_hash),
                 )
                 connection.execute(
                     "UPDATE investment_lead_tasks SET status='pending',attempts=0,next_attempt_at=NULL,lease_until=NULL,"

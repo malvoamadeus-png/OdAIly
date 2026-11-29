@@ -27,6 +27,7 @@ from .analysis import (
     ModelOutput,
     PlaybookOutput,
 )
+from .freshness import POST_MAX_AGE, fresh_capture_materials, is_recent_post, utc_timestamp
 from .postgres_repository import InvestmentLeadPostgresRepository
 from .schema import ensure_schema
 
@@ -38,6 +39,11 @@ MAINTENANCE_MAX_ROWS = 100
 MAINTENANCE_TRANSACTION_ROWS = 25
 MAINTENANCE_BUDGET_SECONDS = 0.05
 MAINTENANCE_CONTINUE_DELAY = timedelta(seconds=10)
+LIVE_POST_SQL = (
+    "AND julianday(m.posted_at)>=julianday(?) AND julianday(m.posted_at)<=julianday(?) "
+    "AND julianday(m.posted_at)>=(SELECT julianday(capture_started_at) "
+    "FROM investment_leads_meta WHERE singleton_key='global') "
+)
 # Legacy results stay in storage but are not presented as passing the new gate.
 VISIBLE_LEAD_SQL = (
     "EXISTS(SELECT 1 FROM investment_lead_revisions quality_revision "
@@ -88,6 +94,16 @@ def _decoded(value: Any, fallback: Any) -> Any:
         return json.loads(str(value))
     except (TypeError, json.JSONDecodeError):
         return fallback
+
+
+def _live_material(value: Any, now: datetime) -> dict[str, Any]:
+    material = dict(_decoded(value, {}))
+    if "related_materials" in material:
+        material["related_materials"] = [
+            item for item in material["related_materials"] or []
+            if isinstance(item, dict) and is_recent_post(item.get("created_at_iso"), now=now)
+        ]
+    return material
 
 
 def _text_hash(material: dict[str, Any]) -> str:
@@ -199,16 +215,16 @@ def persist_capture_materials(
     ).fetchone()
     if capture is None or not capture["investment_leads_enabled_at"]:
         return 0
-    try:
-        capture_cutoff = datetime.fromisoformat(str(capture["capture_started_at"]))
-        enabled_at = datetime.fromisoformat(str(capture["investment_leads_enabled_at"]))
-        created_at = datetime.fromisoformat(str(capture["created_at"]))
-        # A newly added account gets one bounded 24-hour warm start. Later
-        # re-enables begin exactly at the new switch time and do not replay.
-        account_cutoff = enabled_at - timedelta(hours=24) if enabled_at == created_at else enabled_at
-        eligible_from = max(capture_cutoff, account_cutoff)
-    except (TypeError, ValueError):
+    capture_started_at = utc_timestamp(capture["capture_started_at"])
+    enabled_at = utc_timestamp(capture["investment_leads_enabled_at"])
+    created_at = utc_timestamp(capture["created_at"])
+    observed_dt = utc_timestamp(observed_at)
+    if capture_started_at is None or enabled_at is None or created_at is None or observed_dt is None:
         return 0
+    materials = fresh_capture_materials(
+        materials, now=observed_dt, capture_started_at=capture_started_at,
+        account_created_at=created_at, enabled_at=enabled_at,
+    )
     related = [item for item in materials if item.get("role") != "source_post"]
     saved = 0
     for original in materials:
@@ -218,16 +234,6 @@ def persist_capture_materials(
         material_id = str(material.get("material_id") or "").strip()
         if not material_id:
             continue
-        if material.get("role") == "source_post":
-            activity_at = (
-                (material.get("activity_at") if material.get("activity_time_complete") else material.get("created_at_iso"))
-                if material.get("relation") == "repost" else material.get("created_at_iso")
-            )
-            try:
-                if not activity_at or datetime.fromisoformat(str(activity_at)) < eligible_from:
-                    continue
-            except ValueError:
-                continue
         content_hash = _text_hash(material)
         relation = str(material.get("relation") or "original")
         completeness = "incomplete" if not material.get("text") else "complete"
@@ -282,8 +288,9 @@ def persist_capture_materials(
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO investment_lead_tasks("
                 "material_id,content_hash,stage,prompt_version,status,created_at,updated_at"
-                ") VALUES(?,?, 'scan', ?, 'pending', ?, ?)",
-                (material_id, content_hash, SCAN_PROMPT_VERSION, observed_at, observed_at),
+                ") SELECT ?,?,'scan',?,'pending',?,? WHERE NOT EXISTS("
+                "SELECT 1 FROM investment_lead_tasks WHERE material_id=? AND content_hash=? AND stage='scan')",
+                (material_id, content_hash, SCAN_PROMPT_VERSION, observed_at, observed_at, material_id, content_hash),
             )
             connection.execute(
                 "UPDATE investment_lead_tasks SET status='pending',attempts=0,next_attempt_at=NULL,"
@@ -376,6 +383,7 @@ class InvestmentLeadService:
             now_dt = datetime.fromisoformat(now)
             self.postgres_repository.heartbeat(now=now_dt, model_error=self.analyzer_error)
             self.postgres_repository.reclaim_stale(now=now_dt, lease=LEASE, max_attempts=MAX_ATTEMPTS)
+            self.postgres_repository.expire_old_post_tasks(now=now_dt)
             self.postgres_repository.resume_budget_paused(now=now_dt)
             scanned = 0
             for _ in range(self.scan_rounds):
@@ -394,6 +402,7 @@ class InvestmentLeadService:
             }
         self._heartbeat(now)
         self._reclaim_stale(now)
+        self._expire_old_post_tasks(now)
         self._resume_budget_paused(now)
         scan_count = 0
         for _ in range(self.scan_rounds):
@@ -424,7 +433,7 @@ class InvestmentLeadService:
         for job in jobs:
             job["derive_prompt_version"] = DERIVE_PROMPT_VERSION
             job["playbook_prompt_version"] = PLAYBOOK_PROMPT_VERSION
-        without_text = [job for job in jobs if not _has_readable_material(_decoded(job["payload_json"], {}))]
+        without_text = [job for job in jobs if not _has_readable_material(_live_material(job["payload_json"], now_dt))]
         for job in without_text:
             saved = repository.save_scan_result(
                 job=job,
@@ -446,7 +455,7 @@ class InvestmentLeadService:
             return len(jobs) + len(without_text)
         materials = []
         for job in jobs:
-            material = _decoded(job["payload_json"], {})
+            material = _live_material(job["payload_json"], now_dt)
             material["content_hash"] = str(job["content_hash"])
             materials.append(material)
         try:
@@ -553,7 +562,7 @@ class InvestmentLeadService:
                 "classification": job["classification"], "subject": job["subject"], "action": job["action"],
                 "change_object": job["change_object"], "event_time": job["event_time"],
                 "impact_relations": _decoded(job["impact_relations_json"], []), "summary": job["summary"],
-                "reason": job["reason"], "material": _decoded(job["payload_json"], {}),
+                "reason": job["reason"], "material": _live_material(job["payload_json"], now_dt),
             }
             related_events = self._related_events_postgres(candidate, job)
             if candidate["classification"] == "composable" and not related_events:
@@ -641,7 +650,7 @@ class InvestmentLeadService:
                 "classification": job["classification"], "subject": job["subject"], "action": job["action"],
                 "change_object": job["change_object"], "event_time": job["event_time"],
                 "impact_relations": _decoded(job["impact_relations_json"], []), "summary": job["summary"],
-                "reason": job["reason"], "material": _decoded(job["payload_json"], {}),
+                "reason": job["reason"], "material": _live_material(job["payload_json"], now_dt),
             }
             dup_lead_id = _find_duplicate_playbook(candidate, recent_playbooks)
             if dup_lead_id:
@@ -703,10 +712,8 @@ class InvestmentLeadService:
         repository = self.postgres_repository
         assert repository is not None
         now = _now()
-        cutoff_7d = now - timedelta(days=7)
-        cutoff_30d = now - timedelta(days=30)
         rows = repository.related_event_candidates(
-            material_id=str(job["material_id"]), content_hash=str(job["content_hash"]), cutoff=cutoff_30d,
+            material_id=str(job["material_id"]), content_hash=str(job["content_hash"]), now=now,
         )
         current_terms = _terms(" ".join(str(candidate.get(key) or "") for key in
                                          ("subject", "action", "change_object", "summary", "impact_relations")))
@@ -722,13 +729,6 @@ class InvestmentLeadService:
             score = shared / max(1, len(current_terms | other_terms))
             same_subject = bool(candidate.get("subject") and
                                 str(candidate.get("subject")).casefold() == str(data.get("subject") or "").casefold())
-            activity_time = data.get("activity_at") if data.get("activity_time_complete") else data.get("posted_at")
-            activity_time = activity_time or data.get("posted_at") or data.get("created_at")
-            activity_dt = activity_time if isinstance(activity_time, datetime) else datetime.fromisoformat(str(activity_time))
-            if activity_dt < cutoff_7d and not same_subject:
-                continue
-            if activity_dt < cutoff_30d:
-                continue
             if same_subject or shared >= 2 or (not current_terms and len(selected) < 5):
                 material = _decoded(data["payload_json"], {})
                 selected.append((2.0 if same_subject else score, {
@@ -818,6 +818,19 @@ class InvestmentLeadService:
                 (now, MAX_ATTEMPTS, now, cutoff),
             )
 
+    def _expire_old_post_tasks(self, now: str) -> None:
+        cutoff = _iso(datetime.fromisoformat(now) - POST_MAX_AGE)
+        with self.db:
+            self.db.execute(
+                "UPDATE investment_lead_tasks AS t SET status='expired',lease_until=NULL,next_attempt_at=NULL,"
+                "last_error='原帖发布时间超出分析窗口',completed_at=?,updated_at=? "
+                "WHERE t.status IN ('pending','failed','budget_paused','needs_material') AND EXISTS("
+                "SELECT 1 FROM investment_lead_materials m WHERE m.material_id=t.material_id AND m.content_hash=t.content_hash "
+                "AND (julianday(m.posted_at) IS NULL OR julianday(m.posted_at)<julianday(?) "
+                "OR julianday(m.posted_at)<(SELECT julianday(capture_started_at) FROM investment_leads_meta WHERE singleton_key='global')))",
+                (now, now, cutoff),
+            )
+
     def _resume_budget_paused(self, now: str) -> None:
         with self.db:
             self.db.execute(
@@ -865,6 +878,7 @@ class InvestmentLeadService:
         )
 
     def _process_scan_batch(self, now: str) -> int:
+        now_dt = datetime.fromisoformat(now)
         with self.db:
             rows = self.db.execute(
                 "SELECT t.id,t.material_id,t.content_hash,t.attempts,m.payload_json,t.created_at "
@@ -872,12 +886,13 @@ class InvestmentLeadService:
                 "ON m.material_id=t.material_id AND m.content_hash=t.content_hash "
                 "WHERE t.stage='scan' AND t.status='pending' AND t.attempts<? "
                 "AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?) "
+                f"{LIVE_POST_SQL}"
                 "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                 "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=t.material_id "
                 "AND o.content_hash=t.content_hash "
                 "AND a.status='followed' AND a.investment_leads_enabled=1) "
                 "ORDER BY t.created_at,t.id LIMIT ?",
-                (MAX_ATTEMPTS, now, self.batch_size),
+                (MAX_ATTEMPTS, now, _iso(now_dt - POST_MAX_AGE), now, self.batch_size),
             ).fetchall()
             if not rows:
                 return 0
@@ -905,7 +920,7 @@ class InvestmentLeadService:
             return 0
         without_text = [
             job for job in claimed
-            if not _has_readable_material(_decoded(job["payload_json"], {}))
+            if not _has_readable_material(_live_material(job["payload_json"], now_dt))
         ]
         for job in without_text:
             self._save_scan_result(
@@ -922,7 +937,7 @@ class InvestmentLeadService:
             return len(claimed) + len(without_text)
         materials = []
         for job in claimed:
-            material = _decoded(job["payload_json"], {})
+            material = _live_material(job["payload_json"], now_dt)
             material["content_hash"] = str(job["content_hash"])
             materials.append(material)
         try:
@@ -1025,11 +1040,12 @@ class InvestmentLeadService:
                 "ON m.material_id=t.material_id AND m.content_hash=t.content_hash "
                 "WHERE t.stage='supplement' AND t.status='pending' AND t.attempts<? "
                 "AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?) "
+                f"{LIVE_POST_SQL}"
                 "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                 "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=t.material_id "
                 "AND o.content_hash=t.content_hash AND a.status='followed' AND a.investment_leads_enabled=1) "
                 "ORDER BY t.created_at,t.id LIMIT 1",
-                (MAX_ATTEMPTS, now),
+                (MAX_ATTEMPTS, now, _iso(datetime.fromisoformat(now) - POST_MAX_AGE), now),
             ).fetchone()
             if row is None:
                 return 0
@@ -1251,6 +1267,7 @@ class InvestmentLeadService:
             )
 
     def _process_derive_batch(self, now: str) -> int:
+        now_dt = datetime.fromisoformat(now)
         claim_limit = self.derive_concurrency if self.analyzer is not None else 1
         claimed: list[dict[str, Any]] = []
         completed_without_model = 0
@@ -1265,12 +1282,13 @@ class InvestmentLeadService:
                 "JOIN investment_lead_materials m ON m.material_id=t.material_id AND m.content_hash=t.content_hash "
                 "WHERE t.stage='derive' AND t.status='pending' AND t.attempts<? "
                 "AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?) "
+                f"{LIVE_POST_SQL}"
                 "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                 "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=t.material_id "
                 "AND o.content_hash=t.content_hash "
                 "AND a.status='followed' AND a.investment_leads_enabled=1) "
                 "ORDER BY t.created_at,t.id LIMIT ?",
-                (MAX_ATTEMPTS, now, claim_limit),
+                (MAX_ATTEMPTS, now, _iso(now_dt - POST_MAX_AGE), now, claim_limit),
             ).fetchall()
             if not rows:
                 return 0
@@ -1303,9 +1321,9 @@ class InvestmentLeadService:
                 "classification": job["classification"], "subject": job["subject"], "action": job["action"],
                 "change_object": job["change_object"], "event_time": job["event_time"],
                 "impact_relations": _decoded(job["impact_relations_json"], []), "summary": job["summary"],
-                "reason": job["reason"], "material": _decoded(job["payload_json"], {}),
+                "reason": job["reason"], "material": _live_material(job["payload_json"], now_dt),
             }
-            related_events = self._related_events(candidate, job["material_id"], job["content_hash"])
+            related_events = self._related_events(candidate, job["material_id"], job["content_hash"], live_at=now_dt)
             if candidate["classification"] == "composable" and not related_events:
                 self._set_job_status(job["id"], "no_candidate", now)
                 completed_without_model += 1
@@ -1388,6 +1406,7 @@ class InvestmentLeadService:
         return processed
 
     def _process_playbook_batch(self, now: str) -> int:
+        now_dt = datetime.fromisoformat(now)
         claim_limit = self.playbook_concurrency if self.analyzer is not None else 1
         claimed: list[dict[str, Any]] = []
         with self.db:
@@ -1402,11 +1421,12 @@ class InvestmentLeadService:
                 "JOIN investment_lead_materials m ON m.material_id=t.material_id AND m.content_hash=t.content_hash "
                 "WHERE t.stage='playbook' AND t.status='pending' AND t.attempts<? "
                 "AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?) "
+                f"{LIVE_POST_SQL}"
                 "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                 "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=t.material_id "
                 "AND o.content_hash=t.content_hash AND a.status='followed' AND a.investment_leads_enabled=1) "
                 "ORDER BY t.created_at,t.id LIMIT ?",
-                (MAX_ATTEMPTS, now, claim_limit),
+                (MAX_ATTEMPTS, now, _iso(now_dt - POST_MAX_AGE), now, claim_limit),
             ).fetchall()
             if not rows:
                 return 0
@@ -1438,7 +1458,7 @@ class InvestmentLeadService:
                 "classification": job["classification"], "subject": job["subject"], "action": job["action"],
                 "change_object": job["change_object"], "event_time": job["event_time"],
                 "impact_relations": _decoded(job["impact_relations_json"], []), "summary": job["summary"],
-                "reason": job["reason"], "material": _decoded(job["payload_json"], {}),
+                "reason": job["reason"], "material": _live_material(job["payload_json"], now_dt),
             }
             dup_lead_id = _find_duplicate_playbook(candidate, recent_playbooks)
             if dup_lead_id:
@@ -1454,7 +1474,7 @@ class InvestmentLeadService:
                     )
                 processed += 1
                 continue
-            related_events = self._related_events(candidate, job["material_id"], job["content_hash"])
+            related_events = self._related_events(candidate, job["material_id"], job["content_hash"], live_at=now_dt)
             trigger_type = str(job.get("playbook_trigger") or "") or "major_catalyst"
             model_jobs.append({
                 **job, "candidate": candidate, "related_events": related_events, "trigger_type": trigger_type,
@@ -1573,9 +1593,13 @@ class InvestmentLeadService:
         )
         return lead_id
 
-    def _related_events(self, candidate: dict[str, Any], material_id: str, content_hash: str) -> list[dict[str, Any]]:
+    def _related_events(
+        self, candidate: dict[str, Any], material_id: str, content_hash: str, *, live_at: datetime | None = None,
+    ) -> list[dict[str, Any]]:
         cutoff_7d = _iso(_now() - timedelta(days=7))
         cutoff_30d = _iso(_now() - timedelta(days=30))
+        fresh_filter = LIVE_POST_SQL if live_at is not None else ""
+        fresh_params = (_iso(live_at - POST_MAX_AGE), _iso(live_at)) if live_at is not None else ()
         rows = self.db.execute(
             "SELECT e.material_id,e.content_hash,e.classification,e.subject,e.action,e.change_object,e.event_time,"
             "e.impact_relations_json,e.summary,e.created_at,m.payload_json,m.posted_at,m.activity_at,m.activity_time_complete "
@@ -1583,11 +1607,12 @@ class InvestmentLeadService:
             "ON m.material_id=e.material_id AND m.content_hash=e.content_hash "
             "WHERE e.created_at>=? AND e.classification IN ('driver_candidate','composable') "
             "AND NOT(e.material_id=? AND e.content_hash=?) "
+            f"{fresh_filter}"
             "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
             "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=e.material_id "
             "AND o.content_hash=e.content_hash AND a.status='followed' AND a.investment_leads_enabled=1) "
             "ORDER BY e.created_at DESC LIMIT 100",
-            (cutoff_30d, material_id, content_hash),
+            (cutoff_30d, material_id, content_hash, *fresh_params),
         ).fetchall()
         current_terms = _terms(" ".join(str(candidate.get(key) or "") for key in ("subject", "action", "change_object", "summary", "impact_relations")))
         selected: list[tuple[float, dict[str, Any]]] = []
@@ -1918,6 +1943,8 @@ class InvestmentLeadService:
             return self.postgres_repository.retry_failed(stage=stage, limit=limit, now=_now())
         if stage and stage not in {"scan", "derive", "supplement", "playbook", "identity_search"}:
             raise ValueError("不支持的投资线索任务阶段")
+        if stage != "identity_search":
+            self._expire_old_post_tasks(_iso())
         safe_limit = min(500, max(1, int(limit)))
         if stage == "identity_search":
             rows = self.db.execute(

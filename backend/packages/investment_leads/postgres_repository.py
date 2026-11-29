@@ -9,6 +9,13 @@ from packages.common.pg_native import connect_postgres
 from packages.common.storage import PostgresSettings
 from psycopg.types.json import Jsonb
 
+from .freshness import POST_MAX_AGE
+
+
+LIVE_POST_SQL = (
+    "AND m.posted_at>=%s AND m.posted_at<=%s "
+    "AND m.posted_at>=(SELECT capture_started_at FROM investment_leads_meta WHERE singleton_key='global') "
+)
 
 class InvestmentLeadPostgresRepository:
     """Native PostgreSQL access for short investment lead task operations."""
@@ -70,6 +77,19 @@ class InvestmentLeadPostgresRepository:
                     (now,),
                 )
 
+    def expire_old_post_tasks(self, *, now: datetime) -> None:
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            connection.execute(
+                "WITH expired AS (SELECT t.id FROM investment_lead_tasks t JOIN investment_lead_materials m "
+                "USING(material_id,content_hash) WHERE t.status IN ('pending','failed','budget_paused','needs_material') "
+                "AND (m.posted_at IS NULL OR m.posted_at<%s OR m.posted_at<(SELECT capture_started_at "
+                "FROM investment_leads_meta WHERE singleton_key='global')) "
+                "ORDER BY t.created_at,t.id LIMIT 500 FOR UPDATE OF t SKIP LOCKED) "
+                "UPDATE investment_lead_tasks t SET status='expired',lease_until=NULL,next_attempt_at=NULL,"
+                "last_error='原帖发布时间超出分析窗口',completed_at=%s,updated_at=%s FROM expired WHERE t.id=expired.id",
+                (now - POST_MAX_AGE, now, now),
+            )
+
     def heartbeat(self, *, now: datetime, model_error: str | None) -> None:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             with connection.transaction():
@@ -97,11 +117,12 @@ class InvestmentLeadPostgresRepository:
                     "ON m.material_id=t.material_id AND m.content_hash=t.content_hash "
                     "WHERE t.stage='scan' AND t.status='pending' AND t.attempts<%s "
                     "AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=%s) "
+                    f"{LIVE_POST_SQL}"
                     "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                     "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=t.material_id "
                     "AND o.content_hash=t.content_hash AND a.status='followed' AND a.investment_leads_enabled) "
                     "ORDER BY t.created_at,t.id FOR UPDATE OF t SKIP LOCKED LIMIT %s",
-                    (max_attempts, now, max(1, limit)),
+                    (max_attempts, now, now - POST_MAX_AGE, now, max(1, limit)),
                 ).fetchall()
                 if len(rows) < limit and rows and flush_seconds > 0:
                     oldest = rows[0]["created_at"]
@@ -140,11 +161,12 @@ class InvestmentLeadPostgresRepository:
                     "ON m.material_id=t.material_id AND m.content_hash=t.content_hash "
                     "WHERE t.stage='supplement' AND t.status='pending' AND t.attempts<%s "
                     "AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=%s) "
+                    f"{LIVE_POST_SQL}"
                     "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                     "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=t.material_id "
                     "AND o.content_hash=t.content_hash AND a.status='followed' AND a.investment_leads_enabled) "
                     "ORDER BY t.created_at,t.id FOR UPDATE OF t SKIP LOCKED LIMIT 1",
-                    (max_attempts, now),
+                    (max_attempts, now, now - POST_MAX_AGE, now),
                 ).fetchone()
                 if row is None:
                     return None
@@ -224,11 +246,12 @@ class InvestmentLeadPostgresRepository:
                     "JOIN investment_lead_materials m ON m.material_id=t.material_id AND m.content_hash=t.content_hash "
                     "WHERE t.stage='derive' AND t.status='pending' AND t.attempts<%s "
                     "AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=%s) "
+                    f"{LIVE_POST_SQL}"
                     "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                     "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=t.material_id "
                     "AND o.content_hash=t.content_hash AND a.status='followed' AND a.investment_leads_enabled) "
                     "ORDER BY t.created_at,t.id FOR UPDATE OF t SKIP LOCKED LIMIT %s",
-                    (max_attempts, now, max(1, limit)),
+                    (max_attempts, now, now - POST_MAX_AGE, now, max(1, limit)),
                 ).fetchall()
                 jobs = []
                 for row in rows:
@@ -244,7 +267,7 @@ class InvestmentLeadPostgresRepository:
                 return jobs
 
     def related_event_candidates(
-        self, *, material_id: str, content_hash: str, cutoff: datetime,
+        self, *, material_id: str, content_hash: str, now: datetime,
     ) -> list[dict[str, Any]]:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             return connection.execute(
@@ -252,13 +275,14 @@ class InvestmentLeadPostgresRepository:
                 "e.impact_relations_json,e.summary,e.created_at,m.payload_json,m.posted_at,m.activity_at,m.activity_time_complete "
                 "FROM investment_lead_events e JOIN investment_lead_materials m "
                 "ON m.material_id=e.material_id AND m.content_hash=e.content_hash "
-                "WHERE e.created_at>=%s AND e.classification IN ('driver_candidate','composable') "
+                "WHERE e.classification IN ('driver_candidate','composable') "
                 "AND NOT(e.material_id=%s AND e.content_hash=%s) "
+                f"{LIVE_POST_SQL}"
                 "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                 "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=e.material_id "
                 "AND o.content_hash=e.content_hash AND a.status='followed' AND a.investment_leads_enabled) "
                 "ORDER BY e.created_at DESC LIMIT 100",
-                (cutoff, material_id, content_hash),
+                (material_id, content_hash, now - POST_MAX_AGE, now),
             ).fetchall()
 
     def recent_leads(self, *, cutoff: datetime, limit: int = 30) -> list[dict[str, Any]]:
@@ -571,11 +595,13 @@ class InvestmentLeadPostgresRepository:
             with connection.transaction():
                 count = 0
                 if stage != "identity_search":
-                    clause = " AND stage=%s" if stage else ""
-                    values = (stage, safe_limit) if stage else (safe_limit,)
+                    clause = " AND t.stage=%s " if stage else ""
+                    values = (stage,) if stage else ()
                     rows = connection.execute(
-                        "SELECT id FROM investment_lead_tasks WHERE status='failed'" + clause +
-                        " ORDER BY updated_at LIMIT %s FOR UPDATE SKIP LOCKED", values,
+                        "SELECT t.id FROM investment_lead_tasks t JOIN investment_lead_materials m "
+                        "USING(material_id,content_hash) WHERE t.status='failed' " + clause + LIVE_POST_SQL +
+                        "ORDER BY t.updated_at LIMIT %s FOR UPDATE OF t SKIP LOCKED",
+                        (*values, now - POST_MAX_AGE, now, safe_limit),
                     ).fetchall()
                     ids = [row["id"] for row in rows]
                     if ids:
@@ -679,11 +705,12 @@ class InvestmentLeadPostgresRepository:
                     "JOIN investment_lead_materials m ON m.material_id=t.material_id AND m.content_hash=t.content_hash "
                     "WHERE t.stage='playbook' AND t.status='pending' AND t.attempts<%s "
                     "AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=%s) "
+                    f"{LIVE_POST_SQL}"
                     "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                     "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=t.material_id "
                     "AND o.content_hash=t.content_hash AND a.status='followed' AND a.investment_leads_enabled) "
                     "ORDER BY t.created_at,t.id FOR UPDATE OF t SKIP LOCKED LIMIT %s",
-                    (max_attempts, now, max(1, limit)),
+                    (max_attempts, now, now - POST_MAX_AGE, now, max(1, limit)),
                 ).fetchall()
                 jobs = []
                 for row in rows:

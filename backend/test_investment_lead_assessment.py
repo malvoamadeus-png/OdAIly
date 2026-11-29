@@ -1,10 +1,56 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from packages.investment_leads.analysis import ModelOutput, _normalize_assessment
 from packages.investment_leads.service import InvestmentLeadService, _iso
+
+
+def test_live_capture_and_scan_enforce_post_age_and_cutover():
+    from packages.investment_leads.service import InvestmentLeadService, persist_capture_materials
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute(
+        "CREATE TABLE hottopic_accounts(screen_name_lower TEXT PRIMARY KEY, status TEXT, created_at TEXT, "
+        "investment_leads_enabled INTEGER, investment_leads_enabled_at TEXT)"
+    )
+    now = datetime(2026, 11, 29, 4, tzinfo=UTC)
+    cutover = now - timedelta(minutes=45)
+    db.execute("INSERT INTO hottopic_accounts VALUES('alice','followed',?,1,?)",
+               ((cutover - timedelta(days=1)).isoformat(),) * 2)
+
+    class Analyzer:
+        def scan(self, materials):
+            raise AssertionError("The queued post has aged out and must not reach the model")
+
+    service = InvestmentLeadService(Path(":memory:"), analyzer=Analyzer(), connection=db)
+    service.flush_seconds = 0
+    db.execute("UPDATE investment_leads_meta SET capture_started_at=?", (cutover.isoformat(),))
+
+    def material(material_id, posted_at, *, relation="original", role="source_post"):
+        return {
+            "material_id": material_id, "created_at_iso": posted_at.isoformat() if posted_at else None,
+            "activity_at": now.isoformat(), "activity_time_complete": True,
+            "text": material_id, "relation": relation, "role": role,
+        }
+
+    def capture(root, *context):
+        return persist_capture_materials(db, account_lower="alice", materials=[root, *context], observed_at=now.isoformat())
+
+    assert capture(material("before-cutover", cutover - timedelta(seconds=1))) == 0
+    assert capture(material("old-repost", now - timedelta(hours=2), relation="repost")) == 0
+    assert capture(material("missing-date", None, relation="repost")) == 0
+    assert capture(material("future", now + timedelta(seconds=1))) == 0
+    assert capture(material("fresh", cutover), material("old-quote", cutover - timedelta(seconds=1), role="quoted_post")) == 1
+    assert [row[0] for row in db.execute("SELECT material_id FROM investment_lead_materials")] == ["fresh"]
+    assert [row[0] for row in db.execute("SELECT material_id FROM investment_lead_tasks WHERE stage='scan'")] == ["fresh"]
+    expired_at = (cutover + timedelta(hours=1, seconds=1)).isoformat()
+    assert service._process_scan_batch(expired_at) == 0
+    service._expire_old_post_tasks(expired_at)
+    assert db.execute("SELECT status FROM investment_lead_tasks").fetchone()[0] == "expired"
 
 
 def test_assessment_requires_reason_and_keeps_impact_separate_from_confidence():
