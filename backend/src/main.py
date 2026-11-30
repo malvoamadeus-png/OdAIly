@@ -103,6 +103,10 @@ def parse_args() -> argparse.Namespace:
     editor_plugin_api.add_argument("--host", help="Bind host. Defaults to EDITOR_PLUGIN_API_HOST or 127.0.0.1.")
     editor_plugin_api.add_argument("--port", type=int, help="Bind port. Defaults to EDITOR_PLUGIN_API_PORT or 8765.")
 
+    x_agent_feed_api = subparsers.add_parser("x-agent-feed-api-server", help="Run the private X Agent extension feed API.")
+    x_agent_feed_api.add_argument("--host", default="127.0.0.1")
+    x_agent_feed_api.add_argument("--port", type=int, default=8766)
+
     editor_plugin_local_feed_status = subparsers.add_parser(
         "editor-plugin-local-feed-status",
         help="Print local editor plugin feed store diagnostics using only local storage.",
@@ -2354,6 +2358,10 @@ def main() -> int:
             return editor_plugin_list_users_command(args)
         if args.command == "editor-plugin-api-server":
             return editor_plugin_api_server_command(args)
+        if args.command == "x-agent-feed-api-server":
+            from packages.x_agent_feed.service import run_server
+            run_server(args.host, args.port)
+            return 0
         if args.command == "editor-plugin-local-feed-status":
             return editor_plugin_local_feed_status_command(args)
         if args.command == "local-pipeline-server":

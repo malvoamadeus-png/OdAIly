@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>X Agent 投资信息流</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="header">
+    <div class="brand"><span class="logo">X</span><div><h1>X Agent</h1><span>投资信息流</span></div></div>
+    <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection-status">连接中</span><button id="refresh" class="icon" aria-label="刷新信息流" title="刷新">↻</button></div>
+  </header>
+  <nav class="tabs" aria-label="信息类型">
+    <button data-tab="all" aria-pressed="true">全部 <span data-count="all"></span></button>
+    <button data-tab="lead" aria-pressed="false">投资线索 <span data-count="lead"></span></button>
+    <button data-tab="call" aria-pressed="false">按头操作 <span data-count="call"></span></button>
+  </nav>
+  <div class="toolbar">
+    <div class="filters" aria-label="筛选"><button data-filter="all" aria-pressed="true">最新</button><button data-filter="unread" aria-pressed="false">未读</button><button data-filter="saved" aria-pressed="false">收藏</button></div>
+    <button class="quiet" id="mark-read">全部已读</button>
+  </div>
+  <main id="feed" aria-label="信息流"><div class="empty">正在加载…</div></main>
+  <footer><span>最近 24 小时</span><span id="last-sync">等待同步</span></footer>
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>

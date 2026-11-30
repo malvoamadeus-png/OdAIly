@@ -2,7 +2,7 @@
 
 ## 边界
 
-投资线索是 X Agent 内部的材料整理与推导模块，供编辑、研究员继续调研。它不读取或写入主快讯数据库、X 信源任务、写作流水线、发布队列、交易接口或新增通知渠道。它不核查原帖真假、报告可靠性、收入持续性、代币价值捕获、估值或市场是否计价；不输出买卖建议或预期收益。
+投资线索是 X Agent 内部的材料整理与推导模块，供编辑、研究员继续调研。有效实时线索的修订通过专用事务事件提供给独立 Chrome 投资信息流，详见《X Agent投资信息流插件》。它不读取或写入主快讯数据库、X 信源任务、写作流水线、发布队列及交易接口。它不核查原帖真假、报告可靠性、收入持续性、代币价值捕获、估值或市场是否计价；不输出买卖建议或预期收益。
 
 存储切换由 `ODAILY_STORAGE_BACKEND` 统一选择。`odaily-investment-leads.service` 的 worker 启动入口在 `postgres` 模式创建 `InvestmentLeadPostgresRepository`，服务不会打开参数指定的 SQLite 文件；`sqlite` 模式继续使用共享 HotTopic SQLite。`InvestmentLeadService` 注入 PostgreSQL repository 后，扫描、推导、补充、身份搜索、任务维护、usage、dashboard、列表、详情及失败重试均走 PostgreSQL adapter。模型/Web Search/补充抓取发生在连接归还后，提交事务按 task attempts 与 lease 时间校验 owner，并复核账号资格。PG 投资线索表以 JSONB 存储结构化内容，schema 通过 `hottopic` schema 内版本化迁移创建。HotTopic collector 的生产路径仍须按其独立迁移状态判断；worker backend 选择不代表 X Agent 采集路径已全部切换。
 

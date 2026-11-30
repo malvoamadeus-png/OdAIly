@@ -1,3 +1,4 @@
 api.odaily.uk {
+	reverse_proxy /x-agent-feed/* 127.0.0.1:8766
 	reverse_proxy 127.0.0.1:8765
 }

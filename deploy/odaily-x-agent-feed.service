@@ -1,0 +1,18 @@
+[Unit]
+Description=OdAIly private X Agent investment feed API
+After=network-online.target odaily-hottopic.service odaily-investment-leads.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/OdAIly
+EnvironmentFile=/etc/odaily/postgresql.env
+EnvironmentFile=/etc/odaily/x-agent-feed.env
+Environment=ODAILY_STORAGE_BACKEND=postgres
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/OdAIly/.venv/bin/python backend/src/main.py x-agent-feed-api-server --host 127.0.0.1 --port 8766
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

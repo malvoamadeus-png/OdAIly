@@ -6,7 +6,7 @@
 
 普通入口默认进入热点话题；URL 中显式指定有效的 `x_agent_tab` 时进入对应子页面。
 
-当前 X Agent 的运行数据位于 `data/runtime/hottopic.sqlite`，且热点话题、市场情绪、按头操作和投资线索业务上独立于 X 快讯信源：不读取或修改主 SQLite 的 `x_capture_accounts`、`tasks`、`write_flow` 或发布队列。市场情绪、按头操作和投资线索只生成控制台内部结果，绝不发快讯。热点自动快讯是唯一窄例外：只有实质官方事件进展可以通过专用 outbox 写入主快讯链路，绝不把事件账号的普通原帖当作一般 X 信源。
+生产 X Agent 运行数据位于活动 PostgreSQL 的 `hottopic` schema，显式 SQLite 兼容模式使用 `data/runtime/hottopic.sqlite`。热点话题、市场情绪、按头操作和投资线索业务上独立于 X 快讯信源，不读取或修改主快讯的 `x_capture_accounts`、`tasks`、`write_flow` 或发布队列。市场情绪、按头操作和投资线索生成内部结果，按头操作和投资线索同时提供独立 Chrome 投资信息流，详见《X Agent投资信息流插件》。热点自动快讯仅将实质官方事件进展通过专用 outbox 写入主快讯链路。
 
 AI 审阅是 X Agent 之外的控制台一级模块。它只读复用近期 X Capture 任务、HotTopic inbox 和 X Agent 标的/项目结果，不改变这些模块的消费状态。审阅台不写入 X Capture 或 HotTopic 账号目录；人工认可的候选由管理员在现有账号管理界面手动维护。完整接口、事件筛选和每日用量边界见 控制台-AI审阅.md。
 
