@@ -1,4 +1,5 @@
-from packages.hyperliquid_news.copy import format_news, naming_explanation, normalize_display_numbers
+from packages.hyperliquid_news.copy import format_news, normalize_display_numbers, writer_material
+from packages.hyperliquid_news.naming import naming_fact
 from packages.x_processing.models import DraftBrief
 
 A = '0x1f250df59a777d61cb8bd043c12970f3afe4f925'
@@ -28,7 +29,8 @@ def test_named_account_event_has_one_action_and_separate_scoped_evidence():
     assert result.title == 'BTC爆赚交易员0x1f增持约498万美元BTC多单'
     assert '77.04 枚 BTC' in result.content
     assert result.content.count('增持') == 2  # action plus its net value in the same sentence
-    assert 'BTC交易净盈利约629万美元（扣手续费，不含资金费）' in result.content
+    assert '不含资金费' not in result.content
+    assert writer_material(named_event())['facts']['address_identity']['evidence']['net_profit_usd'] == '6290598.58'
     assert result.content.count('亏损') == 1
     assert result.content.endswith('地址：'+A+'；总盈亏：亏损约3,544万美元')
 
@@ -37,14 +39,15 @@ def test_future_and_other_asset_name_evidence_not_used():
     event = named_event()
     row = event['evidence']['address_name_evidence'][A]
     row['checked_ms'] = NOW + 1
-    assert naming_explanation(row, event) is None
+    assert naming_fact(row, event) is None
     row['checked_ms'] = NOW - 1
     row['current_name'] = 'ETH爆赚交易员0x1f'
-    assert naming_explanation(row, event) is None
+    assert naming_fact(row, event) is None
 
 
 def test_quantity_precision_does_not_drop_decimal_zero():
     assert normalize_display_numbers('77.04 枚 BTC，1915.99 枚 BTC，1.234 枚 ETH') == '77.04 枚 BTC，1,915.99 枚 BTC，1.23 枚 ETH'
+    assert normalize_display_numbers('ETH空单从635.2532枚增至4021.8735枚', default_coin='ETH') == 'ETH空单从635.25枚增至4,021.87枚'
 
 
 def test_named_asset_win_rate_title_does_not_repeat_feature():
@@ -89,3 +92,44 @@ def test_manual_note_replaces_subject_in_title_and_body_without_ai_evidence():
     assert '（AguilaTrades）' not in result.content
     assert 'BTC交易净盈利' not in result.content
     assert result.content.endswith('地址：' + A + '；总盈亏：亏损约3,544万美元')
+
+
+def test_clearance_keeps_verified_multi_day_story_and_deduplicates_fills(tmp_path):
+    from packages.hyperliquid_news.models import Candidate
+    from packages.hyperliquid_news.store import NewsStore
+    from packages.hyperliquid_news.story import DAY_MS
+
+    def position(size):
+        return {'size': str(size), 'mark': '59500', 'notional': str(abs(size) * 59500)}
+
+    def prior(key, start, previous, current, loss, fills, sides, sequence=()):
+        return Candidate(key=key, coin='BTC', addresses=(A,), kinds=('highlighted_address_action',),
+             observed_ms=start+100, evidence={'previous_position': position(previous), 'position': position(current) if current else None,
+                'actions': {'first_fill_ms': start, 'last_fill_ms': start+90, 'ordinary_closed_pnl': loss,
+                            'fill_keys': fills, **sides, 'execution_sequence': [{'action': leg} for leg in sequence]}})
+
+    original = prior('close-long', NOW-3*DAY_MS, 2440, 0, '-3336937.378834',
+                     ['a', 'b', 'c'], {'close_long_quantity': '2375.79'})
+    duplicate = prior('close-long-duplicate', NOW-3*DAY_MS+10, 1950, 0, '-2000000',
+                      ['b', 'c'], {'close_long_quantity': '1950'})
+    reversal = prior('flip-short', NOW-DAY_MS, -1500, 1250, '-937724.942590',
+                     ['d', 'e'], {'close_short_quantity': '1500'}, ['close_short', 'open_long'])
+    store = NewsStore(tmp_path / 'story.sqlite')
+    store.initialize()
+    store.discover(A, source={'kind': 'fixture'}, now_ms=NOW-4*DAY_MS)
+    store.save_global('story-fixtures', {}, [original, duplicate, reversal])
+    store.save_address_note(A, 'AguilaTrades', updated_by='editor')
+    event = {'addresses': [A], 'coin': 'BTC', 'kinds': ['highlighted_address_action'], 'observed_ms': NOW,
+             'evidence': {'position': None, 'previous_position': position(418), 'highlights': ['historical_loss'],
+                          'actions': {'first_fill_ms': NOW-100, 'last_fill_ms': NOW-50, 'close_long_notional': '23270000'}}}
+    event = store.with_address_notes(event, include_trade_story=True)
+    story = writer_material(event)['facts']['recent_trade_story']
+    assert len(story['actions']) == 2
+    assert story['opposite_side_closing_losses']['combined_pnl_usd'] == '-4274662.321424'
+    assert story['actions'][1]['execution_order'] == ['close_short', 'open_long']
+    draft = DraftBrief(title='某地址多空两次平仓亏约427万美元，今晨再清仓BTC多单',
+                       content='某地址今晨清掉剩余价值约2487万美元的BTC多单。此前先亏损平多，随后亏损平空，随即再次做多。')
+    final = format_news(draft, event)
+    assert final.title == 'AguilaTrades多空两次平仓亏约427万美元，今晨再清仓BTC多单'
+    assert '2,487万美元' in final.content
+    assert '2,327万美元' not in final.content

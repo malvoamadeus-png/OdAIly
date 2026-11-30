@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from packages.hyperliquid_news.compact_history import summarize_compact
@@ -146,6 +148,7 @@ def test_stale_observation_cannot_commit_after_concurrent_compaction(tmp_path):
 
 
 def test_segment_summaries_match_exact_windows_across_batches(tmp_path):
+    from packages.common.storage import connect_sqlite
     from packages.hyperliquid_news.compact_history import verify_compact_history
     rows = [fill(i, i * 10, str((i - 1) % 4), '1', 'B') if (i - 1) % 4 < 3
             else fill(i, i * 10, '3', '3', 'A') for i in range(1, 41)]
@@ -158,6 +161,15 @@ def test_segment_summaries_match_exact_windows_across_batches(tmp_path):
     cuts = [v for start, end in windows for v in (start, end + 1)]
     archive = store.compact_history(ADDRESS, min(cuts), cuts=cuts)
     verify_compact_history(rows, archive[1], windows)
+    # Exercise the production archive format saved before the new PnL field.
+    with connect_sqlite(store.path) as conn:
+        for row in conn.execute('SELECT start_ms,summary FROM hl_news_compact_segments WHERE address=?', (ADDRESS,)).fetchall():
+            summary = json.loads(row['summary'])
+            for asset in summary['assets'].values():
+                for item in asset['round_summaries']:
+                    item.pop('net_pnl')
+            conn.execute('UPDATE hl_news_compact_segments SET summary=? WHERE address=? AND start_ms=?',
+                         (json.dumps(summary), ADDRESS, row['start_ms']))
     reduced = store.compact_history(ADDRESS, min(cuts), cuts=cuts, aggregate_rounds=True)
     for start, end in windows:
         exact = summarize_compact(archive[1], start_ms=start, end_ms=end)

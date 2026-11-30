@@ -121,10 +121,16 @@ def summarize_segment(data: dict[str, Any]) -> dict[str, Any]:
                 trailing += 1
             summaries.append({'start_ms': rounds[0]['end_ms'], 'end_ms': rounds[-1]['end_ms'],
                               'rounds': len(rounds), 'wins': sum(pnl > 0 for pnl in pnls),
+                              'net_pnl': str(sum(pnls, ZERO)),
                               'trailing_losses': trailing})
         result['assets'][coin] = {'moments': reduced, 'episodes': [], 'gaps': asset['gaps'],
                                   'round_summaries': summaries}
     return result
+
+
+def round_summary_needs_upgrade(summary: dict[str, Any]) -> bool:
+    return any('net_pnl' not in item for asset in summary['assets'].values()
+               for item in asset.get('round_summaries', []))
 
 
 def summarize_compact(data: dict[str, Any], *, start_ms: int, end_ms: int,
@@ -148,6 +154,7 @@ def summarize_compact(data: dict[str, Any], *, start_ms: int, end_ms: int,
                                'end_ms': episode['end_ms']})
         chunks = [{'start_ms': round_['end_ms'], 'end_ms': round_['end_ms'], 'rounds': 1,
                    'wins': int(number(round_['pnl']) > 0),
+                   'net_pnl': round_['pnl'],
                    'trailing_losses': int(number(round_['pnl']) < 0)} for round_ in rounds]
         for summary in compact.get('round_summaries', []):
             if summary['end_ms'] < start_ms or summary['start_ms'] > end_ms:
@@ -170,6 +177,8 @@ def summarize_compact(data: dict[str, Any], *, start_ms: int, end_ms: int,
             'rounds': round_count, 'wins': wins,
             'win_rate': str(Decimal(wins) / round_count) if round_count else None,
             'completed_rounds': rounds, 'completed_round_pnl': [r['pnl'] for r in rounds],
+            'completed_round_net_pnl': (str(sum((number(c['net_pnl']) for c in chunks), ZERO))
+                                        if all('net_pnl' in c for c in chunks) else None),
             'consecutive_losing_rounds': streak,
             'ambiguous_order_fills': sum(m.get('ambiguous_count', 0) for m in moments),
             'position_discontinuities': sum(start_ms <= previous and current <= end_ms
@@ -219,6 +228,7 @@ def verify_compact_history(fills: list[dict[str, Any]], compact: dict[str, Any],
             asset.update(rounds=len(completed), wins=wins,
                 win_rate=str(Decimal(wins) / len(completed)) if completed else None,
                 completed_rounds=completed, completed_round_pnl=[r['pnl'] for r in completed],
+                completed_round_net_pnl=str(sum((number(r['pnl']) for r in completed), ZERO)),
                 consecutive_losing_rounds=streak)
             asset.pop('ambiguous_order_fills')
             asset.pop('position_discontinuities')

@@ -27,6 +27,7 @@ def fill(tid=1, before='0', size='100', side='B', pnl='0', stamp=100, coin=COIN,
 
 def stats(win='0.7', profit='8000000', loss_streak=0, account='20000000'):
     return {'assets': {COIN: {'rounds': 10, 'win_rate': win, 'closed_pnl_less_fees': profit,
+                             'completed_round_net_pnl': '100',
                              'last_30d_closed_pnl_less_fees': profit,
                              'consecutive_losing_rounds': loss_streak}},
             'account_closed_pnl_less_fees': account, 'fee_currency_complete': True}
@@ -91,7 +92,7 @@ def test_writer_material_has_execution_prices_but_omits_small_close_pnl():
 
     old = baseline(position(size='10', notional='10000000'))
     current = position(size='5', notional='5500000')
-    history = {'assets': {COIN: {'rounds': 10, 'win_rate': '0.8'}}}
+    history = {'assets': {COIN: {'rounds': 10, 'win_rate': '0.8', 'completed_round_net_pnl': '100'}}}
     events, _ = evaluate(current, previous=old, history=history, fills=[
         fill(1, before='10', size='10', side='A', pnl='910', stamp=201, px='1000000'),
         fill(2, before='0', size='5', side='B', stamp=202, px='1100000'),
@@ -103,7 +104,7 @@ def test_writer_material_has_execution_prices_but_omits_small_close_pnl():
     assert 'closed_pnl' not in actions and 'ordinary_closed_pnl' not in actions
 
 
-def test_high_win_preview_adds_available_open_and_close_execution_prices():
+def test_high_win_preview_does_not_append_execution_price_boilerplate():
     from packages.hyperliquid_news.copy import format_news, scenario_title
     from packages.x_processing.models import DraftBrief
 
@@ -120,8 +121,8 @@ def test_high_win_preview_adds_available_open_and_close_execution_prices():
     }
     result=format_news(DraftBrief(title='ETH交易胜率达81.8%',content='某地址平仓后加仓ETH多单。'),event)
     assert scenario_title(event).startswith('近期ETH胜率约82%')
-    assert 'ETH多单平仓的加权成交价约为2,437美元' in result.content
-    assert '开仓的加权成交价约为2,443美元' in result.content
+    assert '加权成交价' not in result.content
+    assert result.content.count('平仓后加仓') == 1
 
 
 def test_loss_addition_uses_pre_action_loss_without_reporting_small_pnl_change():
@@ -583,6 +584,31 @@ def test_single_asset_win_rate_requires_five_complete_rounds():
         assert 'asset_high_win_rate' not in highlights(h, COIN, Rules())
     h['assets'][COIN]['rounds'] = 5
     assert 'asset_high_win_rate' in highlights(h, COIN, Rules())
+
+
+def test_losing_complete_rounds_do_not_borrow_profit_from_an_incomplete_round():
+    from packages.hyperliquid_news.detector import highlights
+    from packages.hyperliquid_news.production import production_allowed, without_ineligible_win_rate
+
+    rows = [fill(1, before='-1', size='1', side='B', pnl='962133', stamp=1, coin='ETH')]
+    for index, pnl in enumerate([1000] * 14 + [-61000] * 3, 1):
+        rows.extend((fill(2 * index, before='0', size='1', side='A', stamp=2 * index, coin='ETH'),
+                     fill(2 * index + 1, before='-1', size='1', pnl=str(pnl), stamp=2 * index + 1, coin='ETH')))
+    history = summarize(rows, start_ms=1, end_ms=35)
+    asset = history['assets']['ETH']
+    assert (asset['wins'], asset['rounds']) == (14, 17)
+    assert D(asset['completed_round_net_pnl']) < 0 < D(asset['closed_pnl_less_fees'])
+    assert 'asset_high_win_rate' not in highlights(history, 'ETH', Rules())
+    # A queued task from before the aggregate was added still has all 17 values.
+    asset.pop('completed_round_net_pnl')
+    event = {'coin': 'ETH', 'kinds': ['highlighted_address_action'],
+             'evidence': {'history': history, 'highlights': ['asset_high_win_rate']}}
+    assert not production_allowed(event, None)
+    event['kinds'].append('large_realized_result')
+    filtered = without_ineligible_win_rate(event)
+    assert filtered['kinds'] == ['large_realized_result']
+    assert filtered['evidence']['highlights'] == []
+    assert event['evidence']['highlights'] == ['asset_high_win_rate']
 
 
 def test_history_continues_at_500_time_blocks_even_below_2000_fills():

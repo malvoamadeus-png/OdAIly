@@ -704,6 +704,17 @@ class XProcessingWorker:
             self.repository.fail_task(task.id, stage=self.stage, error='hyperliquid_address_blocked', status='discarded')
         return blocked
 
+    def _hyperliquid_writable_event(self, task: TaskRecord, store):
+        from packages.hyperliquid_news.production import production_allowed, without_ineligible_win_rate
+
+        event = without_ineligible_win_rate(task.raw_payload)
+        if event is not task.raw_payload and not production_allowed(
+                event, store.metadata('production_account_profit', None)):
+            self.repository.fail_task(task.id, stage=self.stage, error='hyperliquid_win_rate_round_pnl', status='discarded')
+            self._release_local_candidate_for_task(task.id, release_reason='discarded')
+            return None
+        return event
+
     def _process_task(self, task: TaskRecord) -> None:
         if self._hyperliquid_blocked(task):
             return
@@ -1234,8 +1245,17 @@ class XProcessingWorker:
             return
         if task.source == HYPERLIQUID_SOURCE:
             from packages.common.storage import load_hyperliquid_storage_path
+            from packages.hyperliquid_news.scenarios import prompt_key_for_event
             from packages.hyperliquid_news.store import create_news_store
-            task = replace(task, raw_payload=create_news_store(load_hyperliquid_storage_path()).with_address_notes(task.raw_payload))
+
+            store = create_news_store(load_hyperliquid_storage_path())
+            event = self._hyperliquid_writable_event(task, store)
+            if event is None:
+                return
+            metadata = task.metadata
+            if event is not task.raw_payload:
+                metadata = {**metadata, 'writer_template_key': prompt_key_for_event(event)}
+            task = replace(task, metadata=metadata, raw_payload=store.with_address_notes(event, include_trade_story=True))
         pipeline = self.repository.get_pipeline(task.id)
         template_key = None
         metadata_template_key = task.metadata.get("writer_template_key")
@@ -1337,7 +1357,11 @@ class XProcessingWorker:
                 from packages.hyperliquid_news.copy import format_news
                 from packages.common.storage import load_hyperliquid_storage_path
                 from packages.hyperliquid_news.store import create_news_store
-                event = create_news_store(load_hyperliquid_storage_path()).with_address_notes(task.raw_payload)
+                store = create_news_store(load_hyperliquid_storage_path())
+                event = self._hyperliquid_writable_event(task, store)
+                if event is None:
+                    return
+                event = store.with_address_notes(event)
                 final = format_news(draft, event)
             else:
                 final = format_brief(

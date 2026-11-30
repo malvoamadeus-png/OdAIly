@@ -29,7 +29,8 @@ const highlightNames: Record<string, string> = { asset_high_win_rate: '单资产
 const statuses: Record<string, string> = { judged: '待搜索者查重', deduping: '搜索者查重中', deduped: '待撰写', search_failed: '搜索者查重失败', writing: '编写者1处理中', written: '草稿完成',
   formatting: '编写者2处理中', publisher_pending: '待挂后台', publishing: '挂后台中', ready_review: '已挂后台',
   write_failed: '撰写失败', format_failed: '定稿失败', publisher_failed: '挂后台失败', duplicate: '重复内容或行为',
-  no_change_evidence: '仅监测基线，无变化证据', queued: '已进入写作队列', enqueue_failed: '入队失败', created: '等待入队' };
+  no_change_evidence: '仅监测基线，无变化证据', direction_disabled: '规则拦截', discarded: '已拦截',
+  queued: '已进入写作队列', enqueue_failed: '入队失败', created: '等待入队' };
 
 function Evidence({ event }: { event: HyperliquidNewsEvent }) {
   const e = event.evidence, p = e.position, history = e.history || {}, asset = history.assets?.[event.coin];
@@ -50,8 +51,9 @@ function Evidence({ event }: { event: HyperliquidNewsEvent }) {
       {peak !== undefined && <><div><dt>监测期间浮盈峰值</dt><dd>{money(peak)} · {time(e.episode_peak_ms)}</dd></div>
         <div><dt>回吐金额 / 比例</dt><dd>{money(Number(peak) - Number(p?.unrealized_pnl))} / {Number(peak) > 0 ? percent((Number(peak) - Number(p?.unrealized_pnl)) / Number(peak)) : '—'}</dd></div></>}
       {asset && <><div><dt>单资产统计</dt><dd>{asset.rounds} 个完整交易轮 · 胜率 {asset.win_rate != null ? percent(asset.win_rate) : '未取得'}</dd></div>
-        <div><dt>单资产已实现盈亏</dt><dd>{money(asset.closed_pnl_less_fees)}（不含资金费）</dd></div>
-        <div><dt>实际成交样本范围</dt><dd>{time(history.first_observed_fill_ms)} 至 {time(history.last_observed_fill_ms)}</dd></div></>}
+        {asset.completed_round_net_pnl != null && <div><dt>完整交易轮合计净盈亏</dt><dd>{money(asset.completed_round_net_pnl)}</dd></div>}
+        <div><dt>同期全部成交净盈亏</dt><dd>{money(asset.closed_pnl_less_fees)}（不含资金费）</dd></div>
+        <div><dt>该合约成交范围</dt><dd>{time(asset.first_observed_fill_ms)} 至 {time(asset.last_observed_fill_ms)}</dd></div></>}
       {history.official_account_loss?.windows?.allTime && <div><dt>合约账户总亏损（含浮盈亏）</dt><dd>{money(-Number(history.official_account_loss.windows.allTime.pnl))} · {time(history.official_account_loss.windows.allTime.observed_ms)}</dd></div>}
       {history.account_closed_pnl_less_fees != null && <div><dt>账户历史已实现盈亏</dt><dd>{money(history.account_closed_pnl_less_fees)}</dd></div>}
       {history.official_account_performance && Object.entries(history.official_account_performance.windows).map(([window, data]) => <div key={window}><dt>官方周期 PnL · {{ day: '近1天', week: '近7天', month: '近30天', allTime: '全部时间' }[window] || window}</dt><dd>{money((data as any).pnl)}{(data as any).rank != null ? ` · 排名 ${(data as any).rank}` : ''} · {time((data as any).observed_ms)}</dd></div>)}

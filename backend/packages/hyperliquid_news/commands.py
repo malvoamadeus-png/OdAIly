@@ -160,6 +160,7 @@ def run_command(args: Any) -> int:
         from packages.x_processing.models import HYPERLIQUID_SOURCE
         from .preview import generate_preview
         from .eligibility import news_eligibility
+        from .production import without_ineligible_win_rate
         if not 1 <= len(args.task_ids) <= 10:
             raise ValueError('Preview requires 1..10 task IDs')
         repo = create_x_processing_repository(None)
@@ -173,9 +174,12 @@ def run_command(args: Any) -> int:
         from .scenarios import prompt_key_for_event
         for task in tasks:
             from dataclasses import replace
-            task = replace(task, raw_payload=store.with_address_notes(task.raw_payload))
-            template_key = str(task.metadata.get('writer_template_key') or
-                               prompt_key_for_event(task.raw_payload))
+            event = without_ineligible_win_rate(task.raw_payload)
+            if not event['kinds']:
+                raise ValueError('High-win-rate sample requires verified nonnegative complete-round PnL')
+            template_key = (task.metadata.get('writer_template_key') if event is task.raw_payload else None)
+            template_key = str(template_key or prompt_key_for_event(event))
+            task = replace(task, raw_payload=store.with_address_notes(event, include_trade_story=True))
             prompt = repo.get_active_prompt(template_key)
             result = generate_preview(task=task, prompt=prompt, settings=settings, ai_client=worker._get_ai_client())
             store.save_global('editorial_preview:' + task.raw_payload['key'], result, [])

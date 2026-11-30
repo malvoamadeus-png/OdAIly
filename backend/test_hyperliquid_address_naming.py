@@ -112,7 +112,7 @@ def test_automatic_name_is_used_once_in_namespace_and_details_are_read_only(tmp_
     names.initialize()
     claim = names.claim_due(now_ms=T, limit=1)[0]
     result = {"name": "近期BTC高胜率交易员0x12", "kind": "stable", "reason": "近期窗口", "selected_dimension": "asset_win_rate", "evidence_refs": ["asset_win_rate"],
-              "coverage": {"dimensions": [{"evidence_id": "asset_win_rate", "label": "胜率", "available": True, "data": {"BTC": {"rounds": 12, "win_rate": "0.8", "window_start_ms": T-100, "window_end_ms": T-1}}}]}}
+              "coverage": {"dimensions": [{"evidence_id": "asset_win_rate", "label": "胜率", "available": True, "data": {"BTC": {"rounds": 12, "win_rate": "0.8", "completed_round_net_pnl": "500000", "window_start_ms": T-100, "window_end_ms": T-1}}}]}}
     assert names.save_result(A, token=claim["claim_token"], result=result, now_ms=T, model="gpt-6-luna")
     event = {"addresses": [A], "coin": "xyz:BRENTOIL", "kinds": [], "observed_ms": T, "evidence": {"position": {"size": "1"}, "address_names": {}}}
     event = store.with_address_notes(event)
@@ -151,11 +151,71 @@ def test_ai_success_path_validates_evidence_and_appends_prefix():
     names = NamingStore(path); names.initialize()
     with connect_sqlite(path) as conn:
         conn.execute("INSERT INTO hl_news_normal_state VALUES(?,?,?,?,?)", (A, T, json.dumps({"observed_ms": T, "positions": {}}),
-            json.dumps({"assets": {"BTC": {"rounds": 12, "win_rate": "0.8", "closed_pnl_less_fees": "3000000"}},
+            json.dumps({"assets": {"BTC": {"rounds": 12, "win_rate": "0.8", "closed_pnl_less_fees": "3000000",
+                                           "completed_round_net_pnl": "500000"}},
                         "first_observed_fill_ms": T-1000, "last_observed_fill_ms": T}), "{}"))
     report = NamingWorker(store, names, ai_client=Client(), batch_size=1).run_once(now_ms=T)
     assert report["saved"] == 1
     assert names.get(A)["current_name"] == "近期BTC高胜率交易员0x12"
+
+
+def test_profit_name_and_writer_use_the_same_verified_short_story(tmp_path):
+    from packages.hyperliquid_news.copy import writer_material
+    from packages.hyperliquid_news.history import summarize
+    from packages.hyperliquid_news.models import Candidate
+    from test_hyperliquid_news import fill
+
+    class Client:
+        def generate_text(self, **unused):
+            return json.dumps({"name": "ETH爆赚交易员", "kind": "stable", "coin": "ETH", "side": None,
+                               "reason": "ETH已实现盈利", "selected_dimension": "asset_profit",
+                               "evidence_refs": ["asset_profit"]})
+
+    store, names = setup(tmp_path)
+    rows = [
+        fill(1, before='-13902', size='13835', side='B', pnl='10182891',
+             px='1821.73', stamp=T-120000, coin='ETH', fee='2244'),
+    ]
+    snapshot = Candidate(key='earlier-eth', addresses=(A,), coin='ETH', observed_ms=T-180000,
+                         kinds=('large_position_action',),
+                         evidence={'previous_snapshot_ms': T-240000,
+                                   'previous_position': {'size': '-16214', 'mark': '2183.7', 'notional': '35407744',
+                                                         'unrealized_pnl': '6064985'}})
+    previous_btc = Candidate(key='earlier-btc', addresses=(A,), coin='BTC', observed_ms=T-40,
+        kinds=('highlighted_address_action',),
+        evidence={'previous_position': {'size': '-506', 'mark': '60000', 'notional': '30360000'},
+                  'position': {'size': '-461', 'mark': '60444.44', 'notional': '27864887'},
+                  'actions': {'first_fill_ms': T-60, 'last_fill_ms': T-45, 'close_short_quantity': '45',
+                              'fill_keys': ['previous-btc']}})
+    store.commit_observation(address=A, now_ms=T, state={'observed_ms': T, 'positions': {}, 'history_last_queried_ms': T},
+                             history=summarize(rows, start_ms=T-120000, end_ms=T), coverage={},
+                             fills=rows, candidates=[snapshot, previous_btc], state_table='hl_news_normal_state')
+    store.compact_fills(A, cutoff_ms=T)
+    store.compact_fills(A, cutoff_ms=T)
+    assert store.archived_episodes(A, 'ETH', T-120000, T)[1]
+    report = NamingWorker(store, names, ai_client=Client(), batch_size=2).run_once(now_ms=T)
+    assert report['saved'] == 2
+    assert names.get(A)['current_name'] == 'ETH做空爆赚千万美元的交易员0x12'
+    assert names.get(A)['side'] is None
+
+    event = store.with_address_notes({'addresses': [A], 'coin': 'BTC', 'observed_ms': T+10,
+        'kinds': ['highlighted_address_action'],
+        'evidence': {'previous_position': {'size': '-461', 'mark': '59740', 'notional': '27540140'},
+                     'position': {'size': '-402', 'mark': '59740', 'notional': '24015480'}}}, include_trade_story=True)
+    facts = writer_material(event)['facts']
+    identity = facts['address_identity']
+    assert identity['title'] == 'ETH做空爆赚千万美元0x12'
+    proof = identity['evidence']['profit_story']
+    assert proof['side'] == 'short' and proof['net_profit_usd'] == '10180647'
+    assert proof['close_average_usd'] == '1,822'
+    assert proof['earlier_position_snapshot']['position_value_usd'] == '35407744'
+    assert 'first_open_time' not in proof and 'holding_duration_minutes' not in proof
+    assert facts['recent_trade_story']['actions'][0]['net_change']['side'] == '空单'
+    final = format_news(DraftBrief(title='某地址再减持约352万美元BTC空单',
+        content='某地址早前减持BTC空单，今晨继续减仓，仍持有价值约2402万美元的BTC空单。10月底，他已持有约3541万美元ETH空单。'), event)
+    assert final.title.startswith('ETH做空爆赚千万美元0x12再减持')
+    assert final.content.startswith('Odaily星球日报讯 据Odaily监测，ETH做空爆赚千万美元的交易员0x12')
+    assert '观察到的' not in final.content
 
 
 def test_real_asset_field_names_stale_positions_and_zero_rounds(tmp_path):

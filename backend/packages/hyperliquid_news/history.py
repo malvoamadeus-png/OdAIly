@@ -19,6 +19,24 @@ def perp_fill(fill: dict[str, Any]) -> bool:
     return bool(coin) and not coin.startswith('@') and '/' not in coin
 
 
+def completed_round_net_pnl(asset: dict[str, Any]) -> Decimal | None:
+    """Read the PnL of exactly the cohort used in the win-rate denominator."""
+    total = asset.get('completed_round_net_pnl')
+    if total is not None:
+        return number(total)
+    rounds = asset.get('completed_round_pnl')
+    if isinstance(rounds, list) and len(rounds) == asset.get('rounds'):
+        return sum((number(pnl) for pnl in rounds), ZERO)
+    return None
+
+
+def profitable_win_rate_sample(asset: dict[str, Any]) -> bool:
+    if asset.get('unsupported_fee_currency'):
+        return False
+    pnl = completed_round_net_pnl(asset)
+    return pnl is not None and pnl >= 0
+
+
 def _ordered_by_position(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     # tid is a hash, not a sequence. Reconstruct same-time paths from position
     # continuity. Ambiguous paths contribute PnL, but never win-rate rounds.
@@ -141,7 +159,8 @@ def summarize(fills: list[dict[str, Any]], *, start_ms: int, end_ms: int,
             'last_observed_fill_ms': max(int(f['time']) for f in items),
             'closed_pnl_less_fees': str(total), 'rounds': len(rounds), 'wins': wins,
             'win_rate': str(Decimal(wins) / len(rounds)) if rounds else None,
-            'completed_rounds': round_details, 'completed_round_pnl': [str(p) for p in rounds], 'consecutive_losing_rounds': streak,
+            'completed_rounds': round_details, 'completed_round_pnl': [str(p) for p in rounds],
+            'completed_round_net_pnl': str(sum(rounds, ZERO)), 'consecutive_losing_rounds': streak,
             'ambiguous_order_fills': ambiguous_fills, 'position_discontinuities': gaps, 'unsupported_fee_currency': unsupported_fees,
         }
     account_rounds = sum(len(asset['completed_round_pnl']) for asset in assets.values())

@@ -273,11 +273,27 @@ class NewsStore:
             return None
         return {key: json.loads(row[key]) for key in ('state', 'history', 'coverage')}
 
-    def fills(self, address: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+    def fills(self, address: str, start_ms: int, end_ms: int, *, coin: str | None = None) -> list[dict[str, Any]]:
+        clause = " AND json_extract(payload,'$.coin')=?" if coin else ''
+        args = (address, start_ms, end_ms, coin) if coin else (address, start_ms, end_ms)
         with connect_sqlite(self.path) as conn:
             return [json.loads(row['payload']) for row in conn.execute(
-                'SELECT payload FROM hl_news_fills WHERE address=? AND time_ms BETWEEN ? AND ? ORDER BY time_ms,fill_key',
-                (address, start_ms, end_ms))]
+                f'SELECT payload FROM hl_news_fills WHERE address=? AND time_ms BETWEEN ? AND ?{clause} ORDER BY time_ms,fill_key',
+                args)]
+
+    def archived_episodes(self, address: str, coin: str, start_ms: int, end_ms: int) -> tuple[int | None, list[dict]]:
+        path = '$.assets.' + json.dumps(coin) + '.episodes'
+        with connect_sqlite(self.path) as conn:
+            conn.execute('BEGIN')
+            carry = conn.execute('SELECT through_ms,json_extract(payload,?) FROM hl_news_compact_history WHERE address=?',
+                                 (path, address)).fetchone()
+            if not carry:
+                return None, []
+            rows = conn.execute('''SELECT json_extract(payload,?) FROM hl_news_compact_segments
+                WHERE address=? AND end_ms>=? AND start_ms<=? ORDER BY start_ms''',
+                (path, address, start_ms, end_ms)).fetchall()
+        episodes = [episode for row in rows for episode in json.loads(row[0] or '[]')]
+        return int(carry[0]), episodes + json.loads(carry[1] or '[]')
 
     def monitor_fill_keys(self, address: str, monitor: str, start_ms: int, end_ms: int) -> set[str]:
         with connect_sqlite(self.path) as conn:
@@ -292,6 +308,8 @@ class NewsStore:
 
     def compact_history(self, address: str, start_ms: int = 0, *, cuts: list[int] | None = None,
                         aggregate_rounds: bool = False) -> tuple[int, dict[str, Any]] | None:
+        from .compact_history import round_summary_needs_upgrade, summarize_segment
+
         with connect_sqlite(self.path) as conn:
             row = conn.execute('SELECT through_ms,payload FROM hl_news_compact_history WHERE address=?',
                                (address,)).fetchone()
@@ -303,15 +321,17 @@ class NewsStore:
             for segment in segments:
                 split = (not aggregate_rounds or cuts is None or
                          any(segment['start_ms'] < cut <= segment['end_ms'] for cut in cuts))
-                if split:
-                    payloads.append(conn.execute('SELECT payload FROM hl_news_compact_segments WHERE address=? AND start_ms=?',
-                                                 (address, segment['start_ms'])).fetchone()['payload'])
-                else:
-                    payloads.append(segment['summary'])
+                summary = None if split else json.loads(segment['summary'])
+                if summary is None or round_summary_needs_upgrade(summary):
+                    payload = json.loads(conn.execute(
+                        'SELECT payload FROM hl_news_compact_segments WHERE address=? AND start_ms=?',
+                        (address, segment['start_ms'])).fetchone()['payload'])
+                    summary = payload if split else summarize_segment(payload)
+                payloads.append(summary)
         carry = json.loads(row['payload'])
         data = {'version': 1, 'assets': {}}
         for payload in payloads:
-            for coin, asset in json.loads(payload)['assets'].items():
+            for coin, asset in payload['assets'].items():
                 target = data['assets'].setdefault(coin, {'moments': [], 'episodes': [], 'gaps': []})
                 for field in ('moments', 'episodes', 'gaps'):
                     target[field].extend(asset[field])
@@ -549,6 +569,17 @@ class NewsStore:
         with connect_sqlite(self.path) as conn:
             return [json.loads(row[0]) for row in conn.execute('SELECT payload FROM hl_news_candidates ORDER BY observed_ms,event_key')]
 
+    def candidates_for_address(self, address: str, *, limit: int = 8, coin: str | None = None,
+                               since_ms: int = 0, before_ms: int = 2**63 - 1) -> list[dict[str, Any]]:
+        contract = ' AND c.coin=?' if coin else ''
+        args = (address_key(address), since_ms, before_ms, *((coin,) if coin else ()), max(1, min(limit, 50)))
+        with connect_sqlite(self.path) as conn:
+            rows = conn.execute(f'''SELECT c.payload FROM hl_news_candidate_addresses a
+                JOIN hl_news_candidates c USING(event_key) WHERE a.address_lower=?
+                AND a.observed_ms>=? AND a.observed_ms<?{contract}
+                ORDER BY a.observed_ms DESC,c.event_key LIMIT ?''', args).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
     def schedule_account(self, address: str, *, now_ms: int, leaderboard_qualified: bool = False) -> None:
         address = address_key(address)
         with connect_sqlite(self.path) as conn:
@@ -605,14 +636,17 @@ class NewsStore:
         from .naming import NamingStore
         return NamingStore(self.path).set_manual(address, note, updated_by=updated_by)
 
-    def with_address_notes(self, event: dict[str, Any]) -> dict[str, Any]:
+    def with_address_notes(self, event: dict[str, Any], *, include_trade_story: bool = False) -> dict[str, Any]:
         from .naming import NamingStore, resolve_address_attributions
+        from .story import with_recent_trade_story
+
         naming = NamingStore(self.path)
-        return resolve_address_attributions(
+        event = resolve_address_attributions(
             event,
             get_note=lambda addr: self.metadata('address_note:' + addr, {}),
             get_naming_row=naming.get,
         )
+        return with_recent_trade_story(self, event) if include_trade_story else event
 
     def blocked(self, address: str, *, conn=None) -> bool:
         if conn is None:

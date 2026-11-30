@@ -16,11 +16,14 @@ from packages.common.storage import connect_sqlite, load_hyperliquid_storage_pat
 from packages.x_processing.ai_client import OpenAIResponsesClient, TextGenerationClient
 
 from .client import address_key
+from .history import completed_round_net_pnl, profitable_win_rate_sample
+from .models import Rules, number
 from .store import NewsStore, create_news_store, encode
+from .story import directional_profit_story
 
 REVIEW_MS = 7 * 24 * 60 * 60 * 1000
 DEFAULT_MODEL = "gpt-6-luna"
-PROMPT_VERSION = "address-highlight-v3"
+PROMPT_VERSION = "address-highlight-v4"
 POSITION_MAX_AGE_MS = 24 * 60 * 60 * 1000
 TOP_DUMB_MONEY_LOSS_USD = Decimal("10000000")
 TOP_DUMB_MONEY_MODEL = "rule:account_loss_10m"
@@ -389,7 +392,15 @@ def build_profile(store: NewsStore, address: str, *, now_ms: int) -> dict[str, A
     compact_assets = {coin: {key: asset.get(key) for key in ("rounds", "wins", "win_rate", "closed_pnl_less_fees", "first_observed_fill_ms", "last_observed_fill_ms", "position_discontinuities", "ambiguous_order_fills", "unsupported_fee_currency")}
                       for coin, asset in assets.items() if isinstance(asset, dict)}
     official, official_observed_ms = _official_account_performance(store, address, account_history, normal_history)
-    round_assets = {coin: a for coin, a in compact_assets.items() if (a.get("rounds") or 0) > 0 and a.get("win_rate") is not None}
+    rules = Rules()
+    round_assets = {}
+    for coin, asset in assets.items():
+        if ((asset.get("rounds") or 0) >= rules.min_rounds and asset.get("win_rate") is not None
+                and number(asset["win_rate"]) >= rules.win_rate and profitable_win_rate_sample(asset)):
+            round_assets[coin] = {"rounds": asset["rounds"], "wins": asset.get("wins"), "win_rate": asset["win_rate"],
+                                  "completed_round_net_pnl": str(completed_round_net_pnl(asset)),
+                                  "window_start_ms": asset.get("first_observed_fill_ms"),
+                                  "window_end_ms": asset.get("last_observed_fill_ms")}
     dimensions = [
         {"evidence_id": "asset_profit", "key": "asset_profit", "label": "单资产已实现盈亏", "available": bool(compact_assets),
          "data": compact_assets, "observed_ms": normal.get("state", {}).get("history_last_queried_ms"),
@@ -397,24 +408,17 @@ def build_profile(store: NewsStore, address: str, *, now_ms: int) -> dict[str, A
          "coverage": {key: normal_history.get(key) for key in ("coverage", "api_coverage", "pnl_scope", "fee_currency_complete", "start_ms", "end_ms")},
          "missing": None if compact_assets else "无可用资产盈亏摘要"},
         {"evidence_id": "asset_win_rate", "key": "asset_win_rate", "label": "观察窗口内完整交易轮胜率", "available": bool(round_assets),
-         "data": {coin: {"rounds": a.get("rounds"), "win_rate": a.get("win_rate"), "window_start_ms": a.get("first_observed_fill_ms"), "window_end_ms": a.get("last_observed_fill_ms")} for coin,a in round_assets.items()},
+         "data": round_assets,
          "observed_ms": normal.get("state", {}).get("history_last_queried_ms"),
          "window_start_ms": normal_history.get("first_observed_fill_ms"), "window_end_ms": normal_history.get("last_observed_fill_ms"),
-         "missing": None if round_assets else "无完整交易轮样本"},
+         "missing": None if round_assets else "无达到门槛且合计未亏损的完整轮样本"},
         {"evidence_id": "current_positions", "key": "current_positions", "label": "当前持仓与方向", "available": position_fresh,
          "data": positions, "observed_ms": position_ms, "missing": None if position_fresh else "无一天内的持仓快照"},
         {"evidence_id": "account_performance", "key": "account_performance", "label": "账户周期盈亏", "available": bool(official),
          "data": official or {}, "observed_ms": official_observed_ms or account.get("state", {}).get("account_history_checked_ms") or normal.get("state", {}).get("history_last_queried_ms"),
          "missing": None if official else "无官方账户周期 PnL 样本"},
     ]
-    if getattr(store, "backend", "sqlite") == "postgres":
-        recent_events = create_news_store(store.path).candidates_for_address(address, limit=8)
-    else:
-        with connect_sqlite(store.path) as conn:
-            rows = conn.execute("""SELECT c.payload FROM hl_news_candidate_addresses a
-                JOIN hl_news_candidates c ON c.event_key=a.event_key WHERE a.address_lower=?
-                ORDER BY a.observed_ms DESC LIMIT 8""", (address.lower(),)).fetchall()
-        recent_events = [_json(row[0]) for row in rows]
+    recent_events = store.candidates_for_address(address, before_ms=now_ms + 1)
     recent = []
     for event in recent_events:
         ev = event.get("evidence") or {}
@@ -445,6 +449,48 @@ def build_profile(store: NewsStore, address: str, *, now_ms: int) -> dict[str, A
     return profile
 
 
+def naming_fact(row: dict[str, Any] | None, event: dict[str, Any]) -> dict[str, Any] | None:
+    """Return only pre-event facts underlying the selected asset identity."""
+    if not row or row.get("kind") != "stable":
+        return None
+    checked, observed = row.get("checked_ms"), event.get("observed_ms")
+    if not checked or not observed or not 0 <= int(observed) - int(checked) <= REVIEW_MS:
+        return None
+    selected = (row.get("evidence") or {}).get("selected_dimension")
+    if selected not in ("asset_profit", "asset_win_rate"):
+        return None
+    coverage = row.get("coverage") or {}
+    dimension = next((d for d in coverage.get("dimensions", []) if d["evidence_id"] == selected and d.get("available")), None)
+    if not dimension:
+        return None
+    coin = _named_contract(coverage.get("selected_asset_coin"), row.get("current_name"), dimension.get("data") or {})
+    if not coin:
+        return None
+    asset = dimension["data"][coin]
+    start = asset.get("first_observed_fill_ms") or asset.get("window_start_ms") or dimension.get("window_start_ms")
+    end = asset.get("last_observed_fill_ms") or asset.get("window_end_ms") or dimension.get("window_end_ms")
+    action_start = (event.get("evidence", {}).get("actions") or {}).get("first_fill_ms")
+    deadline = min(int(observed), int(action_start) - 1) if action_start is not None else int(observed)
+    if not start or not end or not int(start) <= int(end) <= deadline:
+        return None
+    fact = {"coin": coin, "start_ms": start, "end_ms": end}
+    if selected == "asset_profit" and asset.get("closed_pnl_less_fees") is not None and number(asset["closed_pnl_less_fees"]) > 0:
+        return {**fact, "net_profit_usd": asset["closed_pnl_less_fees"], "profit_story": asset.get("profit_story")}
+    if selected == "asset_win_rate" and asset.get("win_rate") is not None and (asset.get("rounds") or 0) > 0:
+        if profitable_win_rate_sample(asset):
+            return {**fact, "win_rate": asset["win_rate"], "rounds": asset["rounds"], "wins": asset.get("wins"),
+                    "completed_round_net_pnl": str(completed_round_net_pnl(asset))}
+    return None
+
+
+def _named_contract(coin: str | None, name: str | None, assets: dict) -> str | None:
+    if coin in assets:
+        return coin
+    matches = [key for key in assets if re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(key.rsplit(':', 1)[-1])}(?![A-Za-z0-9])", name or "", re.I)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def resolve_address_attributions(
     event: dict[str, Any],
     *,
@@ -452,7 +498,7 @@ def resolve_address_attributions(
     get_naming_row,
 ) -> dict[str, Any]:
     """Resolve address subject names: manual notes completely replace AI naming."""
-    notes, names, name_evidence = {}, {}, {}
+    notes, names, short_names, name_evidence = {}, {}, {}, {}
     for address in event.get("addresses", []):
         address = address_key(address)
         note_value = get_note(address) or {}
@@ -488,11 +534,14 @@ def resolve_address_attributions(
                     and size != 0
                     and ("long" if size > 0 else "short") == row.get("side")
                 )
+            fact = None
             if valid and selected_dimension in ("asset_profit", "asset_win_rate"):
-                from .copy import naming_explanation
-                valid = bool(naming_explanation(row, event))
+                fact = naming_fact(row, event)
+                valid = bool(fact)
             if valid:
                 names[address] = current_name
+                if fact and fact.get("profit_story"):
+                    short_names[address] = current_name.replace("美元的交易员", "美元", 1)
                 name_evidence[address] = {
                     key: row.get(key)
                     for key in ("current_name", "kind", "checked_ms", "evidence", "coverage")
@@ -503,6 +552,7 @@ def resolve_address_attributions(
             **event["evidence"],
             "address_notes": notes,
             "address_names": names,
+            "address_short_names": short_names,
             "address_name_evidence": name_evidence,
         },
     }
@@ -551,6 +601,7 @@ def _prompt(profile: dict[str, Any]) -> str:
     return ("你是 Odaily Hyperliquid 地址命名器。只依据输入 JSON 中已有的时间标注证据，给地址选一个短中文称谓。\n"
             "返回的 name 只写简短特征称谓，不包含地址；程序会追加0x前两位。稳定特长优先；只有当前持仓方向有明确证据时才可用 position 名称，并填写精确 coin 与 side。反手或清仓后的 position 名称会被程序停用。"
             "交易轮胜率只代表观察窗口，名称必须用‘近期’限定；不得写成全历史。多轮高胜率、交易样本充分时可突出胜率；爆赚必须达到绝对显著金额，不能把小额盈利写成爆赚；禁止‘偏科’和无数据支持的‘最大’等比较。"
+            "用单资产盈利或胜率称谓时，coin 填入对应的完整合约键。盈利标签由程序根据成交记录补充做多、做空及金额档位，你输出基础称谓。"
             "浮盈不等于已兑现；不可从盈利猜胜率；不可声称全市场排名。称谓突出一个最显著的正面特长或中性亮点，不写其他资产负面评价；特征不塞进轮数、胜场、金额等数字。原油统一简写‘原油’，不区分布伦特/WTI。"
             "数据证据不足或无法证明稳定特长时使用安全中性称谓，不补造能力。"
             "自然称谓示例：近期SOL高胜率巨鲸、BTC爆赚交易员、原油大多头、ETH大空头。不要写‘短窗’、‘偏科’、‘累计收益突出’、‘高额账户盈利’等生硬数据摘要；若只有官方账户历史收益突出，可写历史高盈利巨鲸。只有唯一显著特点是负面结果时才可选负面称谓。"
@@ -578,7 +629,7 @@ def parse_result(text: str, address: str) -> dict[str, Any]:
     coin = str(data.get("coin") or "").strip() or None
     side = data.get("side") if data.get("side") in ("long", "short") else None
     if kind == "position" and (not coin or not side): raise ValueError("position name requires coin and side evidence")
-    if kind == "stable" and re.search(r"多头|空头|多仓|空仓|多单|空单", feature):
+    if kind == "stable" and re.search(r"多头|空头|多仓|空仓|多单|空单|做多|做空", feature):
         raise ValueError("direction names must be position names")
     selected = data.get("selected_dimension")
     if not isinstance(selected, str) or not selected: raise ValueError("naming response selected_dimension is required")
@@ -675,7 +726,23 @@ class NamingWorker:
             else:
                 result_model = self.model
                 result = self._choose(profile, address)
-            result["coverage"] = {"dimensions": profile["dimensions"], "prompt_version": PROMPT_VERSION}
+            coverage = {"dimensions": profile["dimensions"], "prompt_version": PROMPT_VERSION}
+            selected = result["selected_dimension"]
+            if selected in ("asset_profit", "asset_win_rate") and result["name"]:
+                dimension = next(d for d in profile["dimensions"] if d["evidence_id"] == selected)
+                coin = _named_contract(result.get("coin"), result["name"], dimension.get("data") or {})
+                if coin:
+                    coverage["selected_asset_coin"] = coin
+                if coin and selected == "asset_profit":
+                    asset = dimension["data"][coin]
+                    story = directional_profit_story(self.store, address, coin, asset)
+                    if story:
+                        side = "空" if story["side"] == "short" else "多"
+                        feature = f"{coin.rsplit(':', 1)[-1]}做{side}爆赚千万美元的交易员"
+                        if len(feature) <= 20:
+                            asset["profit_story"] = story
+                            result["name"] = feature + address[:4]
+            result["coverage"] = coverage
             saved = self.naming_store.save_result(address, token=row["claim_token"], result=result,
                 now_ms=fixed_ms if fixed_ms is not None else _now(), model=result_model)
             return {"address": address, "saved": saved}

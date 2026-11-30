@@ -6,9 +6,28 @@ from typing import Any
 from .models import Rules, number
 from .scenarios import PRODUCTION_SCENARIOS, event_scenarios
 from .actions import snapshot_net_change, action_scenario_allowed
+from .history import profitable_win_rate_sample
+
+
+def without_ineligible_win_rate(event: dict[str, Any]) -> dict[str, Any]:
+    """Recheck queued or stored events without changing their archived evidence."""
+    evidence = event.get('evidence', {})
+    labels = evidence.get('highlights', [])
+    if 'asset_high_win_rate' not in labels:
+        return event
+    asset = evidence.get('history', {}).get('assets', {}).get(event.get('coin'), {})
+    if profitable_win_rate_sample(asset):
+        return event
+    valid_labels = [label for label in labels if label != 'asset_high_win_rate']
+    kinds = event['kinds'] if valid_labels else [
+        kind for kind in event['kinds'] if kind != 'highlighted_address_action']
+    return {**event, 'kinds': kinds, 'evidence': {**evidence, 'highlights': valid_labels}}
 
 
 def production_allowed(event: dict[str, Any], policy: dict[str, Any] | None) -> bool:
+    event = without_ineligible_win_rate(event)
+    if not event.get('kinds'):
+        return False
     if policy is None:
         return True  # Offline/legacy limited test flow before production activation.
     if not policy.get('enabled'):

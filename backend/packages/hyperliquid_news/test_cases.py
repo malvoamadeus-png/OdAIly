@@ -13,7 +13,7 @@ from .actions import snapshot_net_change
 from .client import NewsClient
 from .discovery import trade_candidates
 from .detector import evaluate_address
-from .history import _ordered_by_position, fill_key, perp_fill, summarize
+from .history import _ordered_by_position, fill_key, perp_fill, profitable_win_rate_sample, summarize
 from .models import Candidate, Position, Rules, ZERO, number
 from .scenarios import (EXPERIMENTAL_SCENARIOS, PRODUCTION_SCENARIOS, SCENARIOS,
                         TEST_SCENARIOS, prompt_key_for_event)
@@ -309,7 +309,7 @@ def enrich_cached_case_records(store: NewsStore) -> int:
 
 
 def revalidate_test_cases(store: NewsStore) -> dict[str, int]:
-    """Apply the current minimum sample to saved test cases; leave live evidence intact."""
+    """Apply the current eligibility rules to saved test cases."""
     initialize_cases(store)
     updated = 0
     rules = Rules()
@@ -327,7 +327,8 @@ def revalidate_test_cases(store: NewsStore) -> dict[str, int]:
             kinds = list(event.get('kinds', []))
             asset = e.get('history', {}).get('assets', {}).get(event['coin'], {})
             rounds = asset.get('rounds', 0)
-            invalid_win_rate = 'asset_high_win_rate' in labels and rounds < rules.min_rounds
+            invalid_win_rate = 'asset_high_win_rate' in labels and (
+                rounds < rules.min_rounds or not profitable_win_rate_sample(asset))
             net_change = snapshot_net_change(e)
             invalid_account_profit = bool({'account_high_profit', 'official_account_high_profit'} & set(labels)) and (
                 not net_change or number(net_change['estimated_value']) < rules.account_profit_action)
@@ -738,7 +739,7 @@ def preview_cases(store: NewsStore, *, limit: int = 30, repository_template: boo
                 prompt=worker.repository.get_active_prompt(template_key)
                 prompt_source='active_prompt'
             task=TaskRecord(id=0,source=HYPERLIQUID_SOURCE,source_item_id=event['key'],source_url=source_url(event),
-                            title=None,content='',raw_payload=store.with_address_notes(event))
+                            title=None,content='',raw_payload=store.with_address_notes(event, include_trade_story=True))
             result=generate_preview(task=task,prompt=prompt,settings=settings,ai_client=worker._get_ai_client(),
                                     prompt_source=prompt_source)
             store.save_global('editorial_preview:'+event['key'],result,[])

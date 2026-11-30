@@ -231,10 +231,25 @@ class PostgresNewsStore:
             row = conn.execute(f"SELECT state,history,coverage FROM {table} WHERE address=%s", (address,)).fetchone()
         return {key: row[key] for key in ("state", "history", "coverage")} if row else None
 
-    def fills(self, address: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+    def fills(self, address: str, start_ms: int, end_ms: int, *, coin: str | None = None) -> list[dict[str, Any]]:
+        clause = " AND payload->>'coin'=%s" if coin else ''
+        args = (address, start_ms, end_ms, coin) if coin else (address, start_ms, end_ms)
         with self._connect() as conn:
-            rows = conn.execute("SELECT payload FROM hl_news_fills WHERE address=%s AND time_ms BETWEEN %s AND %s ORDER BY time_ms,fill_key", (address, start_ms, end_ms)).fetchall()
+            rows = conn.execute(f"SELECT payload FROM hl_news_fills WHERE address=%s AND time_ms BETWEEN %s AND %s{clause} ORDER BY time_ms,fill_key", args).fetchall()
         return [row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"]) for row in rows]
+
+    def archived_episodes(self, address: str, coin: str, start_ms: int, end_ms: int) -> tuple[int | None, list[dict]]:
+        with self._connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            carry = conn.execute("""SELECT through_ms,payload->'assets'->%s::text->'episodes' AS episodes
+                FROM hl_news_compact_history WHERE address=%s""", (coin, address)).fetchone()
+            if not carry:
+                return None, []
+            rows = conn.execute("""SELECT payload->'assets'->%s::text->'episodes' AS episodes
+                FROM hl_news_compact_segments WHERE address=%s AND end_ms>=%s AND start_ms<=%s ORDER BY start_ms""",
+                (coin, address, start_ms, end_ms)).fetchall()
+        episodes = [episode for row in rows for episode in (row["episodes"] or [])]
+        return int(carry["through_ms"]), episodes + (carry["episodes"] or [])
 
     def monitor_fill_keys(self, address: str, monitor: str, start_ms: int, end_ms: int) -> set[str]:
         with self._connect() as conn:
@@ -247,6 +262,8 @@ class PostgresNewsStore:
         return int(row["through_ms"]) if row else None
 
     def compact_history(self, address: str, start_ms: int = 0, *, cuts: list[int] | None = None, aggregate_rounds: bool = False) -> tuple[int, dict[str, Any]] | None:
+        from .compact_history import round_summary_needs_upgrade, summarize_segment
+
         with self._connect() as conn:
             row = conn.execute("SELECT through_ms,payload FROM hl_news_compact_history WHERE address=%s", (address,)).fetchone()
             if not row:
@@ -256,7 +273,11 @@ class PostgresNewsStore:
         for segment in segments:
             split = (not aggregate_rounds or cuts is None or any(segment["start_ms"] < cut <= segment["end_ms"] for cut in cuts))
             payload = segment["payload"] if split else segment["summary"]
-            payloads.append(payload if isinstance(payload, dict) else json.loads(payload))
+            payload = payload if isinstance(payload, dict) else json.loads(payload)
+            if not split and round_summary_needs_upgrade(payload):
+                detail = segment["payload"]
+                payload = summarize_segment(detail if isinstance(detail, dict) else json.loads(detail))
+            payloads.append(payload)
         carry = row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"])
         data = {"version": 1, "assets": {}}
         for payload in payloads:
@@ -462,11 +483,15 @@ class PostgresNewsStore:
             rows = conn.execute("SELECT payload FROM hl_news_candidates ORDER BY observed_ms,event_key").fetchall()
         return [row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"]) for row in rows]
 
-    def candidates_for_address(self, address: str, *, limit: int = 8) -> list[dict[str, Any]]:
+    def candidates_for_address(self, address: str, *, limit: int = 8, coin: str | None = None,
+                               since_ms: int = 0, before_ms: int = 2**63 - 1) -> list[dict[str, Any]]:
+        contract = ' AND c.coin=%s' if coin else ''
+        args = (address_key(address), since_ms, before_ms, *((coin,) if coin else ()), max(1, min(limit, 50)))
         with self._connect() as conn:
-            rows = conn.execute("""SELECT c.payload FROM hl_news_candidate_addresses a
+            rows = conn.execute(f"""SELECT c.payload FROM hl_news_candidate_addresses a
                 JOIN hl_news_candidates c USING(event_key) WHERE a.address_lower=%s
-                ORDER BY a.observed_ms DESC LIMIT %s""", (address_key(address).lower(), max(1, min(limit, 50)))).fetchall()
+                AND a.observed_ms>=%s AND a.observed_ms<%s{contract}
+                ORDER BY a.observed_ms DESC,c.event_key LIMIT %s""", args).fetchall()
         return [row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"]) for row in rows]
 
     def test_case_rows(self) -> list[dict[str, Any]]:
@@ -641,15 +666,18 @@ class PostgresNewsStore:
         from .postgres_naming import PostgresNamingStore
         return PostgresNamingStore(self).set_manual(address, note, updated_by=updated_by)
 
-    def with_address_notes(self, event: dict[str, Any]) -> dict[str, Any]:
+    def with_address_notes(self, event: dict[str, Any], *, include_trade_story: bool = False) -> dict[str, Any]:
         from .naming import resolve_address_attributions
         from .postgres_naming import PostgresNamingStore
+        from .story import with_recent_trade_story
+
         naming = PostgresNamingStore(self)
-        return resolve_address_attributions(
+        event = resolve_address_attributions(
             event,
             get_note=lambda addr: self.metadata("address_note:" + addr, {}),
             get_naming_row=naming.get,
         )
+        return with_recent_trade_story(self, event) if include_trade_story else event
 
     def save_address_block(self, address: str, blocked: bool, *, updated_by: str) -> dict[str, Any]:
         from .naming import _now

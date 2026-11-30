@@ -5,7 +5,7 @@ from dataclasses import asdict
 from decimal import Decimal
 from typing import Any
 
-from .history import fill_key, perp_fill
+from .history import fill_key, perp_fill, profitable_win_rate_sample
 from .models import Candidate, Position, Rules, ZERO, number
 from .actions import execution_sequence, snapshot_net_change
 
@@ -13,7 +13,7 @@ from .actions import execution_sequence, snapshot_net_change
 def highlights(history: dict[str, Any], coin: str, rules: Rules) -> list[str]:
     asset = history.get('assets', {}).get(coin, {})
     labels = []
-    if (asset.get('rounds', 0) >= rules.min_rounds and not asset.get('unsupported_fee_currency')
+    if (asset.get('rounds', 0) >= rules.min_rounds and profitable_win_rate_sample(asset)
             and asset.get('win_rate') is not None and number(asset['win_rate']) >= rules.win_rate):
         labels.append('asset_high_win_rate')
     if not asset.get('unsupported_fee_currency'):

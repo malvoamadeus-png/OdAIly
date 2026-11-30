@@ -202,6 +202,34 @@ def test_dispatch_durable_task_dedup_enqueue_failure_and_dashboard(tmp_path):
     assert timeline_row['pipeline']['final_content']=='某地址本月收益明显增加。'
 
 
+def test_losing_win_rate_stops_dispatch_and_previously_queued_writer(tmp_path, monkeypatch):
+    from packages.hyperliquid_news import store as store_module
+    from packages.hyperliquid_news.models import Candidate
+
+    store = NewsStore(tmp_path / 'win-rate.sqlite')
+    store.initialize()
+    e, _ = event()
+    e.update(coin='ETH', kinds=['highlighted_address_action'])
+    e['evidence'].update(highlights=['asset_high_win_rate'],
+                         history={'assets': {'ETH': {'rounds': 17, 'win_rate': '0.82',
+                                                     'completed_round_net_pnl': '-167970'}}})
+    store.save_global('fixture', {}, [Candidate(**e)])
+    client = Pipeline()
+    assert EventDispatcher(store, pipeline_client=client).dispatch() == []
+    assert not client.jobs
+    with connect_sqlite(store.path) as conn:
+        assert conn.execute('SELECT error FROM hl_news_dispatch WHERE event_key=?', (e['key'],)).fetchone()[0] == 'hyperliquid_win_rate_round_pnl'
+
+    repo = InMemoryXProcessingRepository()
+    task = TaskRecord(id=77, source=HYPERLIQUID_SOURCE, source_item_id=e['key'], source_url=None,
+                      title=None, content='', raw_payload=e)
+    repo.tasks[task.id] = task
+    monkeypatch.setattr(store_module, 'create_news_store', lambda _: store)
+    worker = XProcessingWorker(stage='write', repository=repo, settings=XProcessingSettings(), ai_client=object())
+    worker._run_write(task)
+    assert repo.tasks[task.id].status == 'discarded'
+
+
 def test_api_dashboard_route_requires_console_auth():
     from packages.editor_plugin_api import EditorPluginApiHandler
     assert '/console/hyperliquid-news/get' in EditorPluginApiHandler.CONSOLE_PATHS

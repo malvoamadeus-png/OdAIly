@@ -13,7 +13,7 @@ from .copy import source_url
 from .search import search_material
 from .eligibility import news_eligibility
 from .store import NewsStore, encode
-from .production import production_allowed
+from .production import production_allowed, without_ineligible_win_rate
 from .scenarios import prompt_key_for_event
 
 
@@ -81,6 +81,11 @@ class EventDispatcher:
             import json
             payload = row['payload']
             event = payload if isinstance(payload, dict) else json.loads(payload)
+            filtered = without_ineligible_win_rate(event)
+            if filtered is not event and not filtered['kinds']:
+                self._record_win_rate_rejection(event)
+                continue
+            event = filtered
             if not production_allowed(event, policy):
                 continue
             result = self._create_task(event)
@@ -104,6 +109,24 @@ class EventDispatcher:
                 self._set_status(event['key'], 'enqueue_failed', str(exc))
             results.append(result)
         return results
+
+    def _record_win_rate_rejection(self, event: dict[str, Any]) -> None:
+        now = datetime.now(UTC)
+        if getattr(self.store, 'backend', 'sqlite') == 'postgres':
+            with self.store._connect() as conn:
+                conn.execute("""INSERT INTO hl_news_dispatch(event_key,signature,status,error,created_at,updated_at)
+                    VALUES(%s,%s,'direction_disabled','hyperliquid_win_rate_round_pnl',%s,%s)
+                    ON CONFLICT(event_key) DO UPDATE SET status=excluded.status,error=excluded.error,updated_at=excluded.updated_at
+                    WHERE hl_news_dispatch.status IN ('created','enqueue_failed')""",
+                    (event['key'], fingerprint(event), now, now))
+            return
+        stamp = now.isoformat()
+        with connect_sqlite(self.store.path) as conn:
+            conn.execute("""INSERT INTO hl_news_dispatch(event_key,signature,status,error,created_at,updated_at)
+                VALUES(?,?,'direction_disabled','hyperliquid_win_rate_round_pnl',?,?)
+                ON CONFLICT(event_key) DO UPDATE SET status=excluded.status,error=excluded.error,updated_at=excluded.updated_at
+                WHERE hl_news_dispatch.status IN ('created','enqueue_failed')""",
+                (event['key'], fingerprint(event), stamp, stamp))
 
     def _set_status(self, key: str, status: str, error: str | None) -> None:
         if getattr(self.store, "backend", "sqlite") == "postgres":

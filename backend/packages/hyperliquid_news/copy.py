@@ -12,6 +12,7 @@ from packages.x_processing.models import DraftBrief
 from .client import address_key
 from .models import number
 from .actions import snapshot_net_change, single_reversal_legs
+from .history import completed_round_net_pnl
 
 PREFIX = '据Odaily监测，'
 ACCOUNT_PNL_MAX_AGE_MS = 60 * 60 * 1000
@@ -25,6 +26,9 @@ _ACCOUNT_PNL_QUALIFIER_PATTERN = re.compile(
     r'[（(]\s*(?:(?:官方|合约账户|账户)?口径\s*)?(?:含|包含)\s*'
     r'(?:未实现的?)?(?:浮盈亏|浮动盈亏|未实现盈亏)\s*[）)]'
 )
+_TRADE_PNL_QUALIFIER_PATTERN = re.compile(r'[（(]\s*(?:已)?扣(?:除)?手续费\s*[，,、]\s*不(?:含|计)资金费\s*[）)]')
+_OTHER_HEADLINE_KINDS = {'large_realized_result', 'actual_liquidation', 'near_liquidation', 'large_reversal',
+                         'large_profit', 'large_loss', 'profit_giveback', 'profit_to_loss', 'pnl_sign_flip', 'loss_addition'}
 
 
 def money(value: Any) -> str:
@@ -50,7 +54,14 @@ def rounded_percent(value: Any, *, fraction: bool = False) -> tuple[str, bool]:
     return f'{rounded:.0f}', rounded != percent
 
 
-def normalize_display_numbers(text: str) -> str:
+def _display_quantity(value: Any) -> str:
+    quantity = abs(number(value))
+    if quantity < Decimal('0.01'):
+        return f'{quantity:f}'
+    return f'{quantity.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP):,.2f}'.rstrip('0').rstrip('.')
+
+
+def normalize_display_numbers(text: str, *, default_coin: str = '') -> str:
     qualifier = r'(?P<qualifier>约(?:为)?|超过|超|逾|至少|不低于|高于|大于|达到|达|不超过|至多|不足|低于|不到|少于)?'
     amount_pattern = re.compile(
         qualifier + r'\s*(?P<sign>[-−]?)(?P<amount>[\d,]+(?:\.\d+)?)\s*(?P<unit>万美元|万美金|亿美元|亿美金)')
@@ -83,15 +94,15 @@ def normalize_display_numbers(text: str) -> str:
 
     text = amount_pattern.sub(normalize_amount, text)
     quantity_pattern = re.compile(
-        r'(?<![\d.,])(?P<amount>[\d,]+(?:\.\d+)?)(?P<space>\s*)(?P<unit>枚?\s*)(?P<coin>BTC|ETH)\b')
+        r'(?<![\d.,])(?P<amount>[\d,]+(?:\.\d+)?)(?P<space>\s*)'
+        r'(?P<unit>枚\s*|(?=[A-Za-z]))(?:(?P<coin>[A-Za-z][A-Za-z0-9]*)\b)?')
 
     def normalize_quantity(match: re.Match[str]) -> str:
-        quantity = number(match.group('amount').replace(',', ''))
-        if abs(quantity) < Decimal('0.01'):
+        coin = match.group('coin') or default_coin
+        if coin not in ('BTC', 'ETH'):
             return match.group(0)
-        rounded = quantity.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        rendered = f'{rounded:,.2f}'.rstrip('0').rstrip('.')
-        return f'{rendered}{match.group("space")}{match.group("unit")}{match.group("coin")}'
+        rendered = _display_quantity(match.group('amount').replace(',', ''))
+        return f'{rendered}{match.group("space")}{match.group("unit")}{match.group("coin") or ""}'
 
     text = quantity_pattern.sub(normalize_quantity, text)
     percent_pattern = re.compile(qualifier + r'\s*(?P<sign>[-−]?)(?P<percent>[\d,]+(?:\.\d+)?)\s*[%％]')
@@ -169,6 +180,13 @@ def timestamp(value: Any) -> str:
     return datetime.fromtimestamp(int(value) / 1000, UTC).astimezone(ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d %H:%M')
 
 
+def _reader_time(value: Any, observed: Any, *, include_time: bool = True) -> str:
+    at = timestamp(value)
+    year = f'{at[:4]}年' if not observed or at[:4] != timestamp(observed)[:4] else ''
+    date = f'{year}{int(at[5:7])}月{int(at[8:10])}日'
+    return f'{date} {at[11:]}' if include_time else date
+
+
 def _execution_price(value: Any) -> str:
     amount=number(value)
     if abs(amount) >= 100:
@@ -180,33 +198,6 @@ def _execution_price(value: Any) -> str:
     if len(rendered.rsplit('.',1)[1]) == 1:
         return rendered+'0'
     return rendered
-
-
-def _high_win_execution_prices(event: dict[str, Any]) -> str | None:
-    evidence=event.get('evidence',{})
-    if 'asset_high_win_rate' not in evidence.get('highlights',[]):
-        return None
-    actions=evidence.get('actions') or {}
-    previous=evidence.get('previous_position') or {}
-    current=evidence.get('position') or {}
-    close_side='long' if number(previous.get('size',0)) > 0 else 'short'
-    if current:
-        open_side='long' if number(current.get('size',0)) > 0 else 'short'
-    else:
-        opened = [side for side in ('long', 'short') if number(actions.get(f'open_{side}_notional', 0)) > 0]
-        if len(opened) != 1:
-            return None
-        open_side = opened[0]
-    close_amount=number(actions.get(f'close_{close_side}_notional',0))
-    open_amount=number(actions.get(f'open_{open_side}_notional',0))
-    close_price=actions.get(f'close_{close_side}_average_execution_price_usd')
-    open_price=actions.get(f'open_{open_side}_average_execution_price_usd')
-    if close_amount <= 0 or open_amount <= 0 or close_price is None or open_price is None:
-        return None
-    coin=event.get('coin','')
-    return (f'窗口内{coin}{"多" if close_side == "long" else "空"}单平仓的加权成交价约为'
-            f'{_execution_price(close_price)}美元，{coin}{"多" if open_side == "long" else "空"}单开仓的加权成交价约为'
-            f'{_execution_price(open_price)}美元。')
 
 
 def source_url(event: dict[str, Any]) -> str:
@@ -315,27 +306,17 @@ def _ensure_account_action_amounts(title: str, content: str, event: dict[str, An
         r'(?:开仓|加仓|平仓|减仓|减持|开多|开空|平掉)[^。；，,]{0,50}?(?:多单|空单|开多|开空)(?:后再开[多空])?')
     has_amount = re.compile(r'(?:开仓|加仓|平仓|减仓|减持|增持|减少|开多|开空|平掉)[约\d,.\s]+(?:万美元|亿美元)')
     has_net_amount = re.compile(r'(?:净)?(?:增持|减持|增加|减少|加仓|减仓)[^。；]{0,80}?(?:价值|金额|估值)[约\d,.\s]+(?:万美元|亿美元)')
-    if not has_amount.search(content) and not has_net_amount.search(content):
+    if not has_amount.search(content) and not has_net_amount.search(content) and not _matches_current_action(content, event):
         if action_pattern.search(content):
             content = action_pattern.sub(detail, content, count=1)
         else:
             content = content.rstrip('。！？') + '。' + detail + '。'
-    if not has_amount.search(title):
+    if not has_amount.search(title) and not _matches_current_action(title, event):
         subject = title.find('某地址')
         if subject >= 0:
             title = title[:subject] + '某地址' + detail
         elif action_pattern.search(title):
             title = action_pattern.sub(detail, title, count=1)
-    change = snapshot_net_change(event.get('evidence', {}))
-    operation_only = not set(event.get('kinds', [])).intersection(
-        {'large_realized_result', 'actual_liquidation', 'near_liquidation', 'large_reversal',
-         'large_profit', 'large_loss', 'profit_giveback', 'profit_to_loss', 'pnl_sign_flip', 'loss_addition'})
-    if change and number(change['estimated_value']) > 0 and operation_only:
-        description = _highlight_action_description(event['evidence'], str(event.get('coin', '')))
-        if description:
-            subject = re.search(r'某地址|该地址|地址', title)
-            if subject:
-                title = title[:subject.start()] + '某地址' + description
     return title, content
 
 
@@ -407,6 +388,37 @@ def _validate_action_chronology(draft: DraftBrief, event: dict[str, Any]) -> Non
                     raise ValueError('Action chronology requires matching execution sequence')
 
 
+def _matches_current_action(text: str, event: dict[str, Any]) -> bool:
+    evidence = event.get('evidence', {})
+    change = snapshot_net_change(evidence)
+    if not change or number(change['estimated_value']) <= 0:
+        return False
+    coin = str(event.get('coin', '')).rsplit(':', 1)[-1]
+    side = change['side'][0]
+    clauses = re.split(r'[，,；;。！？]', re.sub(r'(?<=\d),(?=\d)', '', text))
+    for clause in clauses:
+        if not re.search(rf'{re.escape(coin)}\s*{side}(?:单|仓)', clause):
+            continue
+        if change['closed']:
+            if re.search(r'清仓|清掉|清空|平掉(?:全部|剩余)|已无', clause):
+                return True
+            continue
+        directions = {'增持': r'增持|增仓|加仓|开仓|开[多空]|加码|增至|升至',
+                      '减少': r'减持|减少|减仓|降至|缩减|减至',
+                      '反手': r'反手|由[^。]{0,50}转[多空]'}
+        if not re.search(directions[change['direction']], clause):
+            continue
+        amount = money(change['estimated_value']).replace('约', '').replace(',', '').replace(' ', '')
+        if re.search(rf'(?<![\d.]){re.escape(amount)}', clause.replace(' ', '')):
+            return True
+        current = evidence.get('position') or {}
+        if current.get('notional') is not None and re.search(r'降至|增至|升至|减至|持有', clause):
+            position_amount = money(current['notional']).replace('约', '').replace(',', '').replace(' ', '')
+            if re.search(rf'(?<![\d.]){re.escape(position_amount)}', clause.replace(' ', '')):
+                return True
+    return False
+
+
 def format_news(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
     contract = str(event.get('coin', ''))
     display_coin = contract.rsplit(':', 1)[-1]
@@ -418,6 +430,7 @@ def format_news(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
     draft = normalize_account_copy(draft, event)
     draft = normalize_position_words(draft, event)
     content = draft.content.strip()
+    content = content.removesuffix('\n' + footer(event)).rstrip()
     for prefix in (ODAILY_PREFIX, 'Odaily星球日报讯', PREFIX, '据 Odaily 监测，'):
         if content.startswith(prefix):
             content = content.removeprefix(prefix).lstrip()
@@ -428,12 +441,6 @@ def format_news(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
     if first_address and first_address.group() == '该地址':
         body = body[:first_address.start()] + '某地址' + body[first_address.end():]
     body = body.replace('该地址', '其')
-    price_sentence=_high_win_execution_prices(event)
-    if price_sentence and not any(term in body for term in ('加权成交价','平均成交价','成交均价')):
-        body=body.rstrip()
-        if body and body[-1] not in '。！？':
-            body+='。'
-        body+=price_sentence
     title = scenario_title(event) or normalized.title
     normalized_account_copy = normalize_account_copy(DraftBrief(title=title, content=body), event)
     title, body = normalized_account_copy.title, normalized_account_copy.content
@@ -444,8 +451,9 @@ def format_news(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
     title = _remove_sample_timestamps(title)
     body = _remove_sample_timestamps(body)
     body = _ACCOUNT_PNL_QUALIFIER_PATTERN.sub('', body)
-    title = normalize_display_numbers(title)
-    body = normalize_display_numbers(body)
+    body = _TRADE_PNL_QUALIFIER_PATTERN.sub('', body)
+    title = normalize_display_numbers(title, default_coin=display_coin)
+    body = normalize_display_numbers(body, default_coin=display_coin)
     title = normalize_reader_terms(title)
     body = normalize_reader_terms(body)
     # Final deterministic attribution pass covers all Hyperliquid scenarios and
@@ -459,11 +467,16 @@ def format_news(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
     if len(event.get('addresses', [])) == 1:
         labels = set(evidence.get('highlights', []))
         operation = _highlight_action_description(evidence, contract)
+        short_name = evidence.get('address_short_names', {}).get(first_address) or display_name
         if ('highlighted_address_action' in event.get('kinds', []) and operation and
-                not set(event.get('kinds', [])).intersection({'large_realized_result', 'actual_liquidation',
-                    'near_liquidation', 'large_reversal', 'large_profit', 'large_loss',
-                    'profit_giveback', 'profit_to_loss', 'pnl_sign_flip', 'loss_addition'})):
-            title = (display_name or '某地址') + normalize_display_numbers(operation).replace(' ', '')
+                not set(event.get('kinds', [])).intersection(_OTHER_HEADLINE_KINDS)):
+            authored = normalize_display_numbers(normalized.title, default_coin=display_coin)
+            authored = re.sub(r'^(?:合约账户|账户)?(?:累计|总)(?:亏损|盈利).*?(?:，|,(?!\d))\s*', '', authored)
+            subjects = (('某地址', '该地址', display_name, short_name) if display_name else ('某地址', '该地址'))
+            if any(subject and subject in authored for subject in subjects) and _matches_current_action(authored, event):
+                title = normalize_reader_terms(authored)
+            else:
+                title = '某地址' + normalize_display_numbers(operation).replace(' ', '')
         total = _account_total_sample(evidence.get('history', {}), as_of_ms=event.get('observed_ms'))
         total_time = total.get('observed_ms', total.get('history_sample_ms')) if total else None
         if (labels.intersection({'official_account_high_profit', 'account_high_profit', 'historical_loss'}) and
@@ -471,56 +484,18 @@ def format_news(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
                 0 <= int(event['observed_ms']) - int(total_time) <= ACCOUNT_PNL_MAX_AGE_MS):
             body = re.sub(r'(?:其|该地址)(?:的)?(?:合约)?账户(?:累计|总)(?:亏损|盈利|收益)[^。！？]*[。！？]', '', body)
         if display_name:
-            body = re.sub(r'(?:某地址|该地址)', lambda _: display_name, body, count=1)
-            title = re.sub(r'(?:某地址|该地址)', lambda _: display_name, title, count=1)
-            explanation = naming_explanation(event.get('evidence', {}).get('address_name_evidence', {}).get(first_address), event)
-            if explanation and not naming_explanation_already_present(body, explanation):
-                body = body.rstrip('。！？') + '。' + explanation
+            first_sentence = re.split(r'[。！？]', body, maxsplit=1)[0]
+            if re.sub(r'\s+', '', display_name) not in re.sub(r'\s+', '', first_sentence):
+                if short_name != display_name and short_name in body:
+                    body = body.replace(short_name, display_name, 1)
+                elif '某地址' in body:
+                    body = body.replace('某地址', display_name, 1)
+                else:
+                    body = display_name + '，' + body
+            if display_name != short_name:
+                title = title.replace(display_name, short_name, 1)
+            title = re.sub(r'某地址|该地址', lambda _: short_name, title, count=1)
     return DraftBrief(title=title, content=ODAILY_PREFIX + PREFIX + body + '\n' + footer(event))
-
-
-def naming_explanation(row: dict[str, Any] | None, event: dict[str, Any]) -> str | None:
-    """Explain only a verifiable, pre-event asset highlight from the saved naming snapshot."""
-    if not row or row.get('kind') != 'stable':
-        return None
-    checked, observed = row.get('checked_ms'), event.get('observed_ms')
-    if not checked or not observed or not 0 <= int(observed) - int(checked) <= 7 * 86400000:
-        return None
-    selected = (row.get('evidence') or {}).get('selected_dimension')
-    if selected not in ('asset_profit', 'asset_win_rate'):
-        return None
-    dimensions = (row.get('coverage') or {}).get('dimensions', [])
-    dimension = next((d for d in dimensions if d.get('evidence_id') == selected and d.get('available')), None)
-    if not dimension:
-        return None
-    name = str(row.get('current_name') or '')
-    matches = [(coin, asset) for coin, asset in (dimension.get('data') or {}).items()
-               if isinstance(asset, dict) and coin.rsplit(':', 1)[-1] in name]
-    if len(matches) != 1:
-        return None
-    coin, asset = matches[0]
-    end = asset.get('last_observed_fill_ms') or asset.get('window_end_ms') or dimension.get('window_end_ms')
-    start = asset.get('first_observed_fill_ms') or asset.get('window_start_ms') or dimension.get('window_start_ms')
-    if not start or not end or int(end) > int(observed) or int(start) > int(end):
-        return None
-    interval = f'{timestamp(start)[:10]}至{timestamp(end)[:10]}'
-    short_coin = coin.rsplit(':', 1)[-1]
-    if selected == 'asset_profit' and asset.get('closed_pnl_less_fees') is not None and number(asset['closed_pnl_less_fees']) > 0:
-        return f'在{interval}观察到的成交中，其{short_coin}交易净盈利{money(asset["closed_pnl_less_fees"]).replace(" ", "")}（扣手续费，不含资金费）。'
-    if selected == 'asset_win_rate' and asset.get('win_rate') is not None and int(asset.get('rounds') or 0) > 0:
-        rate, approximate = rounded_percent(asset['win_rate'], fraction=True)
-        return f'在{interval}观察到的成交中，其{short_coin}完成{asset["rounds"]}个完整交易轮，胜率{"约" if approximate else ""}{rate}%。'
-    return None
-
-
-def naming_explanation_already_present(body: str, explanation: str) -> bool:
-    if '胜率' in explanation:
-        rate = re.search(r'胜率约?\d+%', explanation)
-        return bool(rate and re.sub(r'\s+', '', rate.group()) in re.sub(r'\s+', '', body))
-    amount = re.search(r'(?:约)?[\d,.]+(?:万|亿)美元', explanation)
-    coin = re.search(r'其([A-Za-z0-9]+)交易净盈利', explanation)
-    return bool(amount and coin and '盈利' in body and coin.group(1) in body and
-                amount.group() in re.sub(r'\s+', '', body))
 
 
 def normalize_position_words(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
@@ -725,19 +700,20 @@ def _highlight_action_description(evidence: dict[str, Any], coin: str) -> str | 
     return None
 
 
-def _position_material(raw: dict[str, Any] | None, *, include_pnl: bool = False) -> dict[str, Any] | None:
+def _position_material(raw: dict[str, Any] | None, *, include_pnl: bool = False, coin: str = '') -> dict[str, Any] | None:
     if not raw:
         return None
+    coin = str(raw.get('coin') or coin).rsplit(':', 1)[-1]
+    quantity = abs(number(raw['size']))
     facts = {'direction': '多单' if number(raw['size']) > 0 else '空单',
-             'quantity': str(abs(number(raw['size']))), 'position_value_usd': raw['notional']}
-    if raw.get('mark') is not None and number(raw['mark']) > 0:
-        facts['position_valuation_reference_price_usd'] = raw['mark']
+             'quantity': _display_quantity(quantity) if coin in ('BTC', 'ETH') else str(quantity),
+             'position_value_usd': raw['notional']}
     if include_pnl:
         facts['floating_pnl_usd'] = raw['unrealized_pnl']
     return facts
 
 
-def _highlight_material(evidence: dict[str, Any], coin: str) -> dict[str, Any]:
+def _highlight_material(evidence: dict[str, Any], coin: str, observed: Any = None) -> dict[str, Any]:
     history = evidence.get('history', {})
     asset = history.get('assets', {}).get(coin, {})
     labels = evidence.get('highlights', [])
@@ -745,9 +721,19 @@ def _highlight_material(evidence: dict[str, Any], coin: str) -> dict[str, Any]:
     if 'asset_high_win_rate' in labels and asset.get('rounds', 0) > 0 and asset.get('win_rate') is not None:
         facts['asset_win_rate'] = asset['win_rate']
         facts['asset_trade_rounds'] = asset['rounds']
+        if asset.get('wins') is not None:
+            facts['asset_winning_rounds'] = asset['wins']
+        net = completed_round_net_pnl(asset)
+        if net is not None:
+            facts['asset_completed_round_net_pnl_usd'] = str(net)
     if 'asset_high_profit' in labels and asset.get('last_30d_closed_pnl_less_fees') is not None:
         facts['asset_trading_pnl_usd'] = asset['last_30d_closed_pnl_less_fees']
-        facts['asset_trading_window'] = '近30天'
+        coverage = history.get('api_coverage') or {}
+        monthly_end = history.get('end_ms')
+        if (monthly_end and coverage.get('pagination_complete') is True
+                and coverage.get('oldest_returned_ms') is not None
+                and int(coverage['oldest_returned_ms']) <= int(monthly_end) - 30 * 86_400_000):
+            facts['asset_trading_window'] = '近30天'
     if 'historical_loss' in labels:
         loss = history.get('official_account_loss', {})
         threshold = number(evidence.get('threshold_rules', {}).get('historical_loss', '20000000'))
@@ -773,21 +759,21 @@ def _highlight_material(evidence: dict[str, Any], coin: str) -> dict[str, Any]:
         asset_start = asset.get('first_observed_fill_ms', history.get('first_observed_fill_ms'))
         asset_end = asset.get('last_observed_fill_ms', history.get('last_observed_fill_ms'))
     if asset_start is not None and asset_end is not None and any(k.startswith('asset_') for k in facts):
-        facts['asset_trading_period'] = [timestamp(asset_start)[:10], timestamp(asset_end)[:10]]
+        facts['asset_trading_period'] = [_reader_time(at, observed, include_time=False) for at in (asset_start, asset_end)]
     if 'account_trading_pnl_usd' in facts and history.get('first_observed_fill_ms') is not None and history.get('last_observed_fill_ms') is not None:
         facts['account_trading_period'] = [timestamp(history['first_observed_fill_ms'])[:10], timestamp(history['last_observed_fill_ms'])[:10]]
     return facts
 
 
-def _action_material(raw: dict[str, Any], highlights: list[str], kinds: list[str]) -> dict[str, Any]:
+def _action_material(raw: dict[str, Any], highlights: list[str], kinds: list[str], coin: str, observed: Any) -> dict[str, Any]:
     facts = {key: value for key, value in raw.items()
              if key not in ('fill_keys', 'first_fill_ms', 'last_fill_ms')
              and not key.endswith('_quantity')}
     sequence = raw.get('execution_sequence')
     if sequence:
         facts['execution_sequence'] = [
-            {'action': leg['action'], 'quantity': str(leg['quantity']), 'notional': str(leg['notional']),
-             'period': [timestamp(leg['first_fill_ms']), timestamp(leg['last_fill_ms'])]}
+            {'action': leg['action'], 'quantity': _display_quantity(leg['quantity']) if coin in ('BTC', 'ETH') else str(leg['quantity']), 'notional': str(leg['notional']),
+             'period': [_reader_time(leg[field], observed) for field in ('first_fill_ms', 'last_fill_ms')]}
             for leg in sequence]
     if 'asset_high_win_rate' in highlights and 'large_realized_result' not in kinds:
         facts.pop('closed_pnl', None)
@@ -795,30 +781,60 @@ def _action_material(raw: dict[str, Any], highlights: list[str], kinds: list[str
     return facts
 
 
+def _display_story(raw: dict, coin: str, observed: int) -> dict:
+    """Render precision and date boundaries without turning facts into boilerplate."""
+    displayed = {}
+    coin = str(raw.get('coin') or coin).rsplit(':', 1)[-1]
+    for key, value in raw.items():
+        if value is None or key == 'valuation_basis':
+            continue
+        if key.endswith('_ms'):
+            displayed[key[:-3] + '_time'] = _reader_time(value, observed)
+        elif isinstance(value, dict):
+            displayed[key] = _display_story(value, coin, observed)
+        elif isinstance(value, list):
+            displayed[key] = [_display_story(item, coin, observed) if isinstance(item, dict) else item for item in value]
+        elif key.endswith('quantity') and coin in ('BTC', 'ETH'):
+            displayed[key] = _display_quantity(value)
+        elif key.endswith(('_cost_usd', '_average_usd')):
+            displayed[key] = _execution_price(value)
+        else:
+            displayed[key] = value
+    return displayed
+
+
 def writer_material(event: dict[str, Any]) -> dict[str, Any]:
     """Allowlist editorial facts. Full provenance remains in the admin evidence."""
     from .dashboard import KIND_LABELS
+    from .naming import naming_fact
     e, kinds = event['evidence'], event['kinds']
+    observed = event.get('observed_ms')
     pnl_kinds={'large_profit','large_loss','profit_giveback','profit_to_loss','pnl_sign_flip'}
     kind_set=set(kinds)
     loss_addition_context='loss_addition' in kind_set and not kind_set.intersection(pnl_kinds)
     show_pnl = bool(kind_set.intersection(pnl_kinds | {'near_liquidation'}))
-    facts: dict[str, Any] = {'position': _position_material(e.get('position'), include_pnl=show_pnl)}
+    coin = str(event['coin']).rsplit(':', 1)[-1]
+    facts: dict[str, Any] = {'position': _position_material(e.get('position'), include_pnl=show_pnl, coin=coin)}
     addresses = event.get('addresses', [])
     if len(addresses) == 1 and addresses[0] in e.get('address_names', {}):
-        explanation = naming_explanation(e.get('address_name_evidence', {}).get(addresses[0]), event)
-        if explanation:
-            facts['address_naming_evidence'] = explanation
+        address = addresses[0]
+        name = e['address_names'][address]
+        facts['address_identity'] = {'body': name, 'title': e.get('address_short_names', {}).get(address, name)}
+        proof = naming_fact(e.get('address_name_evidence', {}).get(address), event)
+        if proof:
+            facts['address_identity']['evidence'] = _display_story(proof, coin, event['observed_ms'])
+    if e.get('recent_trade_story'):
+        facts['recent_trade_story'] = _display_story(e['recent_trade_story'], coin, event['observed_ms'])
     if e.get('previous_position'):
         facts['previous_position'] = _position_material(
-            e['previous_position'], include_pnl=show_pnl or loss_addition_context)
+            e['previous_position'], include_pnl=show_pnl or loss_addition_context, coin=coin)
     if loss_addition_context and e.get('previous_position'):
         previous_loss=number(e['previous_position'].get('unrealized_pnl',0))
         if previous_loss < 0:
             facts['floating_loss_before_addition_usd']=str(abs(previous_loss))
     change = e.get('news_change')
     if change and not loss_addition_context:
-        facts['change_period'] = [timestamp(change['previous_observed_ms']), timestamp(change['observed_ms'])]
+        facts['change_period'] = [_reader_time(change[field], observed) for field in ('previous_observed_ms', 'observed_ms')]
         if show_pnl and change.get('previous_floating_pnl') is not None:
             facts['previous_floating_pnl_usd'] = change['previous_floating_pnl']
     for kind in ('oi_share', 'market_cap_share'):
@@ -835,11 +851,11 @@ def writer_material(event: dict[str, Any]) -> dict[str, Any]:
         if e.get('episode_peak_ms') is not None:
             facts['peak_time'] = timestamp(e['episode_peak_ms'])
     if e.get('net_position_change'):
-        facts['net_position_change'] = e['net_position_change']
+        facts['net_position_change'] = _display_story(e['net_position_change'], coin, event.get('observed_ms', 0))
     if 'highlighted_address_action' in kinds or 'loss_addition' in kinds:
         net = snapshot_net_change(e)
         if net:
-            facts['net_position_change'] = net
+            facts['net_position_change'] = _display_story(net, coin, event.get('observed_ms', 0))
     if 'position' in e:
         facts['current_position_status'] = '持仓' if e['position'] else '空仓'
     if e.get('previous_reported_floating_pnl') is not None and not loss_addition_context:
@@ -847,13 +863,13 @@ def writer_material(event: dict[str, Any]) -> dict[str, Any]:
         if e.get('previous_reported_floating_pnl_ms') is not None:
             facts['pnl_change_period'] = [timestamp(e['previous_reported_floating_pnl_ms']), timestamp(event['observed_ms'])]
     if e.get('actions'):
-        facts['actions'] = _action_material(e['actions'], e.get('highlights', []), kinds)
+        facts['actions'] = _action_material(e['actions'], e.get('highlights', []), kinds, coin, observed)
         if e['actions'].get('first_fill_ms') is not None:
-            facts['action_period'] = [timestamp(e['actions']['first_fill_ms']), timestamp(e['actions']['last_fill_ms'])]
+            facts['action_period'] = [_reader_time(e['actions'][field], observed) for field in ('first_fill_ms', 'last_fill_ms')]
     if e.get('completed_round_results'):
         facts['completed_round_results'] = e['completed_round_results']
     if 'highlighted_address_action' in kinds:
-        facts['historical_highlights'] = _highlight_material(e, event['coin'])
+        facts['historical_highlights'] = _highlight_material(e, event['coin'], observed)
     p = e.get('position')
     if p and p.get('liquidation') is not None and any(k in kinds for k in ('large_loss', 'near_liquidation')):
         mark, liq = number(p['mark']), number(p['liquidation'])
@@ -870,7 +886,7 @@ def writer_material(event: dict[str, Any]) -> dict[str, Any]:
         facts['sides'] = e['sides']
         facts['side_totals_usd'] = {side: str(sum((number(e['positions'][a]['notional']) for a in addresses), Decimal(0)))
                                     for side, addresses in e['sides'].items()}
-        facts['positions'] = {a: _position_material(p) for a, p in e['positions'].items()}
+        facts['positions'] = {a: _position_material(p, coin=coin) for a, p in e['positions'].items()}
         from .detector import highlights
         from .models import Rules
         defaults = Rules()
@@ -878,6 +894,6 @@ def writer_material(event: dict[str, Any]) -> dict[str, Any]:
                          for k, v in e.get('threshold_rules', {}).items() if hasattr(defaults, k)})
         facts['address_highlights'] = {a: _highlight_material({'history': h,
             'highlights': highlights(h, event['coin'], rules),
-            'threshold_rules': e.get('threshold_rules', {})}, event['coin'])
+            'threshold_rules': e.get('threshold_rules', {})}, event['coin'], observed)
             for a, h in e.get('histories', {}).items()}
     return {'coin': event['coin'], 'trigger_rules': [KIND_LABELS.get(k, k) for k in kinds], 'facts': facts}
