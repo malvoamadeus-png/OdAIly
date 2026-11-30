@@ -123,6 +123,17 @@ def with_recent_trade_story(store, event: dict[str, Any]) -> dict[str, Any]:
     if not recent:
         return event
     story: dict[str, Any] = {'actions': recent}
+    current = snapshot_net_change(evidence)
+    latest = recent[-1]
+    previous = latest['net_change']
+    if (current and current['direction'] == previous['direction'] == '减少'
+            and current['side'] == previous['side']
+            and not current['closed'] and not previous['closed']
+            and int(cutoff) - latest['last_fill_ms'] <= 36 * 60 * 60 * 1000):
+        story['previous_same_side_reduction'] = {
+            'last_fill_ms': latest['last_fill_ms'], 'side': previous['side'],
+            'reduction_value_usd': previous['estimated_value'],
+        }
     losses = {}
     for action in recent:
         closing = action.get('closing_result')
@@ -133,9 +144,13 @@ def with_recent_trade_story(store, event: dict[str, Any]) -> dict[str, Any]:
             if pnl < 0 and (side not in losses or pnl < number(losses[side]['closing_result']['pnl_usd'])):
                 losses[side] = action
     if len(losses) == 2:
+        ordered_losses = sorted(losses.values(), key=lambda action: action['last_fill_ms'])
         story['opposite_side_closing_losses'] = {
             'combined_pnl_usd': str(sum(number(action['closing_result']['pnl_usd']) for action in losses.values())),
-            'closes': [{'side': side, 'last_fill_ms': action['last_fill_ms']} for side, action in losses.items()],
+            'closes': [{**action['closing_result'], 'last_fill_ms': action['last_fill_ms'],
+                        'previous_position_value_usd': action['previous_position_value_usd'],
+                        'execution_order': action.get('execution_order')}
+                       for action in ordered_losses],
         }
     return {**event, 'evidence': {**evidence, 'recent_trade_story': story}}
 
@@ -155,6 +170,7 @@ def _recent_actions(candidates: list[dict], cutoff: int) -> list[dict]:
             continue
         path = actions.get('execution_sequence') or []
         fact = {'first_fill_ms': int(start), 'last_fill_ms': int(end), 'net_change': change,
+                'previous_position_value_usd': (evidence.get('previous_position') or {}).get('notional'),
                 'position_after_value_usd': (evidence.get('position') or {}).get('notional')}
         if len(closing_sides) == 1 and actions.get('ordinary_closed_pnl') is not None:
             side = closing_sides[0]

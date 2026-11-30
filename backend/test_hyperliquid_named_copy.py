@@ -126,6 +126,7 @@ def test_clearance_keeps_verified_multi_day_story_and_deduplicates_fills(tmp_pat
     story = writer_material(event)['facts']['recent_trade_story']
     assert len(story['actions']) == 2
     assert story['opposite_side_closing_losses']['combined_pnl_usd'] == '-4274662.321424'
+    assert [row['pnl_usd'] for row in story['opposite_side_closing_losses']['closes']] == ['-3336937.378834', '-937724.942590']
     assert story['actions'][1]['execution_order'] == ['close_short', 'open_long']
     draft = DraftBrief(title='某地址多空两次平仓亏约427万美元，今晨再清仓BTC多单',
                        content='某地址今晨清掉剩余价值约2487万美元的BTC多单。此前先亏损平多，随后亏损平空，随即再次做多。')

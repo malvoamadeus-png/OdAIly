@@ -211,6 +211,7 @@ def test_profit_name_and_writer_use_the_same_verified_short_story(tmp_path):
     assert proof['earlier_position_snapshot']['position_value_usd'] == '35407744'
     assert 'first_open_time' not in proof and 'holding_duration_minutes' not in proof
     assert facts['recent_trade_story']['actions'][0]['net_change']['side'] == '空单'
+    assert facts['recent_trade_story']['previous_same_side_reduction']['reduction_value_usd'] == '2719999.80'
     final = format_news(DraftBrief(title='某地址再减持约352万美元BTC空单',
         content='某地址早前减持BTC空单，今晨继续减仓，仍持有价值约2402万美元的BTC空单。10月底，他已持有约3541万美元ETH空单。'), event)
     assert final.title.startswith('ETH做空爆赚千万美元0x12再减持')
