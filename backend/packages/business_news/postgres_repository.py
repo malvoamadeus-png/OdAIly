@@ -139,7 +139,9 @@ class PostgresBusinessNewsRepository:
             groups=[dict(r) for r in c.execute('SELECT chat_id,chat_title,chat_username,customer_name,is_enabled,discovered_at,updated_at,last_message_at FROM business_telegram_groups ORDER BY discovered_at DESC,chat_title').fetchall()]
         for item in items:
             for k in ('push_result','plugin_notice_result'):
-                if isinstance(item.get(k),str):item[k]=_as_json(item[k])
+                value = item.get(k)
+                if value is not None and not isinstance(value, str):
+                    item[k] = json.dumps(value, ensure_ascii=False, sort_keys=True)
         return {'items':items,'groups':groups,'total':total,'page':page,'page_size':size}
     def save_group(self,*,chat_id,customer_name,enabled):
         chat_id=str(chat_id or '').strip(); name=str(customer_name or '').strip()[:80]
