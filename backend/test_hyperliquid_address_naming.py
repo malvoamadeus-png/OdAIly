@@ -212,9 +212,11 @@ def test_profit_name_and_writer_use_the_same_verified_short_story(tmp_path):
     assert 'first_open_time' not in proof and 'holding_duration_minutes' not in proof
     assert facts['recent_trade_story']['actions'][0]['net_change']['side'] == '空单'
     assert facts['recent_trade_story']['previous_same_side_reduction']['reduction_value_usd'] == '2719999.80'
-    final = format_news(DraftBrief(title='某地址再减持约352万美元BTC空单',
+    assert facts['recent_trade_story']['previous_same_side_reduction']['reduction_value_usd_display'] == '约272万美元'
+    final = format_news(DraftBrief(title='ETH做空爆赚千万美元的某地址再减持约352万美元BTC空单',
         content='某地址早前减持BTC空单，今晨继续减仓，仍持有价值约2402万美元的BTC空单。10月底，他已持有约3541万美元ETH空单。'), event)
     assert final.title.startswith('ETH做空爆赚千万美元0x12再减持')
+    assert final.title.count('ETH做空爆赚千万美元') == 1
     assert final.content.startswith('Odaily星球日报讯 据Odaily监测，ETH做空爆赚千万美元的交易员0x12')
     assert '观察到的' not in final.content
 

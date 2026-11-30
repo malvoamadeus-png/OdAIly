@@ -298,8 +298,11 @@ def _account_action_detail(event: dict[str, Any]) -> str | None:
 
 def _ensure_account_action_amounts(title: str, content: str, event: dict[str, Any]) -> tuple[str, str]:
     """Keep account-result copy from collapsing a supported action to a bare verb."""
-    detail = _account_action_detail(event) or _highlight_action_description(
-        event.get('evidence', {}), str(event.get('coin', '')))
+    evidence = event.get('evidence', {})
+    overview = _highlight_action_description(evidence, str(event.get('coin', '')))
+    net = snapshot_net_change(evidence)
+    plain_clearance = (net and net['closed'] and not set(event.get('kinds', [])).intersection(_OTHER_HEADLINE_KINDS))
+    detail = overview if plain_clearance else _account_action_detail(event) or overview
     if not detail:
         return title, content
     action_pattern = re.compile(
@@ -484,6 +487,14 @@ def format_news(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
                 0 <= int(event['observed_ms']) - int(total_time) <= ACCOUNT_PNL_MAX_AGE_MS):
             body = re.sub(r'(?:其|该地址)(?:的)?(?:合约)?账户(?:累计|总)(?:亏损|盈利|收益)[^。！？]*[。！？]', '', body)
         if display_name:
+            if display_name != short_name:
+                # The model may echo the feature before the subject placeholder.
+                # Insert the canonical attribution just once.
+                feature = short_name.rsplit('0x', 1)[0]
+                duplicate = re.compile(rf'{re.escape(feature)}\s*(?:的\s*)?(?:交易员\s*)?'
+                                       rf'(?=某地址|该地址|{re.escape(short_name)}|{re.escape(display_name)})')
+                title = duplicate.sub('', title)
+                body = duplicate.sub('', body)
             first_sentence = re.split(r'[。！？]', body, maxsplit=1)[0]
             if re.sub(r'\s+', '', display_name) not in re.sub(r'\s+', '', first_sentence):
                 if short_name != display_name and short_name in body:
@@ -800,6 +811,9 @@ def _display_story(raw: dict, coin: str, observed: int) -> dict:
             displayed[key] = _execution_price(value)
         else:
             displayed[key] = value
+            if key in {'estimated_value', 'reduction_value_usd', 'previous_position_value_usd',
+                       'position_after_value_usd', 'pnl_usd', 'combined_pnl_usd', 'net_profit_usd'}:
+                displayed[key + '_display'] = money(abs(number(value))).replace(' ', '')
     return displayed
 
 
@@ -862,7 +876,13 @@ def writer_material(event: dict[str, Any]) -> dict[str, Any]:
         facts['previous_reported_floating_pnl_usd'] = e['previous_reported_floating_pnl']
         if e.get('previous_reported_floating_pnl_ms') is not None:
             facts['pnl_change_period'] = [timestamp(e['previous_reported_floating_pnl_ms']), timestamp(event['observed_ms'])]
-    if e.get('actions'):
+    narrative_clearance = (
+        facts.get('net_position_change', {}).get('closed') and 'highlighted_address_action' in kinds
+        and not kind_set.intersection(_OTHER_HEADLINE_KINDS)
+        and e.get('recent_trade_story', {}).get('opposite_side_closing_losses'))
+    if narrative_clearance and observed:
+        facts['observed_time'] = _reader_time(observed, observed)
+    if e.get('actions') and not narrative_clearance:
         facts['actions'] = _action_material(e['actions'], e.get('highlights', []), kinds, coin, observed)
         if e['actions'].get('first_fill_ms') is not None:
             facts['action_period'] = [_reader_time(e['actions'][field], observed) for field in ('first_fill_ms', 'last_fill_ms')]

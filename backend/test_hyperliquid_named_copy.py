@@ -123,11 +123,14 @@ def test_clearance_keeps_verified_multi_day_story_and_deduplicates_fills(tmp_pat
              'evidence': {'position': None, 'previous_position': position(418), 'highlights': ['historical_loss'],
                           'actions': {'first_fill_ms': NOW-100, 'last_fill_ms': NOW-50, 'close_long_notional': '23270000'}}}
     event = store.with_address_notes(event, include_trade_story=True)
-    story = writer_material(event)['facts']['recent_trade_story']
+    facts = writer_material(event)['facts']
+    story = facts['recent_trade_story']
     assert len(story['actions']) == 2
     assert story['opposite_side_closing_losses']['combined_pnl_usd'] == '-4274662.321424'
     assert [row['pnl_usd'] for row in story['opposite_side_closing_losses']['closes']] == ['-3336937.378834', '-937724.942590']
     assert story['actions'][1]['execution_order'] == ['close_short', 'open_long']
+    assert facts['net_position_change']['estimated_value_display'] == '约2,487万美元'
+    assert 'actions' not in facts
     draft = DraftBrief(title='某地址多空两次平仓亏约427万美元，今晨再清仓BTC多单',
                        content='某地址今晨清掉剩余价值约2487万美元的BTC多单。此前先亏损平多，随后亏损平空，随即再次做多。')
     final = format_news(draft, event)

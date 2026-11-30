@@ -147,7 +147,7 @@ def with_recent_trade_story(store, event: dict[str, Any]) -> dict[str, Any]:
         ordered_losses = sorted(losses.values(), key=lambda action: action['last_fill_ms'])
         story['opposite_side_closing_losses'] = {
             'combined_pnl_usd': str(sum(number(action['closing_result']['pnl_usd']) for action in losses.values())),
-            'closes': [{**action['closing_result'], 'last_fill_ms': action['last_fill_ms'],
+            'closes': [{**action['closing_result'], 'last_fill_ms': action['closing_result'].get('last_close_ms', action['last_fill_ms']),
                         'previous_position_value_usd': action['previous_position_value_usd'],
                         'execution_order': action.get('execution_order')}
                        for action in ordered_losses],
@@ -176,6 +176,10 @@ def _recent_actions(candidates: list[dict], cutoff: int) -> list[dict]:
             side = closing_sides[0]
             fact['closing_result'] = {'side': side, 'pnl_usd': actions['ordinary_closed_pnl'],
                                       'quantity': actions[f'close_{side}_quantity']}
+            close_stamps = [int(leg['last_fill_ms']) for leg in path
+                            if leg['action'] == f'close_{side}' and leg.get('last_fill_ms') is not None]
+            if close_stamps:
+                fact['closing_result']['last_close_ms'] = max(close_stamps)
         if len(path) >= 2:
             fact['execution_order'] = [leg['action'] for leg in path[:8]]
         scored.append((len(closing_sides) == 1, len(fills), fills, fact))
