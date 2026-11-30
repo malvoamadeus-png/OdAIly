@@ -31,6 +31,7 @@ from packages.x_processing.models import (
     NON_MAINSTREAM_MEDIA_SOURCE,
     SEARCH_FIRST_SOURCES,
     TaskRecord,
+    is_scheduled_jin10_task,
 )
 from packages.x_processing.repository import create_x_processing_repository
 from packages.x_processing.odaily_reference_source import fetch_odaily_reference_documents_from_api
@@ -295,6 +296,8 @@ class LocalPipelineProcessor:
             return [judge_stage, "search", "write", "format_publish", "publish"]
         if task.source == AI_SOURCE:
             return ["search", "judge_ai", "write", "format_publish", "publish"]
+        if is_scheduled_jin10_task(task):
+            return ["search", "format_publish", "publish"]
         if task.source == JIN10_SOURCE:
             return ["judge_jin10", "search", "write", "format_publish", "publish"]
         if task.source == NON_MAINSTREAM_MEDIA_SOURCE or task.source == MSX_SOURCE or task.source in COMPETITOR_SOURCES or task.source in SEARCH_FIRST_SOURCES:

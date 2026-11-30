@@ -562,6 +562,11 @@ def parse_args() -> argparse.Namespace:
     )
     macro_newsflash_run.add_argument("--interval", type=int, help="Override the poll interval in seconds.")
 
+    scheduled_jin10 = subparsers.add_parser("jin10-scheduled", help="Run or inspect scheduled Jin10 events.")
+    scheduled_jin10_actions = scheduled_jin10.add_subparsers(dest="jin10_scheduled_action", required=True)
+    for action in ("init-db", "status", "run"):
+        scheduled_jin10_actions.add_parser(action)
+
     predict_market = subparsers.add_parser(
         "predict-market",
         help="Discover new Predict.fun markets for manual review.",
@@ -2159,6 +2164,27 @@ def macro_newsflash_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def jin10_scheduled_command(args: argparse.Namespace) -> int:
+    import signal
+    from datetime import UTC, datetime
+
+    from packages.common.config import load_x_processing_settings
+    from packages.jin10_scheduled.store import ScheduledJin10Store
+    from packages.jin10_scheduled.worker import ScheduledJin10Worker
+
+    store = ScheduledJin10Store()
+    if args.jin10_scheduled_action == "status":
+        print(json.dumps(store.dashboard(datetime.now(UTC)), ensure_ascii=False, indent=2))
+        return 0
+    store.initialize()
+    if args.jin10_scheduled_action == "run":
+        worker = ScheduledJin10Worker(store, load_x_processing_settings())
+        signal.signal(signal.SIGTERM, lambda *_: worker.stopped.set())
+        signal.signal(signal.SIGINT, lambda *_: worker.stopped.set())
+        worker.run_forever()
+    return 0
+
+
 def predict_market_command(args: argparse.Namespace) -> int:
     from dataclasses import replace
 
@@ -2453,6 +2479,8 @@ def main() -> int:
             return stock_market_command(args)
         if args.command == "macro-newsflash":
             return macro_newsflash_command(args)
+        if args.command == "jin10-scheduled":
+            return jin10_scheduled_command(args)
         if args.command == "predict-market":
             return predict_market_command(args)
         if args.command == "predict-html":

@@ -128,6 +128,10 @@ class TaskRecord:
         object.__setattr__(self, "content", normalize_multiline_text(self.content))
 
 
+def is_scheduled_jin10_task(task: TaskRecord) -> bool:
+    return task.source == JIN10_SOURCE and "jin10_scheduled_event_id" in task.metadata
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineRecord:
     task_id: int

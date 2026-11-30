@@ -325,7 +325,9 @@ class XProcessingRepository(Protocol):
     ) -> None: ...
     def complete_search(self, task_id: int) -> None: ...
     def complete_search_duplicate(self, task_id: int, *, result: dict[str, Any]) -> None: ...
-    def complete_search_ready(self, task_id: int, *, candidate_id: int, result: dict[str, Any]) -> None: ...
+    def complete_search_ready(
+        self, task_id: int, *, candidate_id: int, result: dict[str, Any], ready_to_format: bool = False
+    ) -> None: ...
     def list_odaily_reference_documents(self, *, since: datetime) -> list[SearchDocument]: ...
     def list_active_candidate_documents(self) -> list[SearchDocument]: ...
     def create_candidate_for_task(self, task: TaskRecord, *, search_result: dict[str, Any]) -> tuple[int, bool]: ...
@@ -1186,7 +1188,9 @@ class PostgresXProcessingRepository:
             )
             self._set_task_status(conn, task_id, "duplicate")
 
-    def complete_search_ready(self, task_id: int, *, candidate_id: int, result: dict[str, Any]) -> None:
+    def complete_search_ready(
+        self, task_id: int, *, candidate_id: int, result: dict[str, Any], ready_to_format: bool = False
+    ) -> None:
         with self._connect() as conn:
             self._require_claim(conn, task_id)
             conn.execute(
@@ -1203,7 +1207,7 @@ class PostgresXProcessingRepository:
             )
             task = conn.execute("SELECT source FROM tasks WHERE id = %s", (task_id,)).fetchone()
             next_status = "searched" if task and task.get("source") in SEARCH_FIRST_SOURCES else "deduped"
-            self._set_task_status(conn, task_id, next_status)
+            self._set_task_status(conn, task_id, "written" if ready_to_format else next_status)
 
     def list_odaily_reference_documents(self, *, since: datetime) -> list[SearchDocument]:
         with self._connect(autocommit=True) as conn:
@@ -1956,7 +1960,9 @@ class InMemoryXProcessingRepository:
         )
         self._set_status(task_id, "duplicate")
 
-    def complete_search_ready(self, task_id: int, *, candidate_id: int, result: dict[str, Any]) -> None:
+    def complete_search_ready(
+        self, task_id: int, *, candidate_id: int, result: dict[str, Any], ready_to_format: bool = False
+    ) -> None:
         current = self.pipelines[task_id]
         self.pipelines[task_id] = PipelineRecord(
             **{
@@ -1968,7 +1974,8 @@ class InMemoryXProcessingRepository:
             }
         )
         task = self.tasks[task_id]
-        self._set_status(task_id, "searched" if task.source in SEARCH_FIRST_SOURCES else "deduped")
+        next_status = "searched" if task.source in SEARCH_FIRST_SOURCES else "deduped"
+        self._set_status(task_id, "written" if ready_to_format else next_status)
 
     def list_odaily_reference_documents(self, *, since: datetime) -> list[SearchDocument]:
         return [

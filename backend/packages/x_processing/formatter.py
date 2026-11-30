@@ -188,16 +188,21 @@ def format_brief(
     source_url: str | None = None,
     source_display_name: str | None = None,
     append_source_suffix: bool = False,
+    preserve_wording: bool = False,
 ) -> DraftBrief:
-    title = _normalize_title_spaces(_apply_common_replacements(draft.title.strip()))
-    title = _restore_fixed_account_names(_normalize_numeric_asset_spaces(title))
+    title = draft.title.strip()
+    if not preserve_wording:
+        title = _normalize_title_spaces(_apply_common_replacements(title))
+        title = _restore_fixed_account_names(_normalize_numeric_asset_spaces(title))
     prefix, content_body = _split_existing_prefix(draft.content)
-    content = _apply_common_replacements(content_body)
+    content = content_body if preserve_wording else _apply_common_replacements(content_body)
     if not content.strip():
         raise ValueError("writer output must contain title and content")
     content = _normalize_content_spaces(content)
     content = _restore_msx_notice_prefix(content)
-    content = _restore_fixed_account_names(_normalize_numeric_asset_spaces(content))
+    content = _normalize_numeric_asset_spaces(content)
+    if not preserve_wording:
+        content = _restore_fixed_account_names(content)
     if prefix:
         content = f"{prefix}{content}"
     content = _ensure_prefix(content)

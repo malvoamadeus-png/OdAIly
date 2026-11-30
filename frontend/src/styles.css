@@ -3811,6 +3811,38 @@ h2 {
   grid-template-columns: repeat(4, minmax(110px, 1fr)) 112px;
 }
 
+.scheduledJin10Table {
+  overflow-x: auto;
+}
+
+.scheduledJin10Table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.scheduledJin10Table th,
+.scheduledJin10Table td {
+  padding: 9px 10px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid #e1e5e9;
+}
+
+.scheduledJin10Table th,
+.scheduledJin10Table td:last-child {
+  white-space: nowrap;
+}
+
+.scheduledJin10Table small {
+  display: block;
+  color: #6b7680;
+}
+
+.scheduledJin10Table button + button {
+  margin-left: 4px;
+}
+
 .jin10SettingsForm {
   grid-template-columns: 100px minmax(110px, 0.5fr) minmax(120px, 0.5fr) minmax(260px, 2fr) 112px;
 }

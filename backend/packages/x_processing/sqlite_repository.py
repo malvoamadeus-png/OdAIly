@@ -497,11 +497,14 @@ class SQLiteXProcessingRepository:
             self._set_task_status(conn, task_id, "duplicate")
             conn.commit()
 
-    def complete_search_ready(self, task_id: int, *, candidate_id: int, result: dict[str, Any]) -> None:
+    def complete_search_ready(
+        self, task_id: int, *, candidate_id: int, result: dict[str, Any], ready_to_format: bool = False
+    ) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE x_task_pipeline SET candidate_id=?, search_result=?, search_completed_at=?, last_error=NULL, updated_at=? WHERE task_id=?", (candidate_id or None, _json(result), _iso(), _iso(), task_id))
             source = conn.execute("SELECT source FROM tasks WHERE id=?", (task_id,)).fetchone()
-            self._set_task_status(conn, task_id, "searched" if source and source["source"] in SEARCH_FIRST_SOURCES else "deduped")
+            next_status = "searched" if source and source["source"] in SEARCH_FIRST_SOURCES else "deduped"
+            self._set_task_status(conn, task_id, "written" if ready_to_format else next_status)
             conn.commit()
 
     def list_odaily_reference_documents(self, *, since: datetime) -> list[SearchDocument]:

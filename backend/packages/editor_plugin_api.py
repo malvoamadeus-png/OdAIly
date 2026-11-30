@@ -1094,6 +1094,39 @@ class EditorPluginNewsGenService:
         del actor
         return self.stock_market_store.dashboard()
 
+    def execute_scheduled_jin10(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> dict[str, Any]:
+        from packages.jin10_scheduled.store import ScheduledJin10Store
+
+        now = datetime.now(UTC)
+        store = ScheduledJin10Store()
+        action = payload.get("action")
+        if action == "list":
+            return store.dashboard(now)
+        if action == "create":
+            topic = payload.get("topic")
+            allow_auto = payload.get("allow_auto_publish", False)
+            if not isinstance(topic, str) or not 1 <= len(topic.strip()) <= 300 or type(allow_auto) is not bool:
+                raise EditorPluginApiError(HTTPStatus.BAD_REQUEST, "请输入有效话题和发布选项。")
+            try:
+                scheduled_at = datetime.fromisoformat(str(payload.get("scheduled_at")))
+            except ValueError:
+                raise EditorPluginApiError(HTTPStatus.BAD_REQUEST, "请输入有效的北京时间。") from None
+            if scheduled_at.tzinfo is None or scheduled_at <= now:
+                raise EditorPluginApiError(HTTPStatus.BAD_REQUEST, "请选择未来的北京时间。")
+            event_id = store.create(
+                topic=topic.strip(), scheduled_at=scheduled_at, allow_auto_publish=allow_auto, actor=actor.email,
+            )
+            return {"event_id": event_id}
+        if action in ("stop", "extend"):
+            event_id = payload.get("event_id")
+            if type(event_id) is not int or not 0 < event_id < 2**63:
+                raise EditorPluginApiError(HTTPStatus.BAD_REQUEST, "缺少有效的事件 ID。")
+            changed = store.stop(event_id, now) if action == "stop" else store.extend(event_id, now)
+            if not changed:
+                raise EditorPluginApiError(HTTPStatus.CONFLICT, "事件状态已改变，请刷新后再试。")
+            return {"event_id": event_id}
+        raise EditorPluginApiError(HTTPStatus.BAD_REQUEST, "无效的定时追踪操作。")
+
     def get_macro_newsflash(self, actor: AuthenticatedEditor) -> dict[str, Any]:
         del actor
         return self.macro_newsflash_store.dashboard()
@@ -1640,6 +1673,7 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
         "/console/gate-market/get",
         "/console/stock-market/get",
         "/console/macro-newsflash/get",
+        "/console/jin10-scheduled",
         "/console/hyperliquid-news/get",
         "/console/hyperliquid-news/address-naming-details",
         "/console/hyperliquid-news/address-note/save",
@@ -1936,6 +1970,10 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
                 actor = self.server.service.authenticate_console_admin(self.headers.get("Authorization"))
                 if self.path == "/console/data":
                     self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.execute_console_data(actor, self._read_json())})
+                    return
+                if self.path == "/console/jin10-scheduled":
+                    data = self.server.service.execute_scheduled_jin10(actor, self._read_json())
+                    self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
                     return
                 if self.path == "/console/newsflash-operations":
                     self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.execute_newsflash_operations(actor, self._read_json())})

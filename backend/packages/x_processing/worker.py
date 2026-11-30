@@ -33,7 +33,7 @@ from packages.newsflash_priority import (
 from packages.x_capture.naming import choose_effective_author_name
 from packages.x_capture.repository import XCaptureRepository
 
-from .ai_client import OpenAIResponsesClient, TextGenerationClient
+from .ai_client import OpenAIResponsesClient, TextGenerationClient, create_judge_ai_client
 from .formatter import format_brief, parse_draft_output
 from .known_title_subjects_config import load_known_title_subject_names
 from .models import (
@@ -59,6 +59,8 @@ from .models import (
     StageRunResult,
     STAGE_SPECS,
     TaskRecord,
+    DraftBrief,
+    is_scheduled_jin10_task,
     render_prompt_content,
 )
 from .publisher_config import (
@@ -531,20 +533,7 @@ class XProcessingWorker:
         )
 
     def _build_judge_ai_client(self) -> TextGenerationClient:
-        api_key = self.settings.judge_openai_api_key or self.settings.openai_api_key
-        if not api_key:
-            raise RuntimeError("Missing judge OpenAI API key")
-        return OpenAIResponsesClient(
-            api_key=api_key,
-            base_url=str(self.settings.judge_openai_base_url or self.settings.openai_base_url),
-            api_style=self.settings.judge_openai_api_style or self.settings.openai_api_style,
-            timeout_seconds=self.settings.request_timeout_seconds,
-            max_attempts=self.settings.retry.max_attempts,
-            backoff_seconds=self.settings.retry.backoff_seconds,
-            omit_reasoning_effort=self.settings.judge_omit_reasoning_effort,
-            chat_response_format_mode=self.settings.judge_chat_response_format_mode,
-            append_json_schema_to_prompt=self.settings.judge_append_json_schema_to_prompt,
-        )
+        return create_judge_ai_client(self.settings)
 
     def _build_search_ai_client(self) -> TextGenerationClient:
         api_key = self.settings.search_ai_review_openai_api_key or self.settings.openai_api_key
@@ -1085,6 +1074,7 @@ class XProcessingWorker:
         self.repository.complete_search_ready(
             task.id,
             candidate_id=candidate_id,
+            ready_to_format=is_scheduled_jin10_task(task),
             result={
                 **result,
                 "candidate_id": candidate_id,
@@ -1347,13 +1337,18 @@ class XProcessingWorker:
         if self._hyperliquid_blocked(task):
             return
         pipeline = self.repository.get_pipeline(task.id)
-        if not pipeline.draft_title or not pipeline.draft_content:
+        use_original = is_scheduled_jin10_task(task)
+        if not use_original and (not pipeline.draft_title or not pipeline.draft_content):
             self.repository.fail_task(task.id, stage=self.stage, error="missing draft title or content", status="format_failed")
             self._release_local_candidate_for_task(task.id, release_reason="format_failed")
             raise HandledStageError("missing draft title or content")
         try:
-            draft = parse_draft_output(f"{pipeline.draft_title}\n\n{pipeline.draft_content}")
-            if task.source == HYPERLIQUID_SOURCE:
+            if use_original:
+                from packages.jin10_scheduled.copy import format_original
+
+                final = format_original(DraftBrief(title=task.title or "", content=task.content))
+            elif task.source == HYPERLIQUID_SOURCE:
+                draft = parse_draft_output(f"{pipeline.draft_title}\n\n{pipeline.draft_content}")
                 from packages.hyperliquid_news.copy import format_news
                 from packages.common.storage import load_hyperliquid_storage_path
                 from packages.hyperliquid_news.store import create_news_store
@@ -1364,6 +1359,7 @@ class XProcessingWorker:
                 event = store.with_address_notes(event)
                 final = format_news(draft, event)
             else:
+                draft = parse_draft_output(f"{pipeline.draft_title}\n\n{pipeline.draft_content}")
                 final = format_brief(
                     draft,
                     source_url=task.source_url,
@@ -1973,6 +1969,8 @@ def publisher_manual_review_reason(reason_code: str, *, task: TaskRecord) -> str
         if is_ai_judge_task(task):
             return "这条任务属于 AI信源，但 AI信源发布者规则块当前未启用，按保守策略挂后台人工处理。"
         return "对应发布者规则块当前未启用，发布者不自动放行，按保守策略挂后台人工处理。"
+    if reason_code == "jin10_scheduled_manual_review":
+        return "本场定时追踪未开启直发，稿件已挂后台。"
     if reason_code == "publisher_no_enabled_allow_rules":
         return "对应发布者规则块没有启用任何通过规则，即使未命中排除条件也不能自动放行，因此挂后台人工处理。"
     return "发布者未获得足够明确的自动发布依据，因此挂后台人工处理。"
@@ -1981,6 +1979,8 @@ def publisher_manual_review_reason(reason_code: str, *, task: TaskRecord) -> str
 def forced_manual_review_reason_code(task: TaskRecord) -> str | None:
     if task.source == BINANCE_SQUARE_SOURCE:
         return "binance_square_manual_only"
+    if is_scheduled_jin10_task(task) and task.metadata.get("jin10_scheduled_allow_auto_publish") is not True:
+        return "jin10_scheduled_manual_review"
     return None
 
 

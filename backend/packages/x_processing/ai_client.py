@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import requests
+
+
+if TYPE_CHECKING:
+    from packages.common.config import XProcessingSettings
 
 
 OpenAIApiStyle = Literal["responses", "chat_completions"]
@@ -20,6 +24,25 @@ class TextGenerationClient(Protocol):
         text_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
     ) -> str: ...
+
+
+def create_judge_ai_client(
+    settings: XProcessingSettings, *, timeout_seconds: float | None = None, max_attempts: int | None = None
+) -> OpenAIResponsesClient:
+    api_key = settings.judge_openai_api_key or settings.openai_api_key
+    if not api_key:
+        raise RuntimeError("Missing judge OpenAI API key")
+    return OpenAIResponsesClient(
+        api_key=api_key,
+        base_url=str(settings.judge_openai_base_url or settings.openai_base_url),
+        api_style=settings.judge_openai_api_style or settings.openai_api_style,
+        timeout_seconds=timeout_seconds or settings.request_timeout_seconds,
+        max_attempts=max_attempts or settings.retry.max_attempts,
+        backoff_seconds=settings.retry.backoff_seconds,
+        omit_reasoning_effort=settings.judge_omit_reasoning_effort,
+        chat_response_format_mode=settings.judge_chat_response_format_mode,
+        append_json_schema_to_prompt=settings.judge_append_json_schema_to_prompt,
+    )
 
 
 class OpenAIResponsesClient:

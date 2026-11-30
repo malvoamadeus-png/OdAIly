@@ -142,6 +142,7 @@ import { HyperliquidNewsPanel } from './HyperliquidNewsPanel';
 import { GateMarketPanel } from './GateMarketPanel';
 import { StockMarketPanel } from './StockMarketPanel';
 import { MacroNewsflashPanel } from './MacroNewsflashPanel';
+import { ScheduledJin10Panel } from './ScheduledJin10Panel';
 import { BusinessNewsPanel } from './BusinessNewsPanel';
 import TelegramChannelsPanel from './TelegramChannelsPanel';
 import {
@@ -163,6 +164,7 @@ type ConsoleView =
   | 'system_health'
   | 'scheduled_brief'
   | 'macro_newsflash'
+  | 'jin10_scheduled'
   | 'dedupe'
   | 'timing'
   | 'gate_market'
@@ -186,7 +188,7 @@ type ConsoleView =
 function resolveInitialView(value: string | null): ConsoleView {
   if (!value || value === 'tasks') return value === 'tasks' ? 'system_information' : 'x';
   const views: ConsoleView[] = [
-    'x', 'telegram', 'binance_square', 'non_mainstream', 'ai_source', 'mixed_source', 'blockbeats_key', 'system_information', 'system_health', 'scheduled_brief', 'macro_newsflash',
+    'x', 'telegram', 'binance_square', 'non_mainstream', 'ai_source', 'mixed_source', 'blockbeats_key', 'system_information', 'system_health', 'scheduled_brief', 'macro_newsflash', 'jin10_scheduled',
     'tasks', 'dedupe', 'timing', 'gate_market', 'stock_market', 'meme', 'predict_market', 'publisher', 'workflow', 'whale',
     'hyperliquid_news', 'prompts', 'competitor', 'newsflash', 'business_news', 'jin10', 'x_agent', 'ai_review', 'system_review', 'ai_text_self_upgrade',
   ];
@@ -957,7 +959,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
   const requestedView = new URLSearchParams(window.location.search).get('view');
   const initialView = resolveInitialView(requestedView);
   const [view, setView] = useState<ConsoleView>(initialView);
-  const [jin10MenuOpen, setJin10MenuOpen] = useState(initialView === 'macro_newsflash');
+  const [jin10MenuOpen, setJin10MenuOpen] = useState(initialView === 'macro_newsflash' || initialView === 'jin10_scheduled');
   const [newsflashRefreshToken, setNewsflashRefreshToken] = useState(0);
   const [businessNewsRefreshToken, setBusinessNewsRefreshToken] = useState(0);
   const [xAgentRefreshToken, setXAgentRefreshToken] = useState(0);
@@ -1822,6 +1824,8 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
         ? '定时行情简报'
       : view === 'macro_newsflash'
         ? '美国数据追踪'
+      : view === 'jin10_scheduled'
+        ? '定时事件追踪'
       : view === 'system_health'
         ? '运行健康'
       : view === 'tasks' || view === 'system_information'
@@ -1870,6 +1874,8 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
         ? '现有调度、最近执行结果与稿件'
       : view === 'macro_newsflash'
         ? '美国宏观指标发布时间、数据采集和挂后台状态'
+      : view === 'jin10_scheduled'
+        ? '按排程追踪金十快讯'
       : view === 'system_health'
         ? 'Worker 心跳、数据接入和信息流投影状态'
       : view === 'tasks' || view === 'system_information'
@@ -1934,7 +1940,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
         ? loadGateMarket()
       : view === 'stock_market'
         ? loadStockMarket()
-      : view === 'macro_newsflash'
+      : view === 'macro_newsflash' || view === 'jin10_scheduled'
         ? (setMacroNewsflashRefreshToken((value) => value + 1), Promise.resolve())
       : view === 'meme'
         ? loadMemeDashboard()
@@ -1988,11 +1994,18 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
                 ><ChevronDown size={15} /></button>
               </div>
               {jin10MenuOpen && (
-                <button
-                  className={view === 'macro_newsflash' ? 'navSubItem active' : 'navSubItem'}
-                  type="button"
-                  onClick={() => switchView('macro_newsflash')}
-                ><CalendarDays size={16} /><span>美国数据追踪</span></button>
+                <>
+                  <button
+                    className={view === 'macro_newsflash' ? 'navSubItem active' : 'navSubItem'}
+                    type="button"
+                    onClick={() => switchView('macro_newsflash')}
+                  ><CalendarDays size={16} /><span>美国数据追踪</span></button>
+                  <button
+                    className={view === 'jin10_scheduled' ? 'navSubItem active' : 'navSubItem'}
+                    type="button"
+                    onClick={() => switchView('jin10_scheduled')}
+                  ><CalendarDays size={16} /><span>定时事件追踪</span></button>
+                </>
               )}
             </div>
             <NavButton active={view === 'whale'} onClick={() => switchView('whale')} icon={<Wallet size={18} />}>巨鲸</NavButton>
@@ -2422,6 +2435,8 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
           <SystemHealthPanel mode={view === 'scheduled_brief' ? 'briefs' : 'all'} refreshToken={systemInformationRefreshToken} onOpenInformation={() => switchView('system_information')} />
         ) : view === 'macro_newsflash' ? (
           <MacroNewsflashPanel refreshToken={macroNewsflashRefreshToken} />
+        ) : view === 'jin10_scheduled' ? (
+          <ScheduledJin10Panel refreshToken={macroNewsflashRefreshToken} />
         ) : view === 'system_information' ? (
           <SystemInformationPanel
             refreshToken={systemInformationRefreshToken}

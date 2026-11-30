@@ -2273,6 +2273,49 @@ export async function getStockMarketDashboard(): Promise<StockMarketDashboard> {
   return consoleApiGet<StockMarketDashboard>('/console/stock-market/get');
 }
 
+export type ScheduledJin10Event = {
+  id: number;
+  topic: string;
+  scheduled_at: string;
+  tracking_start_at: string;
+  expected_stop_at: string | null;
+  finished_at: string | null;
+  stop_reason: string | null;
+  allow_auto_publish: boolean;
+  last_match_at: string | null;
+  last_poll_at: string | null;
+  last_poll_error: string | null;
+  poll_interval_seconds: number | null;
+};
+
+export type ScheduledJin10Dashboard = {
+  events: ScheduledJin10Event[];
+  matches: {
+    event_id: number;
+    source_item_id: string;
+    title: string;
+    source_url: string | null;
+    source_at: string;
+    decision: string;
+    reason: string | null;
+    task_id: number | null;
+    status: string | null;
+    error: string | null;
+  }[];
+};
+
+export async function getScheduledJin10Dashboard(): Promise<ScheduledJin10Dashboard> {
+  return consoleApiPost<ScheduledJin10Dashboard>('/console/jin10-scheduled', { action: 'list' });
+}
+
+type ScheduledJin10Mutation =
+  | { action: 'create'; topic: string; scheduled_at: string; allow_auto_publish: boolean }
+  | { action: 'stop' | 'extend'; event_id: number };
+
+export async function updateScheduledJin10(mutation: ScheduledJin10Mutation): Promise<void> {
+  await consoleApiPost('/console/jin10-scheduled', mutation);
+}
+
 export type MacroNewsflashMetricState = {
   metric_id: string;
   last_reference_period: string;

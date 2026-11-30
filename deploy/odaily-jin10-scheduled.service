@@ -1,0 +1,19 @@
+[Unit]
+Description=OdAIly scheduled Jin10 event tracking
+After=network-online.target odaily-local-pipeline.service
+Wants=network-online.target odaily-local-pipeline.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/OdAIly
+EnvironmentFile=-/opt/OdAIly/.env
+Environment=ODAILY_STORAGE_BACKEND=postgres
+EnvironmentFile=/etc/odaily/postgresql.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/OdAIly/.venv/bin/python backend/src/main.py jin10-scheduled run
+Restart=always
+RestartSec=5
+TimeoutStopSec=35
+
+[Install]
+WantedBy=multi-user.target
