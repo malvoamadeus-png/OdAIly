@@ -51,6 +51,16 @@ _TRAILING_URL_PUNCTUATION = "。！？；，、：,.!?;:)]）】》」”’\"'"
 _LINK_ONLY_PUNCTUATION = " \t\r\n.,!?;:，。；：！？、()[]{}<>（）【】《》\"'“”‘’「」『』"
 
 
+def _extract_explicit_headline(material: str) -> str | None:
+    paragraphs = re.split(r"\r?\n[ \t]*\r?\n", material.strip(), maxsplit=1)
+    if len(paragraphs) != 2:
+        return None
+    headline = paragraphs[0].strip()
+    if not headline or "\n" in headline or "\r" in headline:
+        return None
+    return headline
+
+
 def extract_urls(text: str, entities: Any = None) -> list[str]:
     candidates = [match.group(0).rstrip(_TRAILING_URL_PUNCTUATION) for match in _URL_PATTERN.finditer(text)]
     if isinstance(entities, list):
@@ -225,7 +235,11 @@ class BusinessNewsProcessor:
             writer4_title=writer4_draft.title,
             writer4_content=writer4_draft.content,
         )
-        writer2_final = format_brief(writer4_draft, source_url=source_url)
+        writer2_final = format_brief(
+            writer4_draft,
+            source_url=source_url,
+            preserve_wording=ai_result["writing_style"] == "plain",
+        )
         self.repository.update_message(
             int(item["id"]),
             writer2_title=writer2_final.title,
@@ -281,11 +295,13 @@ class BusinessNewsProcessor:
             "other 是闲聊等无关内容；不确定时用 uncertain。若一条同时提产品事件和活动，只要产品事件可独立报道就优先 newsflash。"
             "已结束活动的奖励发放结果和明确数据可以是 newsflash；正在邀请用户参与活动则是 activity。"
             "纯数据/APR 报道不因出现质押奖励自动成为 activity。\n\n"
-            "newsflash 还需判断 writing_style：plain 尽量保留客户原貌，仅提炼标题和整理正文；"
+            "newsflash 还需判断 writing_style：plain 尽量保留客户原貌；若原文首段是单行标题，且空行后才开始正文，"
+            "title 必须与该标题逐字一致，不得改写、缩短或省略主体、品牌和归属关系。只有原文没有明确标题时才可概括标题。"
+            "plain 正文保留原文全部事实、数字、归属、限定和观点，只修正必要的错字、语病、标点和格式；不得删减、总结或扩写。"
             "promotional 才脱水夸张宣传语。夸张词按语境去掉或弱化‘领先、首个、首发’，"
             "若直接删除不通顺则改成‘推出/上线’；‘瓜分’改为‘分配’。不得改变主体、数字、时间、条件、事实关系，不能扩写。"
             "活动不脱水，且 title/content 留空。其他分类 title/content 留空。"
-            "快讯标题只从原文归纳，正文忠实整理原文。理由不超过 60 个汉字。\n\n"
+            "理由不超过 60 个汉字。\n\n"
             "案例口径：Gate Ritual 上线同时有 CandyDrop 属快讯；ZEC ETF 净流入、Launchpool APR、已发奖励人数、研究报告属朴素快讯；"
             "黄金 CFD 周末交易含‘全网首发’属宣传快讯；WCTC 交易赛、直播打卡抽奖、积分兑换、CFD 王者冠军赛属活动。"
             "Gate 研究院发布时间切片市场研究、Bitget 联合发布报告并计划产品也属快讯。\n\n"
@@ -309,6 +325,8 @@ class BusinessNewsProcessor:
         if classification == "newsflash":
             if style not in {"plain", "promotional"} or not title or not content:
                 raise ValueError("Writer4 returned incomplete newsflash copy")
+            if style == "plain":
+                title = _extract_explicit_headline(material) or title
             if _URL_PATTERN.search(title) or _URL_PATTERN.search(content):
                 raise ValueError("Writer4 output contains a URL")
         elif style != "none":
