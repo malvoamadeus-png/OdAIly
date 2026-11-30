@@ -3533,6 +3533,7 @@ function MemeNarrativeAudit({ item }: { item: MemeDashboardItem }) {
                       <MaterialList title="Angle 材料" materials={listValue(narrative?.angle_materials)} />
                       <MaterialList title="Supplement 材料" materials={listValue(narrative?.supplemental_information)} />
                       <div className="memeAuditIds">
+                        <span><b>核心逻辑材料</b>{(narrative?.core_logic_material_ids || []).join('、') || '无'}</span>
                         <span><b>使用材料</b>{(narrative?.used_material_ids || []).join('、') || '无'}</span>
                         <span><b>丢弃材料</b>{(narrative?.discarded_material_ids || []).join('、') || '无'}</span>
                       </div>

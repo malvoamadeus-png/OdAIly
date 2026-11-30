@@ -2435,6 +2435,7 @@ export type MemeNarrativeDetail = {
     source_materials?: MemeNarrativeMaterial[];
     angle_materials?: MemeNarrativeMaterial[];
     supplemental_information?: MemeNarrativeMaterial[];
+    core_logic_material_ids?: string[];
     used_material_ids?: string[];
     discarded_material_ids?: string[];
     reader_text?: string | null;

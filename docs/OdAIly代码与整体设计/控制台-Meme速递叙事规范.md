@@ -38,15 +38,15 @@ FxTwitter、Telegram 与 FOMO Thesis 由 OdAIly 本地快速材料模块并行�
 
 FOMO profile 缺失、被重定向到登录页或收到明确认证失败时，source diagnostic 记录 `code=login_required`。已有 Telegram/X 材料时，该路只是 `partial`，仍可写作；三路没有正文时，任务每 5 分钟进入一次 `retry_wait`，直至普通 1 小时队列时限到期，并发送冷却后的 Telegram 运维提醒。不会驻留 FOMO 浏览器、daemon、systemd service 或公开远程调试端口；收到提醒后由值班人通过一次性 `meme fomo-login` 维护命令更新服务器运行时 profile。该命令在 `xvfb-run` 中短暂启动浏览器，自动点击唯一可识别的 FOMO 登录、Google 登录及已登录 Google 账号选项；验证码、身份挑战、多个账号或页面结构变化交由值班人通过 loopback DevTools 和 SSH 本地转发接管。DevTools 仅绑定 `127.0.0.1`；profile、Cookie 和 JWT 不得复制、打印或提交。
 
-两个栏目同时请求Grok Bot Routine；请求持久化并以15秒间隔非阻塞读取回调，最多等待5分钟，自动回调登记同步有效5分钟；失败或超时后使用本地材料继续写作。Grok继续作为跨平台调研来源，但不再强制单独成段。写作者优先消费其 `what_it_is`、`primary_narrative`、`narratives`、`evidence` 和 `caveats`，并与本地材料按炒作逻辑合并；仅这些结构化字段缺失时才使用旧版 `summary`。重复或无关信息可以省略。采用的事实优先归因到Grok结果中的原始来源，没有原始来源信息时归因于Grok调研。
+两个栏目同时请求Grok Bot Routine；请求持久化并以15秒间隔非阻塞读取回调，最多等待5分钟，自动回调登记同步有效5分钟；失败或超时后使用本地材料继续写作。Grok继续作为跨平台调研来源，但不再强制单独成段。写作者优先消费其 `what_it_is`、`primary_narrative`、`narratives`、`evidence` 和 `caveats`，并与本地材料按炒作逻辑合并；仅这些结构化字段缺失时才使用旧版 `summary`。`evidence` 数组中的每项展开为独立材料，保留具名来源、URL、时间和原始 claim；材料 ID 由来源、URL、时间和 claim 的规范化内容计算，不依赖数组顺序。重复或无关信息可以省略。采用有具名证据支持的事实时，必须引用证据中的来源；只有无法对应到具名原始来源的综合判断才归因于Grok调研。
 
-OdAIly 使用 `gpt-6-luna` 对本地材料及可用Grok研究结果做一次结构化分类与写作，输出 `source_material_ids`、`angle_material_ids`、`supplemental_information_ids`、使用/丢弃材料和正文的 `what_it_is`、`core_logic` 字段。程序以这两个字段固定组装两句正文。Grok整个研究结果作为一项材料传入，保留其对象说明、叙事、证据及 caveats；只有结构化字段缺失时才把旧版 `summary` 当作研究材料。该链路通过Webhook调用Grok Bot，不调用Grok X Search、Grok实体补充或GMGN叙事。GMGN仅用于今日热门Meme榜单发现。
+OdAIly 使用 `gpt-6-luna` 对本地材料及可用Grok研究结果做一次结构化分类与写作，输出 `source_material_ids`、`angle_material_ids`、`supplemental_information_ids`、`core_logic_material_ids`、使用/丢弃材料和正文的 `what_it_is`、`core_logic` 字段。程序以这两个正文字段固定组装两句正文；`core_logic_material_ids` 必须引用输入中存在的材料，并同时出现在 `used_material_ids` 及 source/angle/supplement 分类中。Grok 的 `what_it_is`、主叙事、`narratives`、`caveats` 等顶层字段各自保留为字段材料；`evidence` 数组逐条作为具名来源材料传入，完整研究结果仍保存在审计中。只有所有结构化字段缺失时才把旧版 `summary` 当作研究材料。该链路通过Webhook调用Grok Bot，不调用Grok X Search、Grok实体补充或GMGN叙事。GMGN仅用于今日热门Meme榜单发现。
 
 meme tg-discover 是白名单维护辅助命令：它使用 Telegram 全局搜索 0x，排除当前白名单实体，输出群组汇总和样本；它不自动修改白名单，也不直接把发现结果写入 Meme 触发库。
 
 ## 确定性校验
 
-生成后必须拒绝 Telegram 集中提及、消息重复提及、多个群组或多名用户的统计摘要；也必须拒绝只有情绪反应的句子，以及把税务或官网链接作为炒作理由的句子。固定正文结构由写作 Prompt 约束；确定性校验继续负责材料 ID、来源归属和格式契约，不声称能自动判断炒作逻辑质量。
+生成后必须拒绝 Telegram 集中提及、消息重复提及、多个群组或多名用户的统计摘要；也必须拒绝只有情绪反应的句子，以及把税务或官网链接作为炒作理由的句子。`core_logic_material_ids` 缺失、包含未知 ID、未同时列入 `used_material_ids`，或未在 source/angle/supplement 中分类时，作为最终校验异常处理并重试。若核心逻辑引用了具名 Grok evidence 材料，却使用“Grok 调研显示”等泛化归因，也作为最终校验异常处理。固定正文结构由写作 Prompt 约束；确定性校验继续负责材料 ID、来源归属和格式契约，不声称能自动判断炒作逻辑质量。
 
 拒绝后不能改写成另一句占位正文，直接按 no_usable_narrative 处理。
 
@@ -59,7 +59,7 @@ meme tg-discover 是白名单维护辅助命令：它使用 Telegram 全局搜�
 - `failure_code`、`failure_message`、`material_counts`、`decision_code`、`decision_reason`。
 - OdAIly 本地 collector 返回的 Telegram、X、FOMO Thesis 规范化材料、三路安全错误码与性能诊断。
 - `grok_routine`：请求ID、状态、开始时间和回传原始JSON；`discovery`：榜单命中条件与首次入选时间。
-- 最终 `primary_type`、`source_materials`、`angle_materials`、`supplemental_information`、`used_material_ids`、`discarded_material_ids` 和 `reader_text`。
+- 最终 `primary_type`、`source_materials`、`angle_materials`、`supplemental_information`、`core_logic_material_ids`、`used_material_ids`、`discarded_material_ids` 和 `reader_text`。
 
 叙事生成器返回的 `output_path` 必须是字符串路径，并且返回值要包含写入文件的完整审计对象；worker 会把生成结果作为 JSON 写入任务状态，不能返回 `Path` 等非 JSON 类型，也不能用精简的最终正文对象覆盖审计文件。输出文件已经写成功但进程随后返回非零时，worker 仍会按阶段异常重试，因此生成器必须在写文件和返回结果两处都保持成功。
 
