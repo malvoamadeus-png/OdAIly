@@ -25,6 +25,10 @@ ALLOWED_TABLES = {
 FILTER_OPERATORS = {"eq": "=", "neq": "!=", "gte": ">=", "lte": "<=", "gt": ">", "lt": "<"}
 READ_ONLY_TABLES = {"console_admins", "binance_square_attempts"}
 CONSOLE_ADMIN_COLUMNS = {"email", "created_at", "updated_at"}
+POSTGRES_ARRAY_COLUMNS = {
+    ("source_exclusion_rule_groups", "scopes"),
+    ("source_exclusion_rule_groups", "terms"),
+}
 
 
 def _identifier(value: Any) -> str:
@@ -46,9 +50,11 @@ def _decode_row(row: Any) -> dict[str, Any]:
     return result
 
 
-def _encode(value: Any, *, postgres: bool = False) -> Any:
+def _encode(value: Any, *, postgres: bool = False, postgres_array: bool = False) -> Any:
     if isinstance(value, (dict, list)):
         if postgres:
+            if isinstance(value, list) and postgres_array:
+                return value
             from psycopg.types.json import Jsonb
 
             return Jsonb(value)
@@ -86,7 +92,13 @@ class ConsoleDataApi:
             return self._mutate(table, operation, payload)
         raise ValueError("unsupported console data operation")
 
-    def _where(self, payload: dict[str, Any], *, allowed_columns: set[str] | None = None) -> tuple[str, list[Any]]:
+    def _where(
+        self,
+        payload: dict[str, Any],
+        *,
+        table: str | None = None,
+        allowed_columns: set[str] | None = None,
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         for item in payload.get("filters") or []:
@@ -98,7 +110,11 @@ class ConsoleDataApi:
             if op in FILTER_OPERATORS:
                 placeholder = "%s" if self.backend == "postgres" else "?"
                 clauses.append(f"{column} {FILTER_OPERATORS[op]} {placeholder}")
-                params.append(_encode(value, postgres=self.backend == "postgres"))
+                params.append(_encode(
+                    value,
+                    postgres=self.backend == "postgres",
+                    postgres_array=(table, column) in POSTGRES_ARRAY_COLUMNS,
+                ))
             elif op == "in":
                 values = list(value or [])
                 if not values:
@@ -106,13 +122,24 @@ class ConsoleDataApi:
                 else:
                     placeholder = "%s" if self.backend == "postgres" else "?"
                     clauses.append(f"{column} IN ({','.join(placeholder for _ in values)})")
-                    params.extend(_encode(entry, postgres=self.backend == "postgres") for entry in values)
+                    params.extend(
+                        _encode(
+                            entry,
+                            postgres=self.backend == "postgres",
+                            postgres_array=(table, column) in POSTGRES_ARRAY_COLUMNS,
+                        )
+                        for entry in values
+                    )
             elif op == "is":
                 if value is None:
                     clauses.append(f"{column} IS NULL")
                 else:
                     clauses.append(f"{column} IS NOT DISTINCT FROM %s" if self.backend == "postgres" else f"{column} IS ?")
-                    params.append(_encode(value, postgres=self.backend == "postgres"))
+                    params.append(_encode(
+                        value,
+                        postgres=self.backend == "postgres",
+                        postgres_array=(table, column) in POSTGRES_ARRAY_COLUMNS,
+                    ))
             else:
                 raise ValueError("unsupported console filter")
         return (" WHERE " + " AND ".join(clauses), params) if clauses else ("", params)
@@ -132,7 +159,11 @@ class ConsoleDataApi:
                 columns = ",".join(selected_columns)
         else:
             columns = "*" if base_select == "*" else ",".join(_identifier(value.strip()) for value in base_select.split(",") if value.strip())
-        where, params = self._where(payload, allowed_columns=CONSOLE_ADMIN_COLUMNS if admin_projection else None)
+        where, params = self._where(
+            payload,
+            table=table,
+            allowed_columns=CONSOLE_ADMIN_COLUMNS if admin_projection else None,
+        )
         source_table = "local_auth_users" if admin_projection else table
         if admin_projection:
             where = " WHERE enabled = true" + (f" AND {where[len(' WHERE '):]}" if where else "")
@@ -241,7 +272,7 @@ class ConsoleDataApi:
                 raise ValueError("invalid Telegram writing name")
             if len(filters) != 1 or filters[0].get("column") != "channel_key" or filters[0].get("op") != "eq" or filters[0].get("value") not in {"vida", "durov"}:
                 raise ValueError("invalid Telegram channel")
-        where, where_params = self._where(payload)
+        where, where_params = self._where(payload, table=table)
         data = payload.get("data")
         if table == "binance_square_settings" and operation == "delete":
             raise ValueError("binance square settings cannot be deleted")
@@ -276,7 +307,14 @@ class ConsoleDataApi:
             columns = [_identifier(key) for key in record]
             conn.execute(
                 f"UPDATE {table} SET {','.join(f'{key}={marker}' for key in columns)}{where}",
-                [_encode(record[key], postgres=self.backend == "postgres") for key in columns] + where_params,
+                [
+                    _encode(
+                        record[key],
+                        postgres=self.backend == "postgres",
+                        postgres_array=(table, key) in POSTGRES_ARRAY_COLUMNS,
+                    )
+                    for key in columns
+                ] + where_params,
             )
             return [
                 _decode_row(row)
@@ -303,7 +341,14 @@ class ConsoleDataApi:
                 sql += " RETURNING *"
             cursor = conn.execute(
                 sql,
-                [_encode(record[key], postgres=self.backend == "postgres") for key in columns],
+                [
+                    _encode(
+                        record[key],
+                        postgres=self.backend == "postgres",
+                        postgres_array=(table, key) in POSTGRES_ARRAY_COLUMNS,
+                    )
+                    for key in columns
+                ],
             )
             if self.backend == "postgres":
                 returned = cursor.fetchone()
