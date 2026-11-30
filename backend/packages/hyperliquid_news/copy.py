@@ -27,6 +27,7 @@ _ACCOUNT_PNL_QUALIFIER_PATTERN = re.compile(
     r'(?:未实现的?)?(?:浮盈亏|浮动盈亏|未实现盈亏)\s*[）)]'
 )
 _TRADE_PNL_QUALIFIER_PATTERN = re.compile(r'[（(]\s*(?:已)?扣(?:除)?手续费\s*[，,、]\s*不(?:含|计)资金费\s*[）)]')
+_CLEARANCE_PATTERN = re.compile(r'清仓|空仓|清掉(?:全部|剩余)|已无.*仓位')
 _OTHER_HEADLINE_KINDS = {'large_realized_result', 'actual_liquidation', 'near_liquidation', 'large_reversal',
                          'large_profit', 'large_loss', 'profit_giveback', 'profit_to_loss', 'pnl_sign_flip', 'loss_addition'}
 
@@ -325,6 +326,9 @@ def _ensure_account_action_amounts(title: str, content: str, event: dict[str, An
 
 def normalize_account_copy(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
     """Enforce account profit/loss wording independently of model compliance."""
+    clearance = _verified_clearance_story(draft.content, event)
+    if clearance is not None:
+        draft = DraftBrief(title=draft.title, content=clearance)
     labels = event.get('evidence', {}).get('highlights', [])
     if ('highlighted_address_action' not in event.get('kinds', []) or
             not set(labels) & {'official_account_high_profit', 'account_high_profit', 'historical_loss'}):
@@ -363,10 +367,50 @@ def normalize_account_copy(draft: DraftBrief, event: dict[str, Any]) -> DraftBri
     title, content = _ensure_account_action_amounts(title, content, event)
     if 'position' in evidence and evidence['position'] is None:
         coin = str(event.get('coin', '')).rsplit(':', 1)[-1]
-        if not re.search(r'清仓|空仓|已无.*仓位', content):
+        if not _CLEARANCE_PATTERN.search(content):
             content = content.rstrip('。！？') + f'。其已无{coin}仓位。'
     _validate_action_chronology(DraftBrief(title=title, content=content), event)
     return DraftBrief(title=title, content=content)
+
+
+def _verified_clearance_story(content: str, event: dict[str, Any]) -> str | None:
+    """Recover the two verified closing results if the draft compressed them away."""
+    kinds = set(event.get('kinds', []))
+    if 'highlighted_address_action' not in kinds or kinds.intersection(_OTHER_HEADLINE_KINDS):
+        return None
+    evidence = event.get('evidence', {})
+    story = (evidence.get('recent_trade_story') or {}).get('opposite_side_closing_losses') or {}
+    closes = story.get('closes') or []
+    net = snapshot_net_change(evidence)
+    if len(closes) != 2 or not net or not net['closed']:
+        return None
+    amounts = [money(number(net['estimated_value']))] + [money(abs(number(close['pnl_usd']))) for close in closes]
+    coin = str(event['coin']).rsplit(':', 1)[-1]
+    clauses = re.split(r'[。！？；]', re.sub(r'[\s,]', '', content))
+    directions = [net['side'][0]] + ['多' if close['side'] == 'long' else '空' for close in closes]
+    if all(any(re.search(r'(?<![\d.])' + re.escape(re.sub(r'[约\s,]', '', amount)), clause)
+               and re.search(rf'{re.escape(coin)}{side}(?:单|仓)|平{side}', clause) for clause in clauses)
+           for amount, side in zip(amounts, directions)):
+        return None
+    observed = event.get('observed_ms')
+    morning = '今晨' if observed and int(timestamp(observed)[11:13]) < 9 else ''
+    statements = [f'某地址{morning}清掉剩余价值{amounts[0]}的{coin}{net["side"]}。']
+    for close, loss in zip(closes, amounts[1:]):
+        side = '多' if close['side'] == 'long' else '空'
+        date = _reader_time(close['last_fill_ms'], observed, include_time=False)
+        execution = close.get('execution_order') or []
+        other = 'long' if close['side'] == 'short' else 'short'
+        reverses = any(a == f'close_{close["side"]}' and b == f'open_{other}' for a, b in zip(execution, execution[1:]))
+        if reverses:
+            quantity = _display_quantity(close['quantity']) if coin in ('BTC', 'ETH') else close['quantity']
+            description = f'{quantity}枚{coin}{side}单'
+        elif close.get('previous_position_value_usd') is not None:
+            description = f'此前价值{money(close["previous_position_value_usd"])}的{coin}{side}单'
+        else:
+            description = f'{coin}{side}单'
+        followup = f'，随即转做{"多" if other == "long" else "空"}' if reverses else ''
+        statements.append(f'{date}，他平掉{description}，亏损{loss}{followup}。')
+    return ''.join(statements)
 
 
 def _validate_action_chronology(draft: DraftBrief, event: dict[str, Any]) -> None:
@@ -449,7 +493,7 @@ def format_news(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
     title, body = normalized_account_copy.title, normalized_account_copy.content
     evidence = event.get('evidence', {})
     if ('position' in evidence and evidence['position'] is None and evidence.get('actions')
-            and not re.search(r'清仓|空仓|已无.*仓位', body)):
+            and not _CLEARANCE_PATTERN.search(body)):
         body = body.rstrip('。！？') + f'。其已无{display_coin}仓位。'
     title = _remove_sample_timestamps(title)
     body = _remove_sample_timestamps(body)

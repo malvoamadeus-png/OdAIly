@@ -136,4 +136,10 @@ def test_clearance_keeps_verified_multi_day_story_and_deduplicates_fills(tmp_pat
     final = format_news(draft, event)
     assert final.title == 'AguilaTrades多空两次平仓亏约427万美元，今晨再清仓BTC多单'
     assert '2,487万美元' in final.content
+    assert '约334万美元' in final.content and '约94万美元' in final.content
+    assert '随即转做多' in final.content
     assert '2,327万美元' not in final.content
+    formatted_again = format_news(final, event)
+    assert formatted_again.title == final.title
+    assert formatted_again.content.count('亏损约334万美元') == 1
+    assert formatted_again.content.count('亏损约94万美元') == 1
