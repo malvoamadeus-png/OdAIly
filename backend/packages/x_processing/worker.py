@@ -1263,6 +1263,11 @@ class XProcessingWorker:
             subject_names=load_known_title_subject_names(),
         )
         include_priority = task.source == EVENT_TRACKING_SOURCE
+        reasoning_effort = (
+            self.settings.hyperliquid_writer_reasoning_effort
+            if task.source == HYPERLIQUID_SOURCE
+            else self.settings.writer_reasoning_effort
+        )
         input_prompt = build_structured_writer_prompt(
             task=task,
             prompt=prompt,
@@ -1277,7 +1282,7 @@ class XProcessingWorker:
                 "template_key": prompt.template_key, "version_id": prompt.id, "version_number": prompt.version_number,
                 "content": prompt.content, "feature_mode_enabled": prompt.feature_mode_enabled,
                 "feature_mode_text": prompt.feature_mode_text, "model": self.settings.writer_model,
-                "reasoning_effort": self.settings.writer_reasoning_effort,
+                "reasoning_effort": reasoning_effort,
                 "schema": EVENT_TRACKING_WRITER_JSON_SCHEMA if include_priority else WRITER_JSON_SCHEMA,
             },
         )
@@ -1285,7 +1290,7 @@ class XProcessingWorker:
             model=self.settings.writer_model,
             prompt=input_prompt,
             text_format=EVENT_TRACKING_WRITER_JSON_SCHEMA if include_priority else WRITER_JSON_SCHEMA,
-            reasoning_effort=self.settings.writer_reasoning_effort,
+            reasoning_effort=reasoning_effort,
         )
         self._record_attempt_response(raw_output)
         structured = parse_structured_writer_output(
@@ -2059,10 +2064,16 @@ def build_structured_writer_prompt(
     )
     update_target = search_result.get("update_target") if isinstance(search_result, dict) else None
     if isinstance(search_result, dict) and search_result.get("decision") == "same_event_update" and isinstance(update_target, dict):
+        trade_context = (
+            "Hyperliquid 稿件仍需从结构化事件证据中选取能解释本次变化的前序交易。"
+            "此前已报道的操作可以作为有时间标记的前情，只用本次确有变化的部分作新闻主句。\n"
+            if task.source == HYPERLIQUID_SOURCE else ""
+        )
         base_prompt = (
             f"{base_prompt}\n\n"
             "【同一事件的新增事实】\n"
             "本任务已由搜索者判定为同一持续事件的新进展。以下旧稿仅用于区分已披露信息；本次稿件应以当前材料为准，准确写出新增事实，不要把旧稿内容误写成新事实。\n"
+            f"{trade_context}"
             f"新增事实：{json.dumps(search_result.get('new_facts') or [], ensure_ascii=False)}\n"
             f"关联旧稿标题：{update_target.get('title') or ''}\n"
             f"关联旧稿正文：{update_target.get('content') or ''}"

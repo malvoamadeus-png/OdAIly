@@ -238,6 +238,7 @@ def test_api_dashboard_route_requires_console_auth():
 
 def test_dedicated_prompt_seed_and_writer_input(tmp_path):
     from packages.common.paths import get_paths
+    from packages.hyperliquid_news.scenarios import PROMPT_GROUPS
     from packages.x_processing.worker import build_structured_writer_prompt
     repo=SQLiteXProcessingRepository(tmp_path/'test.sqlite'); repo.init_schema()
     repo.seed_prompt_templates(root_dir=get_paths().root_dir)
@@ -248,6 +249,44 @@ def test_dedicated_prompt_seed_and_writer_input(tmp_path):
     built=build_structured_writer_prompt(task=task,prompt=prompt,known_subjects=[])
     assert '结构化事件证据' in built and 'STRK' in built
     assert 'X平台' not in built
+    for key in PROMPT_GROUPS:
+        content = repo.get_active_prompt(key).content
+        assert '缺少本次逐笔成交仍可写已核实的前情' in content, key
+        assert '【写作案例】' in content and '示例' in content, key
+
+
+def test_hyperliquid_writer_uses_high_and_preserves_background_for_updates(tmp_path, monkeypatch):
+    from packages.hyperliquid_news import store as store_module
+
+    store = NewsStore(tmp_path / 'hyperliquid.sqlite')
+    store.initialize()
+    monkeypatch.setattr(store_module, 'create_news_store', lambda _: store)
+    e, _ = event()
+    repo = InMemoryXProcessingRepository()
+    captured = []
+
+    class AI:
+        def generate_text(self, **kwargs):
+            captured.append(kwargs)
+            return json.dumps({'title': '某地址增持STRK多单',
+                               'content': '某地址增持STRK多单，仓位价值升至1000万美元。'})
+
+    worker = XProcessingWorker(stage='write', repository=repo,
+                               settings=XProcessingSettings(), ai_client=AI())
+    for task_id, source, template in [(1, HYPERLIQUID_SOURCE, 'hyperliquid_position_writer'),
+                                     (2, 'x', 'x_regular_writer')]:
+        task = TaskRecord(id=task_id, source=source, source_item_id=str(task_id), source_url=None,
+                          title=None, content='event', raw_payload=e if source == HYPERLIQUID_SOURCE else {},
+                          metadata={'writer_template_key': template}, status='deduped')
+        repo.tasks[task_id] = task
+        repo.pipelines[task_id] = PipelineRecord(task_id=task_id, search_result={
+            'decision': 'same_event_update', 'update_target': {'title': '早前仓位'},
+            'new_facts': ['最新仓位上升'],
+        })
+        worker._run_write(task)
+    assert [request['reasoning_effort'] for request in captured] == ['high', 'medium']
+    assert '此前已报道的操作可以作为有时间标记的前情' in captured[0]['prompt']
+    assert '此前已报道的操作可以作为有时间标记的前情' not in captured[1]['prompt']
 
 
 def test_dispatch_enqueue_failure_reuses_task_on_retry(tmp_path):
@@ -364,6 +403,7 @@ def test_editorial_preview_uses_real_writer_format_and_preserves_original(tmp_pa
     class AI:
         def generate_text(self,**kwargs):
             assert 'trigger_rules' in kwargs['prompt']
+            assert kwargs['reasoning_effort'] == 'high'
             return json.dumps({'title':'某地址持有1000万美元STRK多单',
                 'content':'某地址当前持有1000万美元STRK多单，浮盈200万美元。',
                 'title_strategy':'plain','title_strategy_reason':'持仓命中',
@@ -371,6 +411,7 @@ def test_editorial_preview_uses_real_writer_format_and_preserves_original(tmp_pa
     result=generate_preview(task=task,prompt=repo.get_active_prompt('hyperliquid_writer'),
                             settings=XProcessingSettings(),ai_client=AI())
     assert result['mode']=='preview_only' and result['prompt_version_number']==1
+    assert result['writer_reasoning_effort'] == 'high'
     assert result['content'].startswith('Odaily星球日报讯 据Odaily监测，') and result['content'].endswith('地址：'+A)
     assert task.status=='ready_review'
     with connect_sqlite(repo.path) as conn:

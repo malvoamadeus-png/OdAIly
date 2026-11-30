@@ -113,10 +113,13 @@ def _earlier_snapshot(store, address: str, coin: str, before: int, side: str, co
 
 def with_recent_trade_story(store, event: dict[str, Any]) -> dict[str, Any]:
     addresses = event.get('addresses', [])
-    if len(addresses) != 1 or 'highlighted_address_action' not in event.get('kinds', []):
+    if len(addresses) != 1:
         return event
     evidence = event['evidence']
-    cutoff = (evidence.get('actions') or {}).get('first_fill_ms') or event['observed_ms']
+    cutoff = ((evidence.get('actions') or {}).get('first_fill_ms')
+              or evidence.get('previous_snapshot_ms')
+              or (evidence.get('news_change') or {}).get('previous_observed_ms')
+              or event['observed_ms'])
     candidates = store.candidates_for_address(addresses[0], coin=event['coin'], since_ms=max(0, cutoff - 7 * DAY_MS),
                                                before_ms=event['observed_ms'], limit=50)
     recent = _recent_actions(candidates, int(cutoff))

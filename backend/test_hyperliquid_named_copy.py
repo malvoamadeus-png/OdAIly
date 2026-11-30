@@ -143,3 +143,27 @@ def test_clearance_keeps_verified_multi_day_story_and_deduplicates_fills(tmp_pat
     assert formatted_again.title == final.title
     assert formatted_again.content.count('亏损约334万美元') == 1
     assert formatted_again.content.count('亏损约94万美元') == 1
+
+
+def test_snapshot_scenario_gets_prior_trades_without_reusing_the_current_window():
+    from packages.hyperliquid_news.story import with_recent_trade_story
+
+    def trade(start, end):
+        return {'evidence': {
+            'actions': {'first_fill_ms': start, 'last_fill_ms': end},
+            'previous_position': {'size': '400', 'mark': '60000', 'notional': '24000000'},
+            'position': {'size': '500', 'mark': '60000', 'notional': '30000000'},
+        }}
+
+    class Store:
+        def candidates_for_address(self, address, *, coin, since_ms, before_ms, limit):
+            assert address == A and coin == 'BTC' and limit == 50
+            assert before_ms == NOW
+            return [trade(NOW - 55, NOW - 40), trade(NOW - 350, NOW - 300)]
+
+    event = {'addresses': [A], 'coin': 'BTC', 'kinds': ['large_loss'], 'observed_ms': NOW,
+             'evidence': {'news_change': {'previous_observed_ms': NOW - 100}}}
+    enriched = with_recent_trade_story(Store(), event)
+    recent = enriched['evidence']['recent_trade_story']['actions']
+    assert [action['last_fill_ms'] for action in recent] == [NOW - 300]
+    assert 'recent_trade_story' not in event['evidence']
