@@ -219,6 +219,8 @@ def test_profit_name_and_writer_use_the_same_verified_short_story(tmp_path):
     assert final.title.count('ETH做空爆赚千万美元') == 1
     assert final.content.startswith('Odaily星球日报讯 据Odaily监测，ETH做空爆赚千万美元的交易员0x12')
     assert '观察到的' not in final.content
+    assert '约272万美元' in final.content and '约1,018万美元' in final.content
+    assert '1,822 美元' in final.content
 
 
 def test_real_asset_field_names_stale_positions_and_zero_rounds(tmp_path):

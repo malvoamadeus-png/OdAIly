@@ -326,9 +326,9 @@ def _ensure_account_action_amounts(title: str, content: str, event: dict[str, An
 
 def normalize_account_copy(draft: DraftBrief, event: dict[str, Any]) -> DraftBrief:
     """Enforce account profit/loss wording independently of model compliance."""
-    clearance = _verified_clearance_story(draft.content, event)
-    if clearance is not None:
-        draft = DraftBrief(title=draft.title, content=clearance)
+    recovered = _verified_clearance_story(draft.content, event) or _verified_reduction_story(draft.content, event)
+    if recovered is not None:
+        draft = DraftBrief(title=draft.title, content=recovered)
     labels = event.get('evidence', {}).get('highlights', [])
     if ('highlighted_address_action' not in event.get('kinds', []) or
             not set(labels) & {'official_account_high_profit', 'account_high_profit', 'historical_loss'}):
@@ -411,6 +411,51 @@ def _verified_clearance_story(content: str, event: dict[str, Any]) -> str | None
         followup = f'，随即转做{"多" if other == "long" else "空"}' if reverses else ''
         statements.append(f'{date}，他平掉{description}，亏损{loss}{followup}。')
     return ''.join(statements)
+
+
+def _verified_reduction_story(content: str, event: dict[str, Any]) -> str | None:
+    """Use known position and exit facts when the draft omits the reason for its name."""
+    from .naming import naming_fact
+
+    addresses = event.get('addresses', [])
+    kinds = set(event.get('kinds', []))
+    evidence = event.get('evidence', {})
+    prior = (evidence.get('recent_trade_story') or {}).get('previous_same_side_reduction')
+    if not prior or len(addresses) != 1 or 'highlighted_address_action' not in kinds or kinds.intersection(_OTHER_HEADLINE_KINDS):
+        return None
+    fact = naming_fact(evidence.get('address_name_evidence', {}).get(addresses[0]), event) or {}
+    profit = fact.get('profit_story') or {}
+    earlier = profit.get('earlier_position_snapshot')
+    current = evidence.get('position') or {}
+    net = snapshot_net_change(evidence)
+    if not earlier or not net or net['closed'] or current.get('notional') is None:
+        return None
+    amounts = [
+        money(prior['reduction_value_usd']), money(net['estimated_value']), money(current['notional']),
+        money(earlier['position_value_usd']), money(profit['net_profit_usd']),
+        f'{_execution_price(earlier["entry_cost_usd"])}美元', f'{_execution_price(profit["close_average_usd"])}美元',
+    ]
+    compact = re.sub(r'[\s,]', '', content)
+    if all(re.search(r'(?<![\d.])' + re.escape(re.sub(r'[约\s,]', '', amount)), compact) for amount in amounts):
+        return None
+
+    observed = event['observed_ms']
+    before = datetime.fromisoformat(timestamp(prior['last_fill_ms']))
+    now = datetime.fromisoformat(timestamp(observed))
+    before_label = ('昨晚' if (now.date() - before.date()).days == 1 and before.hour >= 17
+                    else _reader_time(prior['last_fill_ms'], observed, include_time=False))
+    now_label = '今晨' if now.hour < 9 else _reader_time(observed, observed, include_time=False)
+    coin = str(event['coin']).rsplit(':', 1)[-1]
+    historical_coin = profit['coin'].rsplit(':', 1)[-1]
+    old_side = '空单' if profit['side'] == 'short' else '多单'
+    earlier_date = _reader_time(earlier['observed_ms'], observed, include_time=False)
+    begin = _reader_time(profit['start_ms'], observed, include_time=False)
+    end = _reader_time(profit['end_ms'], observed, include_time=False)
+    period = begin if begin == end else begin + '至' + end
+    return (f'某地址{before_label}减持{amounts[0]}{coin}{net["side"]}，'
+            f'{now_label}再减{amounts[1]}，仍持有价值{amounts[2]}的{coin}{net["side"]}。'
+            f'{earlier_date}，他已持有价值{amounts[3]}的{historical_coin}{old_side}，持仓成本约为{amounts[5]}。'
+            f'{period}，他以约{amounts[6]}的均价平仓，获利{amounts[4]}。')
 
 
 def _validate_action_chronology(draft: DraftBrief, event: dict[str, Any]) -> None:
