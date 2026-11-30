@@ -20,7 +20,13 @@ function formatCandidateTime(value: string | null): string {
 }
 
 function candidateTypeLabel(candidate: DuplicateSearchCandidate): string {
-  return candidate.target_type === 'inflight_candidate' ? '运行中候选' : '已发布快讯';
+  if (candidate.target_type === 'odaily_published') return '已发布快讯';
+  switch (candidate.candidate_status) {
+    case 'ready_review': return '待审稿件';
+    case 'auto_published': return '已直发';
+    case 'recent_processed': return '近期已处理';
+    default: return '运行中候选';
+  }
 }
 
 function SimilarCandidate({ candidate }: { candidate: DuplicateSearchCandidate }) {
@@ -74,7 +80,7 @@ export default function DuplicateSearchPanel() {
         <div className="sectionHeader">
           <div>
             <h2>粘贴快讯内容</h2>
-            <p className="duplicateHint">复用插件现有 AI 查重能力，检索近期已发布快讯和运行中的候选稿。</p>
+            <p className="duplicateHint">检索近期已发布快讯、待审稿件和运行中的候选稿。</p>
           </div>
           <span>{text.length} 字</span>
         </div>

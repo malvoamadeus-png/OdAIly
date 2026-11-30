@@ -1271,7 +1271,7 @@ class EditorPluginNewsGenService:
         try:
             since = datetime.now(UTC) - timedelta(hours=self.x_settings.search_window_hours)
             odaily_documents = self._load_search_odaily_documents(since=since)
-            active_documents = self.x_repository.list_active_candidate_documents()
+            candidate_documents = self._load_search_candidate_documents()
 
             decision = exact_duplicate_decision(
                 query=query,
@@ -1281,7 +1281,7 @@ class EditorPluginNewsGenService:
             if decision is None:
                 decision = exact_duplicate_decision(
                     query=query,
-                    documents=active_documents,
+                    documents=candidate_documents,
                     target_type="inflight_candidate",
                 )
 
@@ -1290,20 +1290,20 @@ class EditorPluginNewsGenService:
                 text=query.embedding_text,
             )
             odaily_embeddings = self.embedding_service.embed_documents(odaily_documents)
-            active_embeddings = self.embedding_service.embed_documents(active_documents)
+            candidate_embeddings = self.embedding_service.embed_documents(candidate_documents)
             odaily_matches = top_matches(query_vector, odaily_embeddings, limit=len(odaily_embeddings))
-            active_matches = top_matches(query_vector, active_embeddings, limit=len(active_embeddings))
+            candidate_matches = top_matches(query_vector, candidate_embeddings, limit=len(candidate_embeddings))
             vector_candidates = self._build_vector_candidates_from_matches(
                 odaily_matches=odaily_matches,
-                active_matches=active_matches,
+                candidate_matches=candidate_matches,
             )
 
             if decision is None:
                 odaily_match = odaily_matches[0] if odaily_matches else None
                 decision = self._decide_vector_match(query=query, match=odaily_match, target_type="odaily_published")
             if decision is None:
-                active_match = active_matches[0] if active_matches else None
-                decision = self._decide_vector_match(query=query, match=active_match, target_type="inflight_candidate")
+                candidate_match = candidate_matches[0] if candidate_matches else None
+                decision = self._decide_vector_match(query=query, match=candidate_match, target_type="inflight_candidate")
 
             result_payload = {
                 "kind": "search",
@@ -1510,6 +1510,14 @@ class EditorPluginNewsGenService:
                 merged.append(doc)
         return merged
 
+    def _load_search_candidate_documents(self) -> list[SearchDocument]:
+        cache = self.embedding_service.cache
+        by_id = {document.doc_id: document for document in cache.list_active_candidate_documents()}
+        # A candidate can move to recent_processed between the two reads.
+        for document in cache.list_recent_processed_documents():
+            by_id[document.doc_id] = document
+        return list(by_id.values())
+
     def _top_vector_match(
         self,
         *,
@@ -1527,24 +1535,24 @@ class EditorPluginNewsGenService:
         *,
         query_vector: list[float],
         odaily_documents: list[SearchDocument],
-        active_documents: list[SearchDocument],
+        candidate_documents: list[SearchDocument],
     ) -> list[dict[str, Any]]:
         odaily_embeddings = self.embedding_service.embed_documents(odaily_documents)
-        active_embeddings = self.embedding_service.embed_documents(active_documents)
+        candidate_embeddings = self.embedding_service.embed_documents(candidate_documents)
         return self._build_vector_candidates_from_matches(
             odaily_matches=top_matches(query_vector, odaily_embeddings, limit=len(odaily_embeddings)),
-            active_matches=top_matches(query_vector, active_embeddings, limit=len(active_embeddings)),
+            candidate_matches=top_matches(query_vector, candidate_embeddings, limit=len(candidate_embeddings)),
         )
 
     def _build_vector_candidates_from_matches(
         self,
         *,
         odaily_matches: list[SearchMatch],
-        active_matches: list[SearchMatch],
+        candidate_matches: list[SearchMatch],
     ) -> list[dict[str, Any]]:
         scored = [
             *((match, "odaily_published") for match in odaily_matches),
-            *((match, "inflight_candidate") for match in active_matches),
+            *((match, "inflight_candidate") for match in candidate_matches),
         ]
         seen: set[tuple[str, str]] = set()
         rows: list[dict[str, Any]] = []
@@ -1554,16 +1562,19 @@ class EditorPluginNewsGenService:
             if key in seen:
                 continue
             seen.add(key)
-            rows.append(
-                {
-                    "target_type": target_type,
-                    "target_id": document.doc_id,
-                    "title": document.title or "无标题",
-                    "published_at": document.published_at.isoformat() if document.published_at else None,
-                    "source_url": document.source_url,
-                    "similarity": round(match.similarity, 4),
-                }
-            )
+            row = {
+                "target_type": target_type,
+                "target_id": document.doc_id,
+                "title": document.title or "无标题",
+                "published_at": document.published_at.isoformat() if document.published_at else None,
+                "source_url": document.source_url,
+                "similarity": round(match.similarity, 4),
+            }
+            if target_type == "inflight_candidate":
+                row["candidate_status"] = "active"
+                if document.doc_type == "recent_processed":
+                    row["candidate_status"] = document.metadata.get("released_by_task_status") or "recent_processed"
+            rows.append(row)
             if len(rows) >= 5:
                 break
         return rows

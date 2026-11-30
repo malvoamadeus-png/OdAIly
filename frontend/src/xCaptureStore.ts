@@ -1048,6 +1048,7 @@ export type ConsoleAdmin = {
 
 export type DuplicateSearchCandidate = {
   target_type: 'odaily_published' | 'inflight_candidate' | string;
+  candidate_status?: 'active' | 'ready_review' | 'auto_published' | 'recent_processed';
   target_id: string;
   title: string;
   published_at: string | null;

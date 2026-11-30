@@ -600,6 +600,11 @@ def test_plugin_run_search_embeds_each_document_set_once() -> None:
     embed_batches: list[list[str]] = []
 
     class FakeEmbeddingService:
+        cache = SimpleNamespace(
+            list_active_candidate_documents=lambda: active_docs,
+            list_recent_processed_documents=lambda: [],
+        )
+
         def embed_one(self, *, cache_key: str, text: str) -> list[float]:
             return [1.0, 0.0]
 
@@ -624,7 +629,6 @@ def test_plugin_run_search_embeds_each_document_set_once() -> None:
     service.x_settings = XProcessingSettings(search_ai_review_threshold=0.65, search_duplicate_threshold=0.88)
     service.x_repository = SimpleNamespace(
         list_odaily_reference_documents=lambda **_kwargs: odaily_docs,
-        list_active_candidate_documents=lambda: active_docs,
     )
     service.embedding_service = FakeEmbeddingService()
     service.search_ai_client = FakeAI()
@@ -665,6 +669,12 @@ def test_plugin_run_search_prefers_cached_odaily_documents_and_keeps_unwarmed_re
             del since
             return cached_docs
 
+        def list_active_candidate_documents(self) -> list[SearchDocument]:
+            return []
+
+        def list_recent_processed_documents(self) -> list[SearchDocument]:
+            return []
+
     class FakeEmbeddingService:
         cache = FakeCache()
 
@@ -679,7 +689,6 @@ def test_plugin_run_search_prefers_cached_odaily_documents_and_keeps_unwarmed_re
     service.x_settings = XProcessingSettings(search_ai_review_threshold=0.65, search_duplicate_threshold=0.88)
     service.x_repository = SimpleNamespace(
         list_odaily_reference_documents=lambda **_kwargs: repo_docs,
-        list_active_candidate_documents=lambda: [],
     )
     service.embedding_service = FakeEmbeddingService()
     service.search_ai_client = SimpleNamespace(
@@ -692,3 +701,68 @@ def test_plugin_run_search_prefers_cached_odaily_documents_and_keeps_unwarmed_re
 
     assert embedded_contents == [("o-1", "API original text"), ("o-new", "Brand new flash")]
     assert [row["target_id"] for row in result["top_candidates"]] == ["o-1", "o-new"]
+
+
+def test_plugin_search_reuses_task_embeddings_for_recent_candidates(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+
+    from packages.common.config import XProcessingSettings
+    from packages.x_processing.searcher import CachedEmbeddingService, SearchCache, SearchDocument, content_hash
+
+    monkeypatch.setenv("ODAILY_STORAGE_BACKEND", "sqlite")
+    cache = SearchCache(tmp_path / "search.sqlite")
+    now = datetime.now(UTC)
+    candidates = [
+        SearchDocument(
+            doc_type="candidate", doc_id=str(i), title=f"Candidate {i}", content=f"Candidate body {i}",
+            source="candidate", task_id=1000 + i, candidate_id=i, status="active",
+            created_at=now, expires_at=now + timedelta(hours=1),
+        )
+        for i in range(1, 171)
+    ]
+    cache.upsert_documents(candidates)
+    for candidate in candidates[:168]:
+        cache.promote_candidate_for_task(
+            task_id=candidate.task_id,
+            retention_seconds=3600,
+            release_reason="ready_review" if candidate.candidate_id == 1 else "auto_published",
+        )
+    cache.upsert_document(replace(candidates[-1], expires_at=now - timedelta(seconds=1)))
+
+    embed_inputs: list[list[str]] = []
+
+    class EmbeddingClient:
+        model = "test-model"
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            embed_inputs.append(texts)
+            return [[1.0, 0.0] for _ in texts]
+
+    cache.set_embeddings([
+        (
+            f"task:{candidate.task_id}" if i < 168 else f"candidate:{candidate.candidate_id}",
+            EmbeddingClient.model,
+            content_hash(candidate.embedding_text),
+            {0: [0.6, 0.8], 1: [0.5, 0.866], 168: [0.28, 0.96]}.get(i, [0.0, 1.0]),
+        )
+        for i, candidate in enumerate(candidates[:-1])
+    ])
+
+    service = object.__new__(EditorPluginNewsGenService)
+    service.x_settings = XProcessingSettings(search_ai_review_threshold=0.65, search_duplicate_threshold=0.88)
+    service.x_repository = SimpleNamespace(
+        list_odaily_reference_documents=lambda **_kwargs: [],
+        list_active_candidate_documents=lambda: candidates[:-1],
+    )
+    service.embedding_service = CachedEmbeddingService(client=EmbeddingClient(), cache=cache)
+    service.auth_repository = SimpleNamespace(insert_generation_log=lambda _entry: None)
+
+    actor = AuthenticatedEditor("editor", "editor@example.com", "editor")
+    result = service.run_search(actor, EditorPluginRequestModel(post_text="New source material"))
+
+    assert [len(texts) for texts in embed_inputs] == [1]  # Only the newly pasted query needs embedding.
+    assert result["reason"] == "no_match"
+    assert [(row["target_id"], row["candidate_status"]) for row in result["top_candidates"][:3]] == [
+        ("1", "ready_review"), ("2", "auto_published"), ("169", "active"),
+    ]
