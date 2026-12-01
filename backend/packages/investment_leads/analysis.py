@@ -228,14 +228,14 @@ class InvestmentLeadAnalyzer:
                 if not isinstance(asset, dict):
                     continue
                 name = _clean(asset.get("name"), 160)
-                relation = _clean(asset.get("relation"), 400)
+                asset_relation = _clean(asset.get("relation"), 400)
                 direction = _direction(asset.get("direction"))
                 channel = asset.get("economic_channel")
                 market = _clean(asset.get("market"), 40)
                 driver_type = asset.get("driver_type")
                 premise_type = asset.get("premise_type")
                 catalyst = _clean(asset.get("catalyst"), 400)
-                if (name and relation and asset.get("tradable") is True
+                if (name and asset_relation and asset.get("tradable") is True
                         and catalyst and driver_type in {"operating", "theme"}
                         and premise_type in {"observed", "event_conditional"}
                         and direction in {"偏多", "偏空", "受益", "受损"}
@@ -244,7 +244,7 @@ class InvestmentLeadAnalyzer:
                     assets.append({
                         "name": name, "ticker": _clean(asset.get("ticker"), 40),
                         "market": market, "direction": direction,
-                        "relation": relation, "economic_channel": channel, "tradable": True,
+                        "relation": asset_relation, "economic_channel": channel, "tradable": True,
                         "driver_type": driver_type, "premise_type": premise_type, "catalyst": catalyst,
                         "assessment": _normalize_assessment(asset.get("assessment")),
                     })

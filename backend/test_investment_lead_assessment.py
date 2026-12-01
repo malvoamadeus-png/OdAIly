@@ -537,3 +537,52 @@ def test_playbook_24h_dedup_attaches_source_and_cleans_legacy_fields():
         row["playbook_feedback"] == ""
         for row in db.execute("SELECT playbook_feedback FROM investment_lead_materials").fetchall()
     )
+
+
+def test_derive_classify_relationships_preserves_lead_relation_with_assets():
+    from packages.investment_leads.analysis import InvestmentLeadAnalyzer
+
+    analyzer = InvestmentLeadAnalyzer(api_key="test-key", base_url="https://example.invalid/v1")
+    candidate = {"material_id": "m-1", "subject": "NVIDIA、Cerebras"}
+    existing_leads = [{"id": "lead-existing", "subject": "NVIDIA"}]
+
+    for expected_relation in ("new_event", "new_driver", "progress"):
+        matched_id = "" if expected_relation == "new_event" else "lead-existing"
+        raw_items = [{
+            "relation": expected_relation,
+            "matched_lead_id": matched_id,
+            "relationship_reason": "Substantive driver with tradable assets",
+            "worth_showing": True,
+            "impact_scope": "company",
+            "subject": "NVIDIA、Cerebras",
+            "driver_logic": "NVIDIA 与 Cerebras 合作推进智能体推理部署。",
+            "conditions": "",
+            "assets": [{
+                "name": "Cerebras",
+                "ticker": "CBRS",
+                "market": "US Equity",
+                "tradable": True,
+                "economic_channel": "earnings",
+                "driver_type": "operating",
+                "premise_type": "observed",
+                "catalyst": "多年战略合作已宣布并开始部署",
+                "direction": "偏多",
+                "relation": "与 NVIDIA 系统协同并进入客户数据中心部署，可能提升收入预期",
+                "assessment": {
+                    "impact": "medium",
+                    "confidence": "medium",
+                    "expectation_change": "提升智能体推理商业化预期",
+                    "market_acceptance": "客户数据中心已开始部署",
+                    "key_uncertainty": "订单规模未披露",
+                    "reconsider_if": "合作推迟或取消",
+                },
+            }],
+            "source_claims": [{"material_id": "m-1", "kind": "post", "text": "双方宣布多年合作"}],
+            "source_material_ids": ["m-1"],
+        }]
+        analyzer._request_with_fallback = lambda _prompt, items=raw_items: (items, "gpt-6-luna", None, 10, 20, 1)
+        output = analyzer.derive(candidate, [], existing_leads, classify_relationships=True)
+        assert len(output.items) == 1
+        assert output.items[0]["relation"] == expected_relation
+        assert output.items[0]["assets"][0]["relation"] == "与 NVIDIA 系统协同并进入客户数据中心部署，可能提升收入预期"
+
