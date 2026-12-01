@@ -12,6 +12,8 @@ from .models import (
 AGGREGATION_SECONDS = 180
 FOLLOWUP_SECONDS = 1800
 PRICE_LOCK_SECONDS = 6 * 3600
+ONE_HOUR_RECOVERY_SECONDS = 3600
+RESUME_GATE_SECONDS = 24 * 3600
 PRICE_STEP_PERCENT = Decimal("5")
 
 
@@ -30,7 +32,34 @@ def tier_for(changes: dict[Window, Decimal], direction: Direction) -> Tier | Non
 
 def baseline_lock(price: Decimal, changes: dict[Window, Decimal], direction: Direction, now: int) -> PriceLock:
     # Observing a historical rolling move is not a publication in this session.
-    return PriceLock(price, price, now, None)
+    return PriceLock(price, price, now, None, None)
+
+
+def update_untriggered_crossing(
+    lock: PriceLock,
+    *,
+    previous: dict[Window, Decimal],
+    current: dict[Window, Decimal],
+    direction: Direction,
+) -> None:
+    """Remember a qualifying threshold crossing while another gate still blocks entry."""
+    if lock.tier is not None:
+        lock.crossed_tier = None
+        return
+    comparable = {window: change for window, change in current.items() if window in previous}
+    current_tier = tier_for(comparable, direction)
+    if current_tier is None:
+        lock.crossed_tier = None
+        return
+    if lock.crossed_tier == "live" and current_tier == "backend":
+        lock.crossed_tier = "backend"
+    for window, change in comparable.items():
+        prev_val = directional(previous[window], direction)
+        curr_val = directional(change, direction)
+        if prev_val < 10 <= curr_val:
+            lock.crossed_tier = "live"
+        elif prev_val < 5 <= curr_val and lock.crossed_tier is None:
+            lock.crossed_tier = "backend"
 
 
 def can_repeat(lock: PriceLock, *, price: Decimal, tier: Tier, direction: Direction) -> bool:
@@ -59,9 +88,13 @@ def candidate_allowed(
         tier = "backend"
     if lock.tier is not None:
         return can_repeat(lock, price=price, tier=tier, direction=direction)
-    return price_step_reached(lock.anchor_price, price, direction) or any(
-        directional(previous[window], direction) < threshold <= directional(change, direction)
-        for window, change in comparable.items() for threshold in (5, 10)
+    return (
+        price_step_reached(lock.anchor_price, price, direction)
+        or lock.crossed_tier is not None
+        or any(
+            directional(previous[window], direction) < threshold <= directional(change, direction)
+            for window, change in comparable.items() for threshold in (5, 10)
+        )
     )
 
 
@@ -80,6 +113,7 @@ def state_from_dict(data: dict[str, Any]) -> BroadcastState:
                 anchor_price=Decimal(lock["anchor_price"]),
                 extreme_price=Decimal(lock["extreme_price"]),
                 locked_at=int(lock["locked_at"]), tier=lock["tier"],
+                crossed_tier=lock.get("crossed_tier"),
             ) for direction, lock in asset["locks"].items()},
         ) for symbol, asset in data.get("assets", {}).items()},
         groups={key: AggregationGroup(

@@ -62,6 +62,7 @@ class PriceLock:
     extreme_price: Decimal
     locked_at: int
     tier: Tier | None
+    crossed_tier: Tier | None = None
 
 
 @dataclass(slots=True)

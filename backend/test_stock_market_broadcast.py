@@ -13,7 +13,9 @@ from packages.stock_market_broadcast.aggregation import advance_broadcast
 from packages.stock_market_broadcast.models import AlertMember, BroadcastState, StockAlert, StockInstrument, StockQuote
 from packages.stock_market_broadcast.service import StockMarketBroadcastService
 from packages.stock_market_broadcast.settings import StockMarketSettings
-from packages.stock_market_broadcast.state_machine import PRICE_LOCK_SECONDS
+from packages.stock_market_broadcast.state_machine import (
+    ONE_HOUR_RECOVERY_SECONDS, PRICE_LOCK_SECONDS, RESUME_GATE_SECONDS, state_from_dict,
+)
 from packages.stock_market_broadcast.store import StockMarketStore
 from packages.stock_market_broadcast.theme_classifier import StockThemeClassifier, load_instrument_knowledge
 
@@ -875,17 +877,18 @@ def test_restart_baseline_waits_for_each_contract_first_valid_quote(tmp_path: Pa
     restarted_service._process_quotes(
         [instrument],
         {},
-        now=1_700_000_030,
+        now=1_700_000_095,
         started=time.monotonic(),
     )
     result = restarted_service._process_quotes(
         [instrument],
-        {instrument.symbol: StockQuote(instrument.symbol, Decimal("106"), Decimal("6"), 1_700_000_060)},
-        now=1_700_000_060,
+        {instrument.symbol: StockQuote(instrument.symbol, Decimal("106"), Decimal("6"), 1_700_000_120)},
+        now=1_700_000_120,
         started=time.monotonic(),
     )
 
     assert result["alert_count"] == 0
+    assert result["baseline_count"] == 1
     assert push.calls == []
     assert store.dashboard()["recent_events"] == []
     assert Decimal(store.dashboard()["contracts"][0]["change_24h"]) == Decimal("6")
@@ -1070,20 +1073,59 @@ def test_restart_clears_pending_but_preserves_price_lock_and_market_schedule(tmp
     tick(service, 0, "100", "0")
     tick(service, 30, "110", "11")
     reloaded, _ = _service(database, push)
-    assert tick(reloaded, 60, "110", "11")["alert_count"] == 0
+    # Interruption > 90s clears stale pending candidates and resets the recovery baseline.
+    assert tick(reloaded, 150, "110", "11")["alert_count"] == 0
     assert reloaded.store.dashboard()["pending_groups"] == []
-    # The restart consumed the old move; a further real 5% creates a new candidate.
-    tick(reloaded, 90, "104", "4")
-    tick(reloaded, 120, "115.5", "16")
-    for offset in range(150, 301, 30):
+    # The interruption consumed the old move; a further real 5% creates a new candidate.
+    tick(reloaded, 180, "104", "4")
+    tick(reloaded, 210, "115.5", "16")
+    for offset in range(240, 391, 30):
         tick(reloaded, offset, "115.5", "16")
     assert len(push.calls) == 1
     restarted, _ = _service(database, push)
-    tick(restarted, 330, "114", "9.9")
-    for offset in range(360, 2401, 30):
+    tick(restarted, 510, "114", "9.9")
+    for offset in range(540, 2581, 30):
         tick(restarted, offset, "115.5", "10.1")
     assert len(push.calls) == 1
     assert restarted.store.dashboard()["contracts"][0]["price_locks"]["up"]["anchor_price"] == "115.5"
+
+
+def test_brief_deploy_restart_preserves_pending_and_does_not_reset_recovery_baseline(tmp_path: Path):
+    database = tmp_path / "brief-restart.sqlite"
+    push = _FakePushClient()
+    service, store = _service(database, push)
+    instrument = StockInstrument("AAAUSDT", "us", 2)
+    start = 1_700_000_000
+    store.sync_instruments([instrument], now=start)
+
+    def tick(worker, offset, price, change):
+        return worker._process_quotes([instrument], {
+            instrument.symbol: StockQuote(instrument.symbol, Decimal(price), Decimal(change), start + offset),
+        }, now=start + offset, started=time.monotonic())
+
+    tick(service, 0, "100", "0")
+    assert service.store.dashboard()["contracts"][0]["resume_price"] == "100"
+
+    # Simulate 24h of continuous operation having elapsed since cold start.
+    state = store.broadcast_state()
+    state.assets[instrument.symbol].resumed_at = start - RESUME_GATE_SECONDS
+    state.assets[instrument.symbol].observed_at = start
+    store.record_cycle(quotes={}, changes_1h={}, state=state, alerts=[], errors={}, now=start, startup_baseline=False)
+
+    tick(service, 30, "100", "0")
+    assert service.store.dashboard()["contracts"][0]["resume_price"] is None
+
+    tick(service, 60, "106", "6")
+    assert len(service.store.dashboard()["pending_groups"]) == 1
+
+    # A brief deploy restart within 90s resumes seamlessly without resetting resume_price or dropping pending.
+    reloaded, _ = _service(database, push)
+    tick(reloaded, 90, "106", "6")
+    assert reloaded.store.dashboard()["contracts"][0]["resume_price"] is None
+    assert len(reloaded.store.dashboard()["pending_groups"]) == 1
+    for offset in range(120, 241, 30):
+        tick(reloaded, offset, "106", "6")
+    assert len(push.calls) == 1
 
 
 def test_failed_push_is_consumed_and_not_retried(tmp_path: Path):
@@ -1185,6 +1227,7 @@ def test_restart_does_not_replay_a_price_jump_one_poll_after_silent_baseline():
     replay.tick({"AAAUSDT": ("100", "0")})
     replay.tick({"AAAUSDT": ("110", "11")})
     replay.hold(180, {"AAAUSDT": ("110", "11")})
+    replay.now += 91
     assert replay.tick({"AAAUSDT": ("130", "30")}, restart=True) == []
     assert replay.hold(1800, {"AAAUSDT": ("130", "30")}) == []
     replay.tick({"AAAUSDT": ("136.5", "35")})
@@ -1196,6 +1239,7 @@ def test_restart_pullback_keeps_the_prior_price_barrier():
     replay.tick({"AAAUSDT": ("100", "0")})
     replay.tick({"AAAUSDT": ("110", "11")})
     replay.hold(180, {"AAAUSDT": ("110", "11")})
+    replay.now += 91
     replay.tick({"AAAUSDT": ("100", "5")}, restart=True)
     assert replay.hold(1800, {"AAAUSDT": ("110", "11")}) == []
     assert replay.state.assets["AAAUSDT"].locks["up"].anchor_price == Decimal("110")
@@ -1259,6 +1303,8 @@ def test_resume_gate_is_rechecked_before_dispatch_and_survives_six_hour_rebase()
 def test_restart_replaces_recovery_reference_and_persists_it_in_sqlite(tmp_path: Path):
     replay = _Replay()
     replay.tick({"AAAUSDT": ("100", "20")})
+    replay.now += 91
+    expected_resumed_at = replay.now
     replay.tick({"AAAUSDT": ("110", "25")}, restart=True)
     assert replay.hold(180, {"AAAUSDT": ("115.49", "30")}) == []
     replay.tick({"AAAUSDT": ("115.5", "30")})
@@ -1270,4 +1316,77 @@ def test_restart_replaces_recovery_reference_and_persists_it_in_sqlite(tmp_path:
                        errors={}, now=replay.now, startup_baseline=False)
     restored = store.broadcast_state().assets["AAAUSDT"]
     assert restored.resume_price == Decimal("110")
-    assert restored.resumed_at == 1_700_000_030
+    assert restored.resumed_at == expected_resumed_at
+
+
+def test_crossing_before_resume_gate_triggers_once_resume_gate_clears():
+    replay = _Replay([StockInstrument("MSTRUSDT", "us", 5)])
+    replay.tick({"MSTRUSDT": ("82.03000", "0")})
+    # Six hours later the lock rebases higher at 84.42 while resume_price stays 82.03.
+    replay.hold(PRICE_LOCK_SECONDS, {"MSTRUSDT": ("84.42000", "2.6")})
+    assert replay.state.assets["MSTRUSDT"].resume_price == Decimal("82.03000")
+    assert replay.state.assets["MSTRUSDT"].locks["up"].anchor_price == Decimal("84.42000")
+
+    # 24h crosses 5% first while price is still below 82.03 * 1.05 = 86.1315.
+    assert replay.tick({"MSTRUSDT": ("85.33000", "5.11")}) == []
+    assert replay.state.assets["MSTRUSDT"].locks["up"].crossed_tier == "backend"
+
+    # Minutes later price clears 86.1315 without another 5% cross and still < 84.42 * 1.05.
+    assert replay.tick({"MSTRUSDT": ("86.30000", "6.50")}) == []
+    alerts = replay.hold(180, {"MSTRUSDT": ("86.16000", "7.10")})
+    assert len(alerts) == 1
+    assert alerts[0].tier == "backend"
+    assert alerts[0].members[0].instrument.asset_name == "MSTR"
+
+    # Negative check: if 24h was already >= 5% when the 6h lock rebased, crossing resume_price alone stays quiet.
+    replay_pre = _Replay([StockInstrument("MSTRUSDT", "us", 5)])
+    replay_pre.tick({"MSTRUSDT": ("82.03000", "15")})
+    replay_pre.hold(PRICE_LOCK_SECONDS, {"MSTRUSDT": ("84.42000", "20")})
+    assert replay_pre.hold(180, {"MSTRUSDT": ("86.30000", "22")}) == []
+
+
+def test_recovery_gate_expires_1h_after_one_hour_and_24h_after_twenty_four_hours():
+    replay = _Replay()
+    replay.tick({"AAAUSDT": ("100", "20")})
+    # Drift down over 1h, then rally +8% in 1h while still below resume_price=100.
+    replay.hold(ONE_HOUR_RECOVERY_SECONDS, {"AAAUSDT": ("85", "0", "0")})
+    replay.tick({"AAAUSDT": ("91.8", "0", "8")})
+    one_hour_alerts = replay.hold(180, {"AAAUSDT": ("91.8", "0", "8")})
+    assert len(one_hour_alerts) == 1 and one_hour_alerts[0].tier == "backend"
+
+    # After 24h of continuous operation, resume_price expires so 24h moves are no longer gated by it.
+    replay.hold(RESUME_GATE_SECONDS - ONE_HOUR_RECOVERY_SECONDS, {"AAAUSDT": ("90", "4")})
+    assert replay.state.assets["AAAUSDT"].resume_price is None
+    assert replay.state.assets["AAAUSDT"].resumed_at is None
+    replay.tick({"AAAUSDT": ("91", "5.5")})
+    day_alerts = replay.hold(180, {"AAAUSDT": ("91", "5.5")})
+    assert len(day_alerts) == 1 and day_alerts[0].tier == "backend"
+
+
+def test_state_from_dict_tolerates_legacy_lock_without_crossed_tier():
+    restored = state_from_dict({
+        "assets": {
+            "MSTRUSDT": {
+                "observed_at": 1_796_116_545,
+                "resume_price": "82.03000",
+                "resumed_at": 1_795_692_443,
+                "changes": {"1h": "1.52", "24h": "7.364"},
+                "locks": {
+                    "up": {
+                        "anchor_price": "84.42000",
+                        "extreme_price": "86.56000",
+                        "locked_at": 1_796_105_864,
+                        "tier": None,
+                    },
+                    "down": {
+                        "anchor_price": "84.69000",
+                        "extreme_price": "83.67000",
+                        "locked_at": 1_796_096_024,
+                        "tier": None,
+                    },
+                },
+            }
+        },
+        "groups": {},
+    })
+    assert restored.assets["MSTRUSDT"].locks["up"].crossed_tier is None

@@ -47,7 +47,6 @@ class StockMarketBroadcastService:
             self.theme_classifier = StockThemeClassifier.from_environment()
         self.feed_writer = feed_writer or LocalEditorPluginFeedWriter()
         self._startup_baseline_pending = True
-        self._baseline_symbols_pending: set[str] = set()
         self._startup_discovery_pending = True
 
     def _refresh_instruments(self, now: int) -> None:
@@ -112,14 +111,9 @@ class StockMarketBroadcastService:
                 changes_1h[symbol] = change
                 changes[symbol]["1h"] = change
         state = self.store.broadcast_state()
-        active_symbols = {instrument.symbol for instrument in instruments}
-        self._baseline_symbols_pending.intersection_update(active_symbols)
-        if self._startup_baseline_pending:
-            self._baseline_symbols_pending.update(active_symbols)
         alerts, baseline_count = advance_broadcast(
             state, instruments=instruments, quotes=valid_quotes, changes=changes, now=now,
             restart=self._startup_baseline_pending, max_gap_seconds=self.settings.quote_max_age_seconds,
-            baseline_symbols=self._baseline_symbols_pending,
         )
         classified_alerts = []
         for alert in alerts:
@@ -163,7 +157,6 @@ class StockMarketBroadcastService:
         )
 
         self._startup_baseline_pending = False
-        self._baseline_symbols_pending.difference_update(valid_quotes)
         results: list[dict[str, Any]] = []
         for alert in claimed:
             try:
