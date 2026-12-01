@@ -18,6 +18,7 @@ from packages.common.pg_native import PostgresMigration, apply_schema_migrations
 SCHEMA = "x_agent_feed"
 APP_NAME = "odaily-x-agent-feed"
 PAGE_SIZE = 100
+INITIAL_PAGE_SIZE = 20
 LOG = logging.getLogger(__name__)
 
 
@@ -66,18 +67,28 @@ class FeedStore:
                 initial = after is None
                 if initial:
                     after = int(connection.execute("SELECT COALESCE(MAX(sequence),0) AS cursor FROM events").fetchone()["cursor"])
-                rows = connection.execute("""
-                    SELECT sequence, kind, item_id, occurred_at, payload FROM events
-                    WHERE sequence > %s AND (%s OR created_at >= now() - interval '24 hours')
-                    ORDER BY sequence LIMIT %s
-                """, (0 if initial else after, not initial, PAGE_SIZE + 1)).fetchall()
-        page = rows[:PAGE_SIZE]
+                    rows = connection.execute("""
+                        SELECT sequence, kind, item_id, occurred_at, payload FROM events
+                        WHERE sequence <= %s AND created_at >= now() - interval '24 hours'
+                        ORDER BY sequence DESC LIMIT %s
+                    """, (after, INITIAL_PAGE_SIZE)).fetchall()
+                    rows.reverse()
+                    page = rows
+                    has_more = False
+                else:
+                    rows = connection.execute("""
+                        SELECT sequence, kind, item_id, occurred_at, payload FROM events
+                        WHERE sequence > %s AND created_at >= now() - interval '24 hours'
+                        ORDER BY sequence LIMIT %s
+                    """, (after, PAGE_SIZE + 1)).fetchall()
+                    page = rows[:PAGE_SIZE]
+                    has_more = len(rows) > PAGE_SIZE
         return {
             "items": [{"sequence": str(row["sequence"]), "kind": row["kind"],
                        "id": row["item_id"], "occurredAt": row["occurred_at"].isoformat(), **row["payload"]}
                       for row in page],
-            "cursor": str(page[-1]["sequence"] if page else after),
-            "hasMore": len(rows) > PAGE_SIZE,
+            "cursor": str(after if initial else page[-1]["sequence"] if page else after),
+            "hasMore": has_more,
         }
 
     def sources(self, lead_id: str) -> list[dict]:

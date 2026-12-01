@@ -1,7 +1,23 @@
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_FEED_ITEMS = 20;
+const CACHE_VERSION = 2;
 
 export function initialState() {
-  return { cursor: null, items: [], tab: "all", filter: "all" };
+  return { cursor: null, items: [], tab: "all", filter: "all", cacheVersion: CACHE_VERSION };
+}
+
+export function migrateState(state, now = Date.now()) {
+  if (state.cacheVersion === CACHE_VERSION) return state;
+  const ordered = [...state.items].sort((a, b) => {
+    const sequenceA = BigInt(a.sequence || 0);
+    const sequenceB = BigInt(b.sequence || 0);
+    return sequenceA === sequenceB ? 0 : sequenceA > sequenceB ? -1 : 1;
+  });
+  const latest = new Set(ordered.filter(item => !item.saved && Date.parse(item.occurredAt) >= now - DAY_MS)
+    .slice(0, MAX_FEED_ITEMS).map(item => item.id));
+  const items = ordered.filter(item => item.saved || latest.has(item.id))
+    .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt));
+  return { ...state, items, cacheVersion: CACHE_VERSION };
 }
 
 export function mergePage(state, page, now = Date.now()) {
@@ -22,7 +38,10 @@ export function mergePage(state, page, now = Date.now()) {
     items.set(event.id, { ...event, unread: true, saved: previous?.saved || false });
   }
   const sorted = [...items.values()].sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt));
-  return { ...state, cursor: page.cursor, items: sorted.filter(item => item.saved || Date.parse(item.occurredAt) >= now - DAY_MS) };
+  const latest = new Set(sorted.filter(item => !item.saved && Date.parse(item.occurredAt) >= now - DAY_MS)
+    .slice(0, MAX_FEED_ITEMS).map(item => item.id));
+  return { ...state, cursor: page.cursor, cacheVersion: CACHE_VERSION,
+    items: sorted.filter(item => item.saved || latest.has(item.id)) };
 }
 
 export function visibleItems(state, open, now = Date.now()) {

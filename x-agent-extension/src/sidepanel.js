@@ -1,4 +1,4 @@
-import { initialState, mergePage, visibleItems, unreadCounts } from "./feed-state.js";
+import { initialState, mergePage, migrateState, visibleItems, unreadCounts } from "./feed-state.js";
 
 const STORAGE_KEY = "xAgentFeedV1";
 const POLL_INTERVAL = 2000;
@@ -300,7 +300,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 async function start() {
   const stored = await chrome.storage.local.get(STORAGE_KEY);
-  state = stored[STORAGE_KEY] || initialState();
+  const previousState = stored[STORAGE_KEY] || initialState();
+  state = migrateState(previousState);
+  if (state !== previousState) await chrome.storage.local.set({[STORAGE_KEY]: state});
   render();
   try {
     config = (await import("./config.local.js")).config;
