@@ -84,6 +84,8 @@ HANKYUNG_PREMIUM_LIST_URL = "https://www.hankyung.com/premium9/0100001"
 HANKYUNG_TIMEZONE = timezone(timedelta(hours=9))
 BUSINESS_INSIDER_BASE_URL = "https://www.businessinsider.com"
 BUSINESS_INSIDER_LATEST_URL = "https://www.businessinsider.com/latest"
+PRNEWSWIRE_APAC_BASE_URL = "https://www.prnewswire.com/apac/news-releases/news-releases-list/"
+PRNEWSWIRE_APAC_LIST_URL = f"{PRNEWSWIRE_APAC_BASE_URL}?pagesize=100"
 TREASURY_BASE_URL = "https://home.treasury.gov"
 TREASURY_PRESS_RELEASES_URL = f"{TREASURY_BASE_URL}/news/press-releases"
 WSJ_BASE_URL = "https://www.wsj.com"
@@ -258,6 +260,15 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         pipeline_mode="write_flow",
         source_group=SOURCE_GROUP_MIXED_SOURCE,
     ),
+    "prnewswire_apac": SiteDefinition(
+        site_key="prnewswire_apac",
+        display_name="PR Newswire APAC",
+        homepage_url=PRNEWSWIRE_APAC_BASE_URL,
+        list_url=PRNEWSWIRE_APAC_LIST_URL,
+        capture_method="html_request",
+        pipeline_mode="write_flow",
+        source_group=SOURCE_GROUP_MIXED_SOURCE,
+    ),
     "treasury_press_releases": SiteDefinition(
         site_key="treasury_press_releases",
         display_name="U.S. Treasury",
@@ -394,6 +405,15 @@ def fetch_discovered_pages(
     if site.site_key == "businessinsider_latest":
         html = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         return discover_businessinsider_pages(html, base_url=site.homepage_url)
+    if site.site_key == "prnewswire_apac":
+        html = fetch_html(
+            site.list_url,
+            timeout_seconds=timeout_seconds,
+            max_attempts=max_attempts,
+            backoff_seconds=backoff_seconds,
+            encoding="utf-8",
+        )
+        return discover_prnewswire_pages(html, base_url=site.homepage_url)
     if site.site_key == "treasury_press_releases":
         html = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         return discover_treasury_press_release_pages(html, base_url=site.homepage_url)
@@ -529,6 +549,15 @@ def fetch_article(
     elif site.site_key == "businessinsider_latest":
         html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         article = parse_businessinsider_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
+    elif site.site_key == "prnewswire_apac":
+        html = fetch_html(
+            page.detail_url,
+            timeout_seconds=timeout_seconds,
+            max_attempts=max_attempts,
+            backoff_seconds=backoff_seconds,
+            encoding="utf-8",
+        )
+        article = parse_prnewswire_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
     elif site.site_key == "treasury_press_releases":
         html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         article = parse_treasury_press_release(html, page_url=page.detail_url, source_item_id=page.source_item_id)
@@ -574,12 +603,15 @@ def fetch_html(
     timeout_seconds: float,
     max_attempts: int = 3,
     backoff_seconds: float = 1.0,
+    encoding: str | None = None,
 ) -> str:
     last_error: Exception | None = None
     for attempt in range(1, max(1, max_attempts) + 1):
         try:
             response = requests.get(url, headers=request_headers_for_url(url), timeout=timeout_seconds)
             response.raise_for_status()
+            if encoding:
+                response.encoding = encoding
             return response.text
         except Exception as exc:
             last_error = exc
@@ -1197,6 +1229,46 @@ def discover_businessinsider_pages(html: str, *, base_url: str = BUSINESS_INSIDE
                 source_item_id=detail_url,
                 detail_url=detail_url,
                 title=title,
+            )
+        )
+    return results
+
+
+def discover_prnewswire_pages(
+    html: str,
+    *,
+    base_url: str = PRNEWSWIRE_APAC_BASE_URL,
+) -> list[DiscoveredPage]:
+    soup = BeautifulSoup(html, "html.parser")
+    results: list[DiscoveredPage] = []
+    seen: set[str] = set()
+    for anchor in soup.select("a.newsreleaseconsolidatelink[href]"):
+        href = clean_inline_text(str(anchor.get("href") or ""))
+        if not href:
+            continue
+        detail_url = normalize_url(urljoin(base_url, href))
+        if not is_prnewswire_apac_release_url(detail_url) or detail_url in seen:
+            continue
+        heading = anchor.select_one("h3")
+        if heading is None:
+            continue
+        time_node = heading.select_one("small")
+        published_at_raw = clean_inline_text(time_node.get_text(" ", strip=True)) if time_node else ""
+        if time_node:
+            time_node.decompose()
+        title = clean_inline_text(heading.get_text(" ", strip=True))
+        if not title:
+            continue
+        seen.add(detail_url)
+        excerpt_node = anchor.select_one("p")
+        excerpt = clean_inline_text(excerpt_node.get_text(" ", strip=True)) if excerpt_node else ""
+        results.append(
+            DiscoveredPage(
+                source_item_id=detail_url,
+                detail_url=detail_url,
+                title=title,
+                excerpt=excerpt or None,
+                published_at_raw=published_at_raw or None,
             )
         )
     return results
@@ -2067,6 +2139,74 @@ def parse_businessinsider_article(html: str, *, page_url: str, source_item_id: s
         categories=categories,
         excerpt=excerpt,
         content_format="businessinsider_article",
+        raw_payload={"page_url": page_url, "canonical_url": canonical},
+        metadata=metadata,
+    )
+
+
+def parse_prnewswire_article(html: str, *, page_url: str, source_item_id: str) -> ParsedArticle:
+    soup = BeautifulSoup(html, "html.parser")
+    structured = find_structured_content(soup)
+    published_at_raw = (
+        structured.get("datePublished")
+        or structured.get("dateCreated")
+        or select_meta_content(soup, "property", "article:published_time")
+        or select_meta_content(soup, "name", "date")
+    )
+    canonical = normalize_url(
+        str(
+            structured.get("url")
+            or select_attr(soup, "link[rel='canonical']", "href")
+            or select_meta_content(soup, "property", "og:url")
+            or page_url
+        )
+    )
+    title = clean_inline_text(
+        str(
+            structured.get("headline")
+            or structured.get("name")
+            or select_meta_content(soup, "property", "og:title")
+            or select_meta_content(soup, "name", "twitter:title")
+            or pick_heading_text(soup)
+            or canonical
+        )
+    )
+    author_names = normalize_string_list(structured.get("author"), field_name="name")
+    categories = normalize_string_list(structured.get("articleSection"))
+    tags = normalize_keywords(structured.get("keywords"))
+    body_node = soup.select_one(".release-body")
+    body_source = str(structured.get("articleBody") or "")
+    if not body_source and body_node is not None:
+        body_source = extract_body_from_node(body_node)
+    if not body_source:
+        body_source = extract_body_text(soup)
+    body = clean_body_text(body_source)
+    if not body:
+        raise ValueError(f"article body is empty for {page_url}")
+    excerpt = clean_inline_text(
+        str(
+            structured.get("description")
+            or select_meta_content(soup, "property", "og:description")
+            or select_meta_content(soup, "name", "description")
+            or body[:240]
+        )
+    )
+    metadata = {
+        "canonical_url": canonical,
+        "published_at_raw": published_at_raw,
+        "structured_type": structured.get("@type"),
+    }
+    return ParsedArticle(
+        source_item_id=source_item_id,
+        canonical_url=canonical,
+        title=title,
+        content=body,
+        published_at=parse_published_at(published_at_raw),
+        author_names=author_names,
+        tags=tags,
+        categories=categories,
+        excerpt=excerpt,
+        content_format="prnewswire_article",
         raw_payload={"page_url": page_url, "canonical_url": canonical},
         metadata=metadata,
     )
@@ -3131,6 +3271,14 @@ def is_businessinsider_article_url(url: str) -> bool:
     if path in {"", "/latest"}:
         return False
     return bool(re.search(r"-\d{4}-\d{1,2}$", path))
+
+
+def is_prnewswire_apac_release_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.netloc.lower() not in {"prnewswire.com", "www.prnewswire.com"}:
+        return False
+    path = parsed.path.rstrip("/").lower()
+    return path.startswith("/apac/news-releases/") and path.endswith(".html")
 
 
 def is_treasury_press_release_url(url: str) -> bool:
