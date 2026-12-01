@@ -157,7 +157,7 @@ def test_investment_lead_schema_uses_native_versioned_migration(postgres_runtime
     from packages.investment_leads.postgres_schema import initialize_investment_leads_schema
     from psycopg.types.json import Jsonb
 
-    assert initialize_investment_leads_schema(schema=investment_schema, settings=postgres_runtime) == (1, 2, 3)
+    assert initialize_investment_leads_schema(schema=investment_schema, settings=postgres_runtime) == (1, 2, 3, 4)
     assert initialize_investment_leads_schema(schema=investment_schema, settings=postgres_runtime) == ()
 
     with connect_postgres(
@@ -564,7 +564,8 @@ def test_postgres_service_derives_lead_and_enriches_asset_identity(postgres_runt
             )
 
     class Analyzer:
-        def derive(self, _candidate, _related_events, _existing_leads):
+        def derive(self, _candidate, _related_events, _existing_leads, *, classify_relationships):
+            assert classify_relationships
             assert postgres_pool_stats()["borrowed"] == 0
             return ModelOutput([{
                 "matched_lead_id": "", "subject": "Acme supply expansion", "driver_logic": "Capacity supports a supply driver.",
@@ -715,3 +716,113 @@ def test_postgres_maintenance_resumes_keysets_and_preserves_linked_evidence(post
         task_statuses = conn.execute("SELECT status,count(*) AS n FROM investment_lead_tasks GROUP BY status").fetchall()
         assert task_statuses == [{"status": "expired", "n": 1}]
         assert conn.execute("SELECT count(*) AS n FROM investment_lead_maintenance_progress").fetchone()["n"] == 0
+
+
+def test_event_recall_and_material_relationships(postgres_runtime, investment_schema, tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from packages.common.pg_native import connect_postgres
+    from packages.investment_leads.analysis import ModelOutput, POSTGRES_DERIVE_PROMPT_VERSION
+    from packages.investment_leads.postgres_repository import InvestmentLeadPostgresRepository
+    from packages.investment_leads.recall import recall_keys
+    from packages.investment_leads.service import InvestmentLeadService
+    from psycopg.types.json import Jsonb
+
+    now = datetime.now(UTC)
+    repository = InvestmentLeadPostgresRepository(schema=investment_schema, settings=postgres_runtime)
+    repository.initialize(capture_started_at=now - timedelta(days=1))
+    original = {"subject": "NVIDIA", "action": "considers replacing board members"}
+    original_payload = {"text": "NVIDIA mulls board changes https://www.example.org/board-story?utm_source=first"}
+
+    def insert_event(conn, material_id, at, event, payload):
+        conn.execute(
+            "INSERT INTO investment_lead_materials "
+            "(material_id,content_hash,posted_at,relation,payload_json,first_observed_at,last_observed_at) "
+            "VALUES(%s,'hash',%s,'original',%s,%s,%s)", (material_id, at, Jsonb(payload), at, at),
+        )
+        conn.execute(
+            "INSERT INTO investment_lead_observations VALUES(%s,'hash','alice','original',%s,%s)",
+            (material_id, at, at),
+        )
+        conn.execute(
+            "INSERT INTO investment_lead_events(material_id,content_hash,classification,subject,action,"
+            "actual_model,prompt_version,created_at,recall_keys) "
+            "VALUES(%s,'hash','composable',%s,%s,'fixture','scan',%s,%s)",
+            (material_id, event["subject"], event["action"], at, recall_keys(event, payload)),
+        )
+
+    with connect_postgres(schema=investment_schema, settings=postgres_runtime) as conn:
+        with conn.transaction():
+            conn.execute("INSERT INTO hottopic_accounts VALUES('alice','followed',true)")
+            insert_event(conn, "old-report", now - timedelta(hours=9), original, original_payload)
+            conn.execute(
+                "INSERT INTO investment_leads(id,subject,driver_logic,first_seen_at,last_substantive_at,created_at,updated_at) "
+                "SELECT 'lead-' || i,'Fixture ' || i,'Prior logic',%s,%s,%s,%s FROM generate_series(0,130) i",
+                (now, now - timedelta(minutes=90), now, now),
+            )
+            conn.execute("UPDATE investment_leads SET last_substantive_at=%s WHERE id='lead-0'",
+                         (now - timedelta(hours=8),))
+            conn.execute(
+                "INSERT INTO investment_lead_sources VALUES('lead-0','old-report','hash','evidence',%s)", (now,),
+            )
+            for i in range(110):
+                insert_event(conn, f"unrelated-{i}", now - timedelta(minutes=24),
+                             {"subject": "ACME", "action": "changes factory shift"}, {"text": "Factory jobs"})
+            for index, (relation, action) in enumerate([
+                ("duplicate", "考虑更换董事"),
+                ("progress", "正式披露董事会席位"),
+                ("context", "投资人谈董事会治理历史"),
+                ("new_driver", "董事会批准独立审计并新增供应商要求"),
+                ("new_event", "宣布新的出口合规措施"),
+            ]):
+                at = now - timedelta(minutes=10, seconds=-index)
+                insert_event(conn, relation, at, {"subject": "英伟达", "action": action},
+                             {"text": action + (" https://example.org/board-story?utm_source=second"
+                                               if relation == "duplicate" else "")})
+    keys = recall_keys({"subject": "英伟达", "action": "考虑调整董事会"}, {"text": "同一事件"})
+    leads = repository.related_leads(keys=keys, now=now)
+    assert [lead["id"] for lead in leads] == ["lead-0"]
+    assert any(event["material_id"] == "old-report" for event in repository.related_event_candidates(
+        material_id="duplicate", keys=keys, now=now,
+    ))
+
+    class Analyzer:
+        def derive(self, candidate, related_events, existing_leads, *, classify_relationships):
+            assert classify_relationships
+            relation = candidate["material_id"]
+            assert any(lead["id"] == "lead-0" for lead in existing_leads)
+            item = {
+                "relation": relation, "matched_lead_id": "" if relation == "new_event" else "lead-0",
+                "relationship_reason": "Fixture evidence",
+            }
+            if relation not in {"duplicate", "context"}:
+                item.update(subject=relation, driver_logic="An independent investment driver",
+                            assets=[{"name": "NVIDIA", "ticker": "NVDA"}])
+            return ModelOutput([item], "fixture", None, 1, 1, 1)
+
+    service = InvestmentLeadService(tmp_path / "unused.sqlite", analyzer=Analyzer(), postgres_repository=repository)
+    for relation in ("duplicate", "progress", "context", "new_driver", "new_event"):
+        with connect_postgres(schema=investment_schema, settings=postgres_runtime) as conn:
+            conn.execute(
+                "INSERT INTO investment_lead_tasks(material_id,content_hash,stage,prompt_version,status,created_at,updated_at) "
+                "VALUES(%s,'hash','derive',%s,'pending',%s,%s)", (relation, POSTGRES_DERIVE_PROMPT_VERSION, now, now),
+            )
+        assert service._process_derive_batch_postgres(datetime.now(UTC).isoformat()) == 1
+        with connect_postgres(schema=investment_schema, settings=postgres_runtime) as conn:
+            decision = conn.execute(
+                "SELECT lead_id FROM investment_lead_relationships WHERE relation=%s AND material_id=%s",
+                (relation, relation),
+            ).fetchone()
+            assert decision
+            original_lead = conn.execute("SELECT revision,last_substantive_at FROM investment_leads WHERE id='lead-0'").fetchone()
+            assert original_lead["revision"] == (1 if relation == "duplicate" else 2)
+            if relation == "duplicate":
+                assert original_lead["last_substantive_at"] == now - timedelta(hours=8)
+            if relation in {"new_driver", "new_event"}:
+                assert decision["lead_id"] != "lead-0"
+                actual = conn.execute("SELECT event_id FROM investment_leads WHERE id=%s", (decision["lead_id"],)).fetchone()
+                assert actual["event_id"] == ("lead-0" if relation == "new_driver" else decision["lead_id"])
+    with connect_postgres(schema=investment_schema, settings=postgres_runtime) as conn:
+        assert {r["material_id"] for r in conn.execute(
+            "SELECT material_id FROM investment_lead_sources WHERE lead_id='lead-0'",
+        )} == {"old-report", "duplicate", "progress"}

@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Callable
 
-SCAN_PROMPT_VERSION = "investment_leads_scan_v6"
+SCAN_PROMPT_VERSION = "investment_leads_scan_v7"
 DERIVE_PROMPT_VERSION = "investment_leads_derive_v5"
+POSTGRES_DERIVE_PROMPT_VERSION = "investment_leads_derive_v6"
 PLAYBOOK_PROMPT_VERSION = "investment_leads_playbook_v1"
 IDENTITY_SEARCH_PROMPT_VERSION = "investment_leads_identity_search_v1"
 MAX_SCAN_BATCH = 10
@@ -184,24 +185,41 @@ class InvestmentLeadAnalyzer:
         candidate: dict[str, Any],
         related_events: list[dict[str, Any]],
         existing_leads: list[dict[str, Any]],
+        *,
+        classify_relationships: bool = False,
     ) -> ModelOutput:
         raw, model, fallback, input_tokens, output_tokens, calls = self._request_with_fallback(
-            _derive_prompt(candidate, related_events, existing_leads)
+            _derive_prompt(candidate, related_events, existing_leads, classify_relationships=classify_relationships)
         )
         known_material_ids = {str(candidate.get("material_id") or "")}
         known_material_ids.update(str(row.get("material_id") or "") for row in related_events)
         known_lead_ids = {str(row.get("id") or "") for row in existing_leads}
         valid: list[dict[str, Any]] = []
         for item in raw[:4]:
-            if item.get("worth_showing") is not True or item.get("impact_scope") not in {
-                "company", "industry", "market", "protocol",
-            }:
+            relation = item.get("relation") if classify_relationships else None
+            matched_id = str(item.get("matched_lead_id") or "")
+            reason = _clean(item.get("relationship_reason"), 500)
+            if classify_relationships:
+                if relation not in ("duplicate", "progress", "context", "new_driver", "new_event") or not reason:
+                    raise ValueError("investment lead relationship or reason missing")
+                if relation == "new_event":
+                    if matched_id:
+                        raise ValueError("new event cannot reference an old lead")
+                elif matched_id not in known_lead_ids:
+                    raise ValueError("investment lead relationship references an unknown lead")
+                if relation in ("duplicate", "context"):
+                    valid.append({"relation": relation, "matched_lead_id": matched_id, "relationship_reason": reason})
+                    continue
+            invalidates_driver = relation == "progress" and item.get("invalidates_driver") is True
+            if not invalidates_driver and (
+                item.get("worth_showing") is not True
+                or item.get("impact_scope") not in {"company", "industry", "market", "protocol"}
+            ):
                 continue
             subject = _clean(item.get("subject"), 240)
             logic = _clean(item.get("driver_logic"), 1200)
             if len(subject) < 2 or len(logic) < 8:
                 continue
-            matched_id = str(item.get("matched_lead_id") or "")
             if matched_id not in known_lead_ids:
                 matched_id = ""
             assets = []
@@ -230,7 +248,7 @@ class InvestmentLeadAnalyzer:
                         "driver_type": driver_type, "premise_type": premise_type, "catalyst": catalyst,
                         "assessment": _normalize_assessment(asset.get("assessment")),
                     })
-            if not assets:
+            if not assets and not invalidates_driver:
                 continue
             claims = []
             for claim in (item.get("source_claims") if isinstance(item.get("source_claims"), list) else [])[:12]:
@@ -245,6 +263,7 @@ class InvestmentLeadAnalyzer:
                     })
             source_ids = set(_string_list(item.get("source_material_ids"), 20, 240))
             valid.append({
+                **({"relation": relation, "relationship_reason": reason} if relation else {}),
                 "matched_lead_id": matched_id, "subject": subject, "driver_logic": logic,
                 "conditions": _clean(item.get("conditions"), 1000), "assets": assets,
                 "source_claims": claims,
@@ -567,7 +586,9 @@ def _scan_prompt(batch: list[dict[str, Any]]) -> str:
         "但存在重要例外：若主体是具名核心实体（项目方、协议国库、创始人、头部VC、大做市商、交易所、上市公司或财库公司），且动作属于高代价反常行为（例如大幅浮亏急售核心储备、疑似资金链或流动性异动、抵押借贷或信用承压、突击折价融资、核心合作或高管突变），则不得排除，必须判为 driver_candidate 并填 playbook_trigger='anomaly_behavior'。"
         "driver_candidate 要求企业、行业、市场或协议层面的实质变化，或具名核心主体的高代价反常动作，能沿盈利、供需、资金流、估值、风险溢价、信用或对手盘博弈延伸到具体资产方向；"
         "composable 表示有上述层面的变化、可能与独立事件形成投资驱动，但单独不足；不能用它收纳所有新闻。"
-        "no_candidate 表示闲聊、静态介绍或重复表述；incomplete 表示关键信息似乎只在图片/外链，当前文字无法判断。"
+        "同一输入批次可以有不同账号报道同一件事。只要帖子明确描述具备投资相关性的事件，就保留其事件事实，是否重复由后续归并决定。"
+        "有具体对象的正式确认、否认、纠错或撤回，可能改变对同一事件的判断，至少判为 composable。"
+        "no_candidate 表示闲聊、静态介绍或没有具体事件的复述；incomplete 表示关键信息似乎只在图片或外链，当前文字无法判断。"
         "playbook_trigger 仅在 classification='driver_candidate' 时可非空，否则留空字符串，且必须严格克制："
         "填 'anomaly_behavior'：具名核心主体（项目方、协议国库、创始人、头部VC、大做市商、交易所、上市公司或财库公司）出现大幅浮亏急售储备、稳定币脱锚、流动性/信用/借贷异动、突击折价融资或异常高管/合作突变等高代价反常动作；"
         "填 'major_catalyst'：仅限极高烈度的系统级或跨市场级冲击（例如大型银行/头部交易所/主流稳定币危机、超大型巨头最高层突发变故、重大战争/监管/政策制度拐点、全球级基础设施安全漏洞或核心产业链断供）；"
@@ -591,7 +612,10 @@ def _scan_prompt(batch: list[dict[str, Any]]) -> str:
     return f"{rules}\n只返回合法 JSON，不要 Markdown。格式：{json.dumps(shape, ensure_ascii=False)}\n输入材料：{json.dumps(batch, ensure_ascii=False)}"
 
 
-def _derive_prompt(candidate: dict[str, Any], related_events: list[dict[str, Any]], existing_leads: list[dict[str, Any]]) -> str:
+def _derive_prompt(
+    candidate: dict[str, Any], related_events: list[dict[str, Any]], existing_leads: list[dict[str, Any]],
+    *, classify_relationships: bool = False,
+) -> str:
     shape = {"leads": [{
         "worth_showing": True, "impact_scope": "company|industry|market|protocol",
         "matched_lead_id": "同一事件的同一驱动填给定 ID，否则空字符串",
@@ -660,6 +684,27 @@ def _derive_prompt(candidate: dict[str, Any], related_events: list[dict[str, Any
         "不把计划、测试、预计改成已发生，不把推导写成原帖说法。仅保留原文已有或推导必需的条件。"
         "现有线索 ID 只用于同一事件的同一驱动；新增来源本身不能改写实质更新时间。"
     )
+    if classify_relationships:
+        shape["leads"][0].update({
+            "relation": "duplicate|progress|context|new_driver|new_event",
+            "matched_lead_id": "除 new_event 外必填输入中的旧线索 ID",
+            "relationship_reason": "用一句话指出相同的事件事实或可核对的新增事实",
+            "invalidates_driver": "只有新增事实已否定旧驱动且没有仍成立的标的时才为 true",
+        })
+        rules += (
+            "\n先比较候选的新事实与已有线索及其原始证据，再决定是否推导。"
+            "同一公司或代码可能同时发生多件事。比较主体、动作、对象、时间和消息来源。"
+            "duplicate：复述同一事件的同一已知事实且没有实质增量。只填 relation、matched_lead_id 和 relationship_reason，程序只追加来源。"
+            "context：只提供背景、重复观点或市场讨论，没有证据支持的实质新进展。只填以上三个字段，程序记录关联但不更新线索。"
+            "progress：同一事件的同一驱动出现可核对的新增事实、可信确认、否认、纠错或条件变化。填原线索 ID 和完整修订，"
+            "保留仍成立的逻辑和标的，说明发生了什么变化；若新事实否定旧传导，修订中明确说明旧逻辑失效。没有仍成立的标的时设置 invalidates_driver=true，assets 留空。"
+            "把新来源首次报道某件事与它独立确认事实区分开。旧消息换措辞、重复引用原报道或只加背景，不算进展。"
+            "new_driver：同一事件有实质不同、能说明的投资传导，可引用旧线索 ID 并输出完整的独立线索。"
+            "new_event：独立新事件且通过展示门槛，留空旧线索 ID 并输出完整线索。"
+            "一条帖有多件事时可分别判断。每条结论必须与本次候选实际内容有关。没有可定位关系也没有独立驱动，就返回空列表。"
+            "例如多家媒体转述英伟达考虑更换董事，且范围和状态相同，只追加来源。公司正式披露席位安排或明确否认是同一事件的进展。"
+            "英伟达另行宣布出口合规措施是另一件事。"
+        )
     evidence = {"candidate": candidate, "related_events": related_events[:20], "existing_leads": existing_leads[:30]}
     return f"{rules}\n只返回 JSON：{json.dumps(shape, ensure_ascii=False)}\n输入：{json.dumps(evidence, ensure_ascii=False, default=_json_prompt_default)}"
 

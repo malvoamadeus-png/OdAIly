@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import uuid
+from pathlib import Path
 from http.client import HTTPConnection
 from threading import Thread
 
@@ -36,7 +39,7 @@ def database(monkeypatch):
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
-def save_lead(conn, lead_id, revision=1, replay=False):
+def save_lead(conn, lead_id, revision=1, replay=False, prompt_version='investment_leads_derive_v5'):
     if revision == 1:
         conn.execute("""
             INSERT INTO hottopic.investment_leads(id,subject,driver_logic,first_seen_at,last_substantive_at,created_at,updated_at,replay_json)
@@ -46,8 +49,8 @@ def save_lead(conn, lead_id, revision=1, replay=False):
         conn.execute("UPDATE hottopic.investment_leads SET revision=%s,last_substantive_at=now() WHERE id=%s", (revision, lead_id))
     conn.execute("""
         INSERT INTO hottopic.investment_lead_revisions(lead_id,revision,subject,driver_logic,conditions,assets_json,source_claims_json,source_materials_json,actual_model,prompt_version,created_at)
-        VALUES(%s,%s,'测试线索','测试逻辑','','[]','[]','[]','fixture','investment_leads_derive_v5',now())
-    """, (lead_id, revision))
+        VALUES(%s,%s,'测试线索','测试逻辑','','[]','[]','[]','fixture',%s,now())
+    """, (lead_id, revision, prompt_version))
 
 
 def save_call(conn, tweet_id):
@@ -119,7 +122,9 @@ def test_feed_paginates_without_losing_events(database):
             INSERT INTO x_agent_feed.events(event_key,kind,item_id,occurred_at,payload)
             SELECT 'test:'||i,'call','test:'||i,now(),'{}'::jsonb FROM generate_series(1,205) i
         """)
-    first = store.poll(None)
+    initial = store.poll(None)
+    assert len(initial["items"]) == 20 and not initial["hasMore"]
+    first = store.poll(0)
     assert len(first["items"]) == 100 and first["hasMore"]
     second = store.poll(int(first["cursor"]))
     assert len(second["items"]) == 100 and second["hasMore"]
@@ -127,6 +132,40 @@ def test_feed_paginates_without_losing_events(database):
     assert len(third["items"]) == 5 and not third["hasMore"]
     ids = {item["id"] for page in (first, second, third) for item in page["items"]}
     assert len(ids) == 205
+
+
+
+def test_investment_cutover_resets_feed_and_publishes_v6(database):
+    psql = shutil.which("psql")
+    if not psql:
+        pytest.skip("psql is required to run the cutover script")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "reset_investment_leads_postgres.sql"
+    store = FeedStore()
+    store.initialize()
+    with psycopg.connect(database) as conn:
+        conn.execute("INSERT INTO hottopic.investment_leads_meta(singleton_key,capture_started_at) VALUES('global',now())")
+        save_lead(conn, "old")
+        save_call(conn, "call-to-keep")
+    before = store.poll(None)
+    assert any(item["id"] == "lead:old" for item in before["items"])
+
+    def cutover(activate):
+        return subprocess.run(
+            [psql, "-X", database, "-v", f"activate={activate}", "-f", str(script)],
+            capture_output=True, text=True, check=False,
+        )
+
+    result = cutover("off")
+    assert result.returncode == 0, result.stderr
+    assert [item["kind"] for item in store.poll(None)["items"]] == ["call"]
+    after = store.poll(int(before["cursor"]))
+    assert [(item["id"], item["deleted"]) for item in after["items"]] == [("lead:old", True)]
+    result = cutover("on")
+    assert result.returncode == 0, result.stderr
+    with psycopg.connect(database) as conn:
+        assert conn.execute("SELECT capture_started_at <= now() FROM hottopic.investment_leads_meta").fetchone()[0]
+        save_lead(conn, "new", prompt_version="investment_leads_derive_v6")
+    assert [item["id"] for item in store.poll(int(after["cursor"]))["items"]] == ["lead:new"]
 
 
 def test_feed_http_requires_private_token():

@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterable
 
 from .analysis import (
     DERIVE_PROMPT_VERSION,
+    POSTGRES_DERIVE_PROMPT_VERSION,
     IDENTITY_SEARCH_PROMPT_VERSION,
     PLAYBOOK_PROMPT_VERSION,
     SCAN_PROMPT_VERSION,
@@ -29,6 +30,7 @@ from .analysis import (
 )
 from .freshness import POST_MAX_AGE, fresh_capture_materials, is_recent_post, utc_timestamp
 from .postgres_repository import InvestmentLeadPostgresRepository
+from .recall import recall_keys
 from .schema import ensure_schema
 
 MAX_ATTEMPTS = 3
@@ -431,7 +433,7 @@ class InvestmentLeadService:
         if not jobs:
             return 0
         for job in jobs:
-            job["derive_prompt_version"] = DERIVE_PROMPT_VERSION
+            job["derive_prompt_version"] = POSTGRES_DERIVE_PROMPT_VERSION
             job["playbook_prompt_version"] = PLAYBOOK_PROMPT_VERSION
         without_text = [job for job in jobs if not _has_readable_material(_live_material(job["payload_json"], now_dt))]
         for job in without_text:
@@ -553,7 +555,6 @@ class InvestmentLeadService:
         if self.analyzer is None:
             self._fail_scan_batch_postgres(jobs, self.analyzer_error or "X Agent 模型路由不可用", now_dt)
             return len(jobs)
-        recent_leads = repository.recent_leads(cutoff=now_dt - timedelta(days=30))
         model_jobs: list[dict[str, Any]] = []
         completed = 0
         for job in jobs:
@@ -564,19 +565,27 @@ class InvestmentLeadService:
                 "impact_relations": _decoded(job["impact_relations_json"], []), "summary": job["summary"],
                 "reason": job["reason"], "material": _live_material(job["payload_json"], now_dt),
             }
-            related_events = self._related_events_postgres(candidate, job)
-            if candidate["classification"] == "composable" and not related_events:
+            keys = recall_keys(candidate, candidate["material"])
+            related_events = repository.related_event_candidates(material_id=job["material_id"], keys=keys, now=now_dt)
+            related_leads = repository.related_leads(keys=keys, now=now_dt)
+            if candidate["classification"] == "composable" and not (related_events or related_leads):
                 repository.set_task_status(job=job, status="no_candidate", now=now_dt)
                 completed += 1
                 continue
-            model_jobs.append({**job, "candidate": candidate, "related_events": related_events})
+            model_jobs.append({
+                **job, "candidate": candidate, "related_events": related_events,
+                "related_leads": related_leads, "recall_keys": keys,
+            })
         if not model_jobs:
             return completed
         outputs: dict[int, ModelOutput | Exception] = {}
         with ThreadPoolExecutor(max_workers=min(self.derive_concurrency, len(model_jobs)),
                                 thread_name_prefix="investment-derive") as executor:
             futures = {
-                executor.submit(self.analyzer.derive, job["candidate"], job["related_events"], recent_leads): int(job["id"])
+                executor.submit(
+                    self.analyzer.derive, job["candidate"], job["related_events"], job["related_leads"],
+                    classify_relationships=True,
+                ): int(job["id"])
                 for job in model_jobs
             }
             for future in as_completed(futures):
@@ -599,8 +608,8 @@ class InvestmentLeadService:
                 repository.save_derive_result(
                     job=job, leads=output.items, related_events=job["related_events"],
                     actual_model=output.actual_model, fallback_reason=output.fallback_reason,
-                    input_tokens=output.input_tokens, output_tokens=output.output_tokens, now=now_dt,
-                    derive_prompt_version=DERIVE_PROMPT_VERSION,
+                    input_tokens=output.input_tokens, output_tokens=output.output_tokens, now=_now(),
+                    derive_prompt_version=POSTGRES_DERIVE_PROMPT_VERSION,
                     identity_prompt_version=IDENTITY_SEARCH_PROMPT_VERSION, max_attempts=MAX_ATTEMPTS,
                     playbook_prompt_version=PLAYBOOK_PROMPT_VERSION,
                 )
@@ -657,7 +666,9 @@ class InvestmentLeadService:
                 repository.attach_playbook_source(job=job, lead_id=dup_lead_id, now=now_dt)
                 completed += 1
                 continue
-            related_events = self._related_events_postgres(candidate, job)
+            related_events = repository.related_event_candidates(
+                material_id=job["material_id"], keys=recall_keys(candidate, candidate["material"]), now=now_dt,
+            )
             trigger_type = str(job.get("playbook_trigger") or "") or "major_catalyst"
             model_jobs.append({
                 **job, "candidate": candidate, "related_events": related_events, "trigger_type": trigger_type,
@@ -707,42 +718,6 @@ class InvestmentLeadService:
                 self.last_error = str(exc)
                 completed += 1
         return completed
-
-    def _related_events_postgres(self, candidate: dict[str, Any], job: dict[str, Any]) -> list[dict[str, Any]]:
-        repository = self.postgres_repository
-        assert repository is not None
-        now = _now()
-        rows = repository.related_event_candidates(
-            material_id=str(job["material_id"]), content_hash=str(job["content_hash"]), now=now,
-        )
-        current_terms = _terms(" ".join(str(candidate.get(key) or "") for key in
-                                         ("subject", "action", "change_object", "summary", "impact_relations")))
-        selected: list[tuple[float, dict[str, Any]]] = []
-        seen_materials: set[str] = set()
-        for row in rows:
-            data = dict(row)
-            if data["material_id"] in seen_materials:
-                continue
-            other_terms = _terms(" ".join(str(data.get(key) or "") for key in
-                                           ("subject", "action", "change_object", "summary", "impact_relations_json")))
-            shared = len(current_terms & other_terms)
-            score = shared / max(1, len(current_terms | other_terms))
-            same_subject = bool(candidate.get("subject") and
-                                str(candidate.get("subject")).casefold() == str(data.get("subject") or "").casefold())
-            if same_subject or shared >= 2 or (not current_terms and len(selected) < 5):
-                material = _decoded(data["payload_json"], {})
-                selected.append((2.0 if same_subject else score, {
-                    "material_id": data["material_id"], "content_hash": data["content_hash"],
-                    "classification": data["classification"], "subject": data["subject"], "action": data["action"],
-                    "change_object": data["change_object"], "event_time": data["event_time"],
-                    "impact_relations": _decoded(data["impact_relations_json"], []), "summary": data["summary"],
-                    "created_at": data["created_at"], "posted_at": data["posted_at"], "activity_at": data["activity_at"],
-                    "author_screen_name": material.get("author_screen_name"), "role": material.get("role"),
-                    "url": material.get("url"), "text": str(material.get("text") or "")[:2000],
-                }))
-                seen_materials.add(str(data["material_id"]))
-        selected.sort(key=lambda item: item[0], reverse=True)
-        return [item for _, item in selected[:20]]
 
     def _process_one_identity_search_postgres(self, now: str) -> int:
         repository = self.postgres_repository
@@ -1999,7 +1974,7 @@ class InvestmentLeadService:
     def dashboard(self) -> dict[str, Any]:
         if self.postgres_repository is not None:
             data = self.postgres_repository.dashboard_rows(
-                usage_date=_now(), derive_prompt_version=DERIVE_PROMPT_VERSION,
+                usage_date=_now(), derive_prompt_version=POSTGRES_DERIVE_PROMPT_VERSION,
                 playbook_prompt_version=PLAYBOOK_PROMPT_VERSION,
             )
             counts = data["counts"]
@@ -2126,7 +2101,7 @@ class InvestmentLeadService:
             total, rows = self.postgres_repository.list_leads_rows(
                 cutoff=_now() - durations[window], query=query, account=account,
                 unlocated_only=unlocated_only, impact=impact, mode=mode, offset=safe_offset, limit=safe_limit,
-                derive_prompt_version=DERIVE_PROMPT_VERSION,
+                derive_prompt_version=POSTGRES_DERIVE_PROMPT_VERSION,
                 playbook_prompt_version=PLAYBOOK_PROMPT_VERSION,
             )
             return {"items": [self._lead_list_payload(row) for row in rows], "total": total}

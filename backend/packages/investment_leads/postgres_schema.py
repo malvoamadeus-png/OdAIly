@@ -5,6 +5,8 @@ from hashlib import sha256
 from packages.common.pg_native import PostgresMigration, apply_schema_migrations, connect_postgres
 from packages.common.storage import PostgresSettings
 
+from .recall import recall_keys
+
 
 INVESTMENT_LEADS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS investment_leads_meta (
@@ -158,6 +160,42 @@ CREATE INDEX IF NOT EXISTS idx_investment_leads_playbook_feedback
 """
 
 
+INVESTMENT_EVENT_RECALL_SQL = """
+ALTER TABLE investment_lead_events ADD COLUMN recall_keys text[] NOT NULL DEFAULT '{}';
+ALTER TABLE investment_leads ADD COLUMN event_id text;
+CREATE TABLE investment_lead_relationships (
+  material_id text NOT NULL,
+  content_hash text NOT NULL,
+  lead_id text NOT NULL REFERENCES investment_leads(id) ON DELETE CASCADE,
+  relation text NOT NULL CHECK (relation IN ('duplicate','progress','context','new_driver','new_event')),
+  reason text NOT NULL,
+  decided_at timestamptz NOT NULL,
+  PRIMARY KEY(material_id,content_hash,lead_id,relation),
+  FOREIGN KEY(material_id,content_hash) REFERENCES investment_lead_materials(material_id,content_hash) ON DELETE CASCADE
+);
+CREATE INDEX idx_investment_relationship_lead ON investment_lead_relationships(lead_id);
+CREATE INDEX idx_investment_leads_event_id ON investment_leads(event_id) WHERE event_id IS NOT NULL;
+CREATE INDEX idx_investment_event_recall ON investment_lead_events USING gin(recall_keys)
+  WHERE classification IN ('driver_candidate','composable');
+"""
+
+
+def _install_event_recall(connection) -> None:
+    connection.execute(INVESTMENT_EVENT_RECALL_SQL)
+    rows = connection.execute(
+        "SELECT e.id,e.subject,e.action,e.change_object,e.summary,m.payload_json "
+        "FROM investment_lead_events e JOIN investment_lead_materials m USING(material_id,content_hash) "
+        "WHERE e.classification IN ('driver_candidate','composable')"
+    ).fetchall()
+    if rows:
+        with connection.cursor() as cursor:
+            cursor.executemany(
+                "UPDATE investment_lead_events SET recall_keys=%s WHERE id=%s",
+                [(recall_keys(row, row["payload_json"]), row["id"]) for row in rows],
+            )
+
+
+
 def initialize_investment_leads_schema(
     *, schema: str = "hottopic", settings: PostgresSettings | None = None,
 ) -> tuple[int, ...]:
@@ -179,6 +217,12 @@ def initialize_investment_leads_schema(
             "investment_leads_playbook_feedback_v1",
             sha256(INVESTMENT_LEADS_PLAYBOOK_FEEDBACK_MIGRATION_SQL.encode("utf-8")).hexdigest(),
             lambda connection: connection.execute(INVESTMENT_LEADS_PLAYBOOK_FEEDBACK_MIGRATION_SQL),
+        ),
+        PostgresMigration(
+            4,
+            "investment_event_recall",
+            sha256(INVESTMENT_EVENT_RECALL_SQL.encode("utf-8")).hexdigest(),
+            _install_event_recall,
         ),
     )
     with connect_postgres(schema=schema, application_name="odaily-investment-leads-migrate", settings=settings) as connection:

@@ -10,12 +10,37 @@ from packages.common.storage import PostgresSettings
 from psycopg.types.json import Jsonb
 
 from .freshness import POST_MAX_AGE
+from .recall import LEAD_RECALL_DAYS, LEAD_RECALL_LIMIT, MATERIAL_RECALL_HOURS, MATERIAL_RECALL_LIMIT, recall_keys
 
 
 LIVE_POST_SQL = (
     "AND m.posted_at>=%s AND m.posted_at<=%s "
     "AND m.posted_at>=(SELECT capture_started_at FROM investment_leads_meta WHERE singleton_key='global') "
 )
+
+# The overlap predicate can use the GIN index. Ranking and limiting happen after matching.
+RECALL_MATCHES_SQL = """
+WITH matched AS (
+    SELECT e.*, m.posted_at, m.activity_at, m.payload_json, weight.score
+    FROM investment_lead_events e
+    JOIN investment_lead_materials m USING(material_id,content_hash)
+    CROSS JOIN LATERAL (
+        SELECT SUM(CASE
+            WHEN k LIKE 'url:%%' THEN 1000
+            WHEN k LIKE 'entity:%%' THEN 24
+            WHEN k LIKE 'subject:%%' THEN 18
+            WHEN k LIKE 'event:%%' THEN 10
+            ELSE 1 END) AS score
+        FROM unnest(e.recall_keys) AS k WHERE k = ANY(%s::text[])
+    ) weight
+    WHERE e.classification IN ('driver_candidate','composable')
+      AND e.recall_keys && %s::text[]
+      AND m.posted_at BETWEEN %s AND %s
+      AND m.posted_at >= (SELECT capture_started_at FROM investment_leads_meta WHERE singleton_key='global')
+      AND weight.score >= 3
+)
+"""
+
 
 class InvestmentLeadPostgresRepository:
     """Native PostgreSQL access for short investment lead task operations."""
@@ -267,32 +292,59 @@ class InvestmentLeadPostgresRepository:
                 return jobs
 
     def related_event_candidates(
-        self, *, material_id: str, content_hash: str, now: datetime,
+        self, *, material_id: str, keys: list[str], now: datetime,
     ) -> list[dict[str, Any]]:
+        if not keys:
+            return []
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             return connection.execute(
-                "SELECT e.material_id,e.content_hash,e.classification,e.subject,e.action,e.change_object,e.event_time,"
-                "e.impact_relations_json,e.summary,e.created_at,m.payload_json,m.posted_at,m.activity_at,m.activity_time_complete "
-                "FROM investment_lead_events e JOIN investment_lead_materials m "
-                "ON m.material_id=e.material_id AND m.content_hash=e.content_hash "
-                "WHERE e.classification IN ('driver_candidate','composable') "
-                "AND NOT(e.material_id=%s AND e.content_hash=%s) "
-                f"{LIVE_POST_SQL}"
-                "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
-                "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=e.material_id "
-                "AND o.content_hash=e.content_hash AND a.status='followed' AND a.investment_leads_enabled) "
-                "ORDER BY e.created_at DESC LIMIT 100",
-                (material_id, content_hash, now - POST_MAX_AGE, now),
+                RECALL_MATCHES_SQL + """
+                SELECT * FROM (
+                    SELECT DISTINCT ON (e.material_id)
+                        e.material_id,e.content_hash,e.classification,e.subject,e.action,e.change_object,e.event_time,
+                        e.impact_relations_json,e.summary,e.created_at,e.posted_at,e.activity_at,e.score,
+                        e.payload_json->>'author_screen_name' AS author_screen_name,e.payload_json->>'role' AS role,
+                        e.payload_json->>'url' AS url,left(e.payload_json->>'text',2000) AS text
+                    FROM matched e
+                    WHERE e.material_id <> %s
+                      AND EXISTS(SELECT 1 FROM investment_lead_observations o
+                          JOIN hottopic_accounts a ON a.screen_name_lower=o.screen_name_lower
+                          WHERE o.material_id=e.material_id AND o.content_hash=e.content_hash
+                            AND a.status='followed' AND a.investment_leads_enabled)
+                    ORDER BY e.material_id,e.score DESC,e.id DESC
+                ) selected
+                ORDER BY score DESC,posted_at DESC,material_id LIMIT %s
+                """,
+                (keys, keys, now - timedelta(hours=MATERIAL_RECALL_HOURS), now, material_id, MATERIAL_RECALL_LIMIT),
             ).fetchall()
 
-    def recent_leads(self, *, cutoff: datetime, limit: int = 30) -> list[dict[str, Any]]:
+    def related_leads(self, *, keys: list[str], now: datetime) -> list[dict[str, Any]]:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
-            rows = connection.execute(
-                "SELECT id,subject,driver_logic,conditions,assets_json,status,last_substantive_at "
-                "FROM investment_leads l WHERE last_substantive_at>=%s ORDER BY last_substantive_at DESC LIMIT %s",
-                (cutoff, limit),
-            ).fetchall()
-            return [dict(row) for row in rows]
+            return self._related_leads(connection, keys=keys, now=now)
+
+    @staticmethod
+    def _related_leads(connection, *, keys: list[str], now: datetime) -> list[dict[str, Any]]:
+        if not keys:
+            return []
+        cutoff = now - timedelta(days=LEAD_RECALL_DAYS)
+        return connection.execute(
+            RECALL_MATCHES_SQL + """
+            SELECT * FROM (
+                SELECT DISTINCT ON (l.id)
+                    l.id,coalesce(l.event_id,l.id) AS event_id,l.revision,l.subject,l.driver_logic,l.conditions,
+                    l.assets_json,l.last_substantive_at,e.score,
+                    jsonb_build_object('subject',e.subject,'action',e.action,'summary',e.summary,
+                      'posted_at',e.posted_at,'url',e.payload_json->>'url',
+                      'text',left(e.payload_json->>'text',800)) AS matched_source
+                FROM matched e
+                JOIN investment_lead_sources s USING(material_id,content_hash)
+                JOIN investment_leads l ON l.id=s.lead_id
+                ORDER BY l.id,e.score DESC,e.posted_at DESC,e.id DESC
+            ) selected
+            ORDER BY score DESC,last_substantive_at DESC,id LIMIT %s
+            """,
+            (keys, keys, cutoff, now, LEAD_RECALL_LIMIT),
+        ).fetchall()
 
     def set_task_status(self, *, job: dict[str, Any], status: str, now: datetime) -> bool:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
@@ -467,7 +519,7 @@ class InvestmentLeadPostgresRepository:
             oldest = [str(row["oldest"]) for row in [*tasks, *searches]
                       if row["status"] in {"pending", "processing"} and row["oldest"]]
             usage_by_kind = {str(row["kind"]): row for row in usage}
-            visible = "EXISTS(SELECT 1 FROM investment_lead_revisions q WHERE q.lead_id=l.id AND q.prompt_version IN ('investment_leads_derive_v4',%s,%s))"
+            visible = "EXISTS(SELECT 1 FROM investment_lead_revisions q WHERE q.lead_id=l.id AND q.prompt_version IN ('investment_leads_derive_v4','investment_leads_derive_v5',%s,%s))"
             active = connection.execute(
                 f"SELECT COUNT(*) AS n FROM investment_leads l WHERE l.status='active' AND {visible}",
                 (derive_prompt_version, playbook_prompt_version),
@@ -493,7 +545,7 @@ class InvestmentLeadPostgresRepository:
         mode: str = "", playbook_prompt_version: str = "investment_leads_playbook_v1",
     ) -> tuple[int, list[dict[str, Any]]]:
         clauses = ["l.last_substantive_at>=%s", "EXISTS(SELECT 1 FROM investment_lead_revisions q "
-                   "WHERE q.lead_id=l.id AND q.prompt_version IN ('investment_leads_derive_v4',%s,%s))"]
+                   "WHERE q.lead_id=l.id AND q.prompt_version IN ('investment_leads_derive_v4','investment_leads_derive_v5',%s,%s))"]
         params: list[Any] = [cutoff, derive_prompt_version, playbook_prompt_version]
         if unlocated_only:
             clauses.append("l.status='unlocated'")
@@ -661,19 +713,57 @@ class InvestmentLeadPostgresRepository:
                         (now, now, job["id"], job["attempts"], job["lease_until"], now),
                     )
                     return False
-                linked = {(job["material_id"], job["content_hash"])}
-                linked.update((str(item.get("material_id") or ""), str(item.get("content_hash") or "")) for item in related_events)
+                if "recall_keys" in job:
+                    # Coalesce concurrent decisions against the cards actually visible during inference.
+                    connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self.schema + ":investment-derive",))
+                    current_leads = self._related_leads(connection, keys=job["recall_keys"], now=now)
+                    snapshot = {(row["id"], row["revision"]) for row in job["related_leads"]}
+                    if snapshot != {(row["id"], row["revision"]) for row in current_leads}:
+                        connection.execute(
+                            "UPDATE investment_lead_tasks SET status='pending',attempts=attempts-1,lease_until=NULL,"
+                            "next_attempt_at=NULL,updated_at=%s WHERE id=%s",
+                            (now, job["id"]),
+                        )
+                        return False
+                candidate = (job["material_id"], job["content_hash"])
+                linked = {(str(item["material_id"]), str(item["content_hash"])) for item in related_events}
                 result_count = 0
                 has_high_impact = False
+                suppress_playbook = bool(leads)
                 for lead in leads:
-                    sources = [pair for pair in linked if pair[0] in (lead.get("source_material_ids") or [])]
-                    if not sources:
-                        sources = [(job["material_id"], job["content_hash"])]
-                    self._save_lead(connection, lead, sources, actual_model, now, derive_prompt_version, identity_prompt_version)
+                    relation = lead.get("relation")
+                    target = str(lead.get("matched_lead_id") or "")
+                    if relation in {"duplicate", "context"}:
+                        lead_id = target
+                        if relation == "duplicate":
+                            self._attach_sources(connection, lead_id, [candidate], now)
+                    else:
+                        source_ids = lead.get("source_material_ids") or []
+                        sources = [candidate, *(pair for pair in sorted(linked) if pair[0] in source_ids)]
+                        lead_id = self._save_lead(
+                            connection, lead, sources, actual_model, now, derive_prompt_version, identity_prompt_version,
+                        )
+                        if lead["assets"]:
+                            suppress_playbook = False
+                        has_high_impact |= any(
+                            asset.get("assessment", {}).get("impact") == "high" for asset in lead["assets"]
+                        )
+                    if relation:
+                        connection.execute(
+                            "INSERT INTO investment_lead_relationships"
+                            "(material_id,content_hash,lead_id,relation,reason,decided_at) "
+                            "VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                            (*candidate, lead_id, relation, lead["relationship_reason"], now),
+                        )
                     result_count += 1
-                    for asset in lead.get("assets") or []:
-                        if isinstance(asset, dict) and isinstance(asset.get("assessment"), dict) and asset["assessment"].get("impact") == "high":
-                            has_high_impact = True
+                if suppress_playbook:
+                    # The scan may already have queued a deep playbook for this material.
+                    connection.execute(
+                        "UPDATE investment_lead_tasks SET status='ignored',completed_at=%s,updated_at=%s "
+                        "WHERE material_id=%s AND content_hash=%s AND stage='playbook' "
+                        "AND status IN ('pending','failed','budget_paused')",
+                        (now, now, *candidate),
+                    )
                 if has_high_impact and playbook_prompt_version:
                     connection.execute(
                         "INSERT INTO investment_lead_tasks(material_id,content_hash,stage,prompt_version,status,created_at,updated_at) "
@@ -705,6 +795,9 @@ class InvestmentLeadPostgresRepository:
                     "JOIN investment_lead_materials m ON m.material_id=t.material_id AND m.content_hash=t.content_hash "
                     "WHERE t.stage='playbook' AND t.status='pending' AND t.attempts<%s "
                     "AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=%s) "
+                    "AND NOT EXISTS(SELECT 1 FROM investment_lead_tasks d WHERE d.material_id=t.material_id "
+                    "AND d.content_hash=t.content_hash AND d.stage='derive' AND d.prompt_version='investment_leads_derive_v6' "
+                    "AND d.status IN ('pending','processing')) "
                     f"{LIVE_POST_SQL}"
                     "AND EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
                     "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=t.material_id "
@@ -850,12 +943,27 @@ class InvestmentLeadPostgresRepository:
                 return True
 
     @staticmethod
-    def _save_lead(connection: Any, lead: dict[str, Any], sources: list[tuple[str, str]], actual_model: str,
+    def _attach_sources(connection, lead_id: str, sources: list[tuple[str, str]], now: datetime) -> None:
+        for material_id, content_hash in sources:
+            connection.execute(
+                "INSERT INTO investment_lead_sources(lead_id,material_id,content_hash,role,created_at) "
+                "VALUES(%s,%s,%s,'evidence',%s) ON CONFLICT DO NOTHING",
+                (lead_id, material_id, content_hash, now),
+            )
+
+    def _save_lead(self, connection: Any, lead: dict[str, Any], sources: list[tuple[str, str]], actual_model: str,
                     now: datetime, derive_prompt_version: str, identity_prompt_version: str) -> str:
         from uuid import uuid4
 
         lead_id = str(lead.get("matched_lead_id") or "")
+        relation = lead.get("relation")
         row = connection.execute("SELECT * FROM investment_leads WHERE id=%s FOR UPDATE", (lead_id,)).fetchone() if lead_id else None
+        if relation in {"progress", "new_driver"} and row is None:
+            raise ValueError("matched investment lead no longer exists")
+        event_id = None
+        if relation == "new_driver":
+            event_id = row["event_id"] or row["id"]
+            row = None
         assets = lead.get("assets") or []
         claims = lead.get("source_claims") or []
         if row is None:
@@ -863,9 +971,10 @@ class InvestmentLeadPostgresRepository:
             status = "active" if assets else "unlocated"
             connection.execute(
                 "INSERT INTO investment_leads(id,subject,driver_logic,conditions,assets_json,source_claims_json,first_seen_at,"
-                "last_substantive_at,revision,status,created_at,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,1,%s,%s,%s)",
+                "last_substantive_at,revision,status,created_at,updated_at,event_id) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,1,%s,%s,%s,%s)",
                 (lead_id, lead["subject"], lead["driver_logic"], lead.get("conditions") or "", Jsonb(assets), Jsonb(claims),
-                 now, now, status, now, now),
+                 now, now, status, now, now, event_id or lead_id),
             )
             revision, substantive = 1, True
         else:
@@ -881,9 +990,10 @@ class InvestmentLeadPostgresRepository:
             if substantive:
                 connection.execute(
                     "UPDATE investment_leads SET subject=%s,driver_logic=%s,conditions=%s,assets_json=%s,source_claims_json=%s,"
-                    "last_substantive_at=%s,revision=%s,status=%s,updated_at=%s,replay_json='{}'::jsonb WHERE id=%s",
+                    "last_substantive_at=%s,revision=%s,status=%s,updated_at=%s,replay_json='{}'::jsonb,"
+                    "playbook_json=CASE WHEN %s THEN '{}'::jsonb ELSE playbook_json END WHERE id=%s",
                     (lead["subject"], lead["driver_logic"], lead.get("conditions") or "", Jsonb(assets), Jsonb(claims),
-                     now, revision, status, now, lead_id),
+                     now, revision, status, now, relation == "progress" and not assets, lead_id),
                 )
         if row is None or substantive:
             connection.execute(
@@ -893,13 +1003,7 @@ class InvestmentLeadPostgresRepository:
                 (lead_id, revision, lead["subject"], lead["driver_logic"], lead.get("conditions") or "", Jsonb(assets),
                  Jsonb(claims), Jsonb(sources), actual_model, derive_prompt_version, now),
             )
-        for material_id, content_hash in sources:
-            if material_id and content_hash:
-                connection.execute(
-                    "INSERT INTO investment_lead_sources(lead_id,material_id,content_hash,role,created_at) "
-                    "VALUES(%s,%s,%s,'evidence',%s) ON CONFLICT DO NOTHING",
-                    (lead_id, material_id, content_hash, now),
-                )
+        self._attach_sources(connection, lead_id, sources, now)
         for asset in assets:
             if not isinstance(asset, dict) or not str(asset.get("name") or "").strip() or str(asset.get("ticker") or "").strip():
                 continue
@@ -991,17 +1095,18 @@ class InvestmentLeadPostgresRepository:
                     playbook_trigger = ""
                 connection.execute(
                     "INSERT INTO investment_lead_events(material_id,content_hash,classification,playbook_trigger,subject,action,change_object,event_time,"
-                    "impact_relations_json,summary,reason,actual_model,prompt_version,created_at) "
-                    "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                    "impact_relations_json,summary,reason,actual_model,prompt_version,created_at,recall_keys) "
+                    "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                     "ON CONFLICT(material_id,content_hash,prompt_version) DO UPDATE SET classification=EXCLUDED.classification,"
                     "playbook_trigger=EXCLUDED.playbook_trigger,"
                     "subject=EXCLUDED.subject,action=EXCLUDED.action,change_object=EXCLUDED.change_object,event_time=EXCLUDED.event_time,"
                     "impact_relations_json=EXCLUDED.impact_relations_json,summary=EXCLUDED.summary,reason=EXCLUDED.reason,"
-                    "actual_model=EXCLUDED.actual_model,created_at=EXCLUDED.created_at",
+                    "actual_model=EXCLUDED.actual_model,created_at=EXCLUDED.created_at,recall_keys=EXCLUDED.recall_keys",
                     (job["material_id"], job["content_hash"], classification, playbook_trigger, result.get("subject") or "",
                      result.get("action") or "", result.get("change_object") or "", result.get("event_time") or "",
                      Jsonb(result.get("impact_relations") or []), result.get("summary") or "", result.get("reason") or "",
-                     actual_model, job["prompt_version"], now),
+                     actual_model, job["prompt_version"], now,
+                     recall_keys(result, job["payload_json"]) if classification in {"driver_candidate", "composable"} else []),
                 )
                 status = "no_candidate" if classification == "no_candidate" else "needs_material" if classification == "incomplete" else "succeeded"
                 connection.execute(
