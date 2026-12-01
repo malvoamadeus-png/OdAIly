@@ -652,16 +652,15 @@ class InvestmentLeadService:
             return len(jobs)
         recent_playbooks = repository.recent_playbooks(cutoff=now_dt - timedelta(hours=24))
         model_jobs: list[dict[str, Any]] = []
+        deferred_duplicates: dict[int, list[dict[str, Any]]] = {}
         completed = 0
         for job in jobs:
-            candidate = {
-                "material_id": job["material_id"], "content_hash": job["content_hash"],
-                "classification": job["classification"], "subject": job["subject"], "action": job["action"],
-                "change_object": job["change_object"], "event_time": job["event_time"],
-                "impact_relations": _decoded(job["impact_relations_json"], []), "summary": job["summary"],
-                "reason": job["reason"], "material": _live_material(job["payload_json"], now_dt),
-            }
+            candidate = _build_playbook_candidate(job, now_dt)
             dup_lead_id = _find_duplicate_playbook(candidate, recent_playbooks)
+            leader_job_id = _parse_batch_leader_id(dup_lead_id)
+            if leader_job_id is not None:
+                deferred_duplicates.setdefault(leader_job_id, []).append(job)
+                continue
             if dup_lead_id:
                 repository.attach_playbook_source(job=job, lead_id=dup_lead_id, now=now_dt)
                 completed += 1
@@ -673,10 +672,7 @@ class InvestmentLeadService:
             model_jobs.append({
                 **job, "candidate": candidate, "related_events": related_events, "trigger_type": trigger_type,
             })
-            recent_playbooks.append({
-                "id": "", "subject": candidate["subject"], "driver_logic": candidate["summary"],
-                "playbook_json": {"event_summary": candidate["summary"], "headline_call": ""},
-            })
+            recent_playbooks.append(_batch_playbook_entry(job, candidate))
         if not model_jobs:
             return completed
         outputs: dict[int, tuple[PlaybookOutput, int, int, int] | Exception] = {}
@@ -694,9 +690,13 @@ class InvestmentLeadService:
                 except Exception as exc:
                     outputs[futures[future]] = exc
         for job in model_jobs:
-            result = outputs[int(job["id"])]
+            leader_id = int(job["id"])
+            siblings = deferred_duplicates.get(leader_id, [])
+            result = outputs[leader_id]
             if isinstance(result, Exception):
                 self._fail_scan_batch_postgres([job], f"{type(result).__name__}: {result}", now_dt)
+                for dup_job in siblings:
+                    repository.release_playbook_task(job=dup_job, now=now_dt)
                 self.last_error = str(result)
                 completed += 1
                 continue
@@ -706,15 +706,24 @@ class InvestmentLeadService:
                     kind="playbook", usage_date=now_dt, calls=total_calls,
                     input_tokens=total_in, output_tokens=total_out, updated_at=now_dt,
                 )
-                repository.save_playbook_result(
+                saved_lead_id = repository.save_playbook_result(
                     job=job, lead=pb.lead, playbook=pb.playbook,
                     actual_model=pb.actual_model, fallback_reason=pb.fallback_reason,
                     input_tokens=total_in, output_tokens=total_out, now=now_dt,
                     playbook_prompt_version=PLAYBOOK_PROMPT_VERSION,
                 )
                 completed += 1
+                if saved_lead_id:
+                    for dup_job in siblings:
+                        repository.attach_playbook_source(job=dup_job, lead_id=saved_lead_id, now=now_dt)
+                        completed += 1
+                else:
+                    for dup_job in siblings:
+                        repository.release_playbook_task(job=dup_job, now=now_dt)
             except Exception as exc:
                 self._fail_scan_batch_postgres([job], f"{type(exc).__name__}: {exc}", now_dt)
+                for dup_job in siblings:
+                    repository.release_playbook_task(job=dup_job, now=now_dt)
                 self.last_error = str(exc)
                 completed += 1
         return completed
@@ -1423,30 +1432,20 @@ class InvestmentLeadService:
             return 0
         recent_playbooks = self._recent_playbooks()
         model_jobs: list[dict[str, Any]] = []
+        deferred_duplicates: dict[int, list[dict[str, Any]]] = {}
         processed = 0
         for job in claimed:
             if not self._eligible(job["material_id"], job["content_hash"]):
                 self._mark_ignored(job["id"], now)
                 continue
-            candidate = {
-                "material_id": job["material_id"], "content_hash": job["content_hash"],
-                "classification": job["classification"], "subject": job["subject"], "action": job["action"],
-                "change_object": job["change_object"], "event_time": job["event_time"],
-                "impact_relations": _decoded(job["impact_relations_json"], []), "summary": job["summary"],
-                "reason": job["reason"], "material": _live_material(job["payload_json"], now_dt),
-            }
+            candidate = _build_playbook_candidate(job, now_dt)
             dup_lead_id = _find_duplicate_playbook(candidate, recent_playbooks)
+            leader_job_id = _parse_batch_leader_id(dup_lead_id)
+            if leader_job_id is not None:
+                deferred_duplicates.setdefault(leader_job_id, []).append(job)
+                continue
             if dup_lead_id:
-                with self.db:
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO investment_lead_sources(lead_id,material_id,content_hash,role,created_at) VALUES(?,?,?,'evidence',?)",
-                        (dup_lead_id, job["material_id"], job["content_hash"], now),
-                    )
-                    self.db.execute(
-                        "UPDATE investment_lead_tasks SET status='succeeded',lease_until=NULL,next_attempt_at=NULL,"
-                        "last_error=NULL,completed_at=?,updated_at=? WHERE id=?",
-                        (now, now, job["id"]),
-                    )
+                self._attach_playbook_source_sqlite(job, dup_lead_id, now)
                 processed += 1
                 continue
             related_events = self._related_events(candidate, job["material_id"], job["content_hash"], live_at=now_dt)
@@ -1454,10 +1453,7 @@ class InvestmentLeadService:
             model_jobs.append({
                 **job, "candidate": candidate, "related_events": related_events, "trigger_type": trigger_type,
             })
-            recent_playbooks.append({
-                "id": "", "subject": candidate["subject"], "driver_logic": candidate["summary"],
-                "playbook_json": {"event_summary": candidate["summary"], "headline_call": ""},
-            })
+            recent_playbooks.append(_batch_playbook_entry(job, candidate))
         if not model_jobs:
             return processed
         outputs: dict[int, tuple[PlaybookOutput, int, int, int] | Exception] = {}
@@ -1475,9 +1471,13 @@ class InvestmentLeadService:
                 except Exception as exc:
                     outputs[futures[future]] = exc
         for job in model_jobs:
-            result = outputs[int(job["id"])]
+            leader_id = int(job["id"])
+            siblings = deferred_duplicates.get(leader_id, [])
+            result = outputs[leader_id]
             if isinstance(result, Exception):
                 self._fail_batch([job], f"{type(result).__name__}: {result}", now)
+                for dup_job in siblings:
+                    self._release_playbook_job(dup_job, now)
                 self.last_error = str(result)
                 processed += 1
                 continue
@@ -1488,26 +1488,61 @@ class InvestmentLeadService:
                 )
                 if not self._eligible(job["material_id"], job["content_hash"]):
                     self._mark_ignored(job["id"], now)
+                    for dup_job in siblings:
+                        self._release_playbook_job(dup_job, now)
                     continue
+                saved_lead_id: str | None = None
                 with self.db:
                     if not self._eligible(job["material_id"], job["content_hash"]):
                         self.db.execute(
                             "UPDATE investment_lead_tasks SET status='ignored',lease_until=NULL,completed_at=?,updated_at=? WHERE id=?",
                             (now, now, job["id"]),
                         )
-                        continue
-                    self._save_playbook_lead(job, pb, now)
-                    self.db.execute(
-                        "UPDATE investment_lead_tasks SET status='succeeded',lease_until=NULL,next_attempt_at=NULL,actual_model=?,"
-                        "fallback_reason=?,input_tokens=?,output_tokens=?,last_error=NULL,completed_at=?,updated_at=? WHERE id=?",
-                        (pb.actual_model, pb.fallback_reason, total_in, total_out, now, now, job["id"]),
-                    )
-                processed += 1
+                    else:
+                        saved_lead_id = self._save_playbook_lead(job, pb, now)
+                        self.db.execute(
+                            "UPDATE investment_lead_tasks SET status='succeeded',lease_until=NULL,next_attempt_at=NULL,actual_model=?,"
+                            "fallback_reason=?,input_tokens=?,output_tokens=?,last_error=NULL,completed_at=?,updated_at=? WHERE id=?",
+                            (pb.actual_model, pb.fallback_reason, total_in, total_out, now, now, job["id"]),
+                        )
+                        processed += 1
+                if saved_lead_id:
+                    for dup_job in siblings:
+                        if not self._eligible(dup_job["material_id"], dup_job["content_hash"]):
+                            self._mark_ignored(dup_job["id"], now)
+                            continue
+                        self._attach_playbook_source_sqlite(dup_job, saved_lead_id, now)
+                        processed += 1
+                else:
+                    for dup_job in siblings:
+                        self._release_playbook_job(dup_job, now)
             except Exception as exc:
                 self._fail_batch([job], f"{type(exc).__name__}: {exc}", now)
+                for dup_job in siblings:
+                    self._release_playbook_job(dup_job, now)
                 self.last_error = str(exc)
                 processed += 1
         return processed
+
+    def _attach_playbook_source_sqlite(self, job: dict[str, Any], lead_id: str, now: str) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO investment_lead_sources(lead_id,material_id,content_hash,role,created_at) VALUES(?,?,?,'evidence',?)",
+                (lead_id, job["material_id"], job["content_hash"], now),
+            )
+            self.db.execute(
+                "UPDATE investment_lead_tasks SET status='succeeded',lease_until=NULL,next_attempt_at=NULL,"
+                "last_error=NULL,completed_at=?,updated_at=? WHERE id=?",
+                (now, now, job["id"]),
+            )
+
+    def _release_playbook_job(self, job: dict[str, Any], now: str) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE investment_lead_tasks SET status='pending',attempts=MAX(0, attempts-1),"
+                "lease_until=NULL,updated_at=? WHERE id=? AND stage='playbook' AND status='processing'",
+                (now, job["id"]),
+            )
 
     def _save_playbook_lead(self, job: dict[str, Any], pb: PlaybookOutput, now: str) -> str:
         lead = pb.lead
@@ -1631,7 +1666,25 @@ class InvestmentLeadService:
             "ORDER BY last_substantive_at DESC LIMIT 50",
             (cutoff,),
         ).fetchall()
-        return [dict(row) for row in rows]
+        items = [dict(row) for row in rows]
+        if not items:
+            return items
+        lead_ids = [str(item["id"]) for item in items]
+        placeholders = ",".join("?" for _ in lead_ids)
+        source_rows = self.db.execute(
+            f"SELECT s.lead_id,m.payload_json FROM investment_lead_sources s "
+            f"JOIN investment_lead_materials m ON m.material_id=s.material_id AND m.content_hash=s.content_hash "
+            f"WHERE s.lead_id IN ({placeholders})",
+            lead_ids,
+        ).fetchall()
+        quoted_by_lead: dict[str, set[str]] = {}
+        for row in source_rows:
+            payload = _decoded(row["payload_json"], {})
+            if isinstance(payload, dict):
+                quoted_by_lead.setdefault(str(row["lead_id"]), set()).update(_quoted_post_ids(payload))
+        for item in items:
+            item["quoted_post_ids"] = sorted(quoted_by_lead.get(str(item["id"]), set()))
+        return items
 
     def _recent_leads(self) -> list[dict[str, Any]]:
         cutoff = _iso(_now() - timedelta(days=30))
@@ -2402,6 +2455,49 @@ class InvestmentLeadService:
         }
 
 
+_BATCH_PLAYBOOK_PREFIX = "__batch_job__:"
+
+
+def _quoted_post_ids(material: dict[str, Any]) -> set[str]:
+    related = material.get("related_materials")
+    if not isinstance(related, list):
+        return set()
+    return {
+        str(item.get("material_id") or "").strip()
+        for item in related
+        if isinstance(item, dict)
+        and str(item.get("role") or "") == "quoted_post"
+        and str(item.get("material_id") or "").strip()
+    }
+
+
+def _build_playbook_candidate(job: dict[str, Any], now_dt: datetime) -> dict[str, Any]:
+    return {
+        "material_id": job["material_id"], "content_hash": job["content_hash"],
+        "classification": job["classification"], "subject": job["subject"], "action": job["action"],
+        "change_object": job["change_object"], "event_time": job["event_time"],
+        "impact_relations": _decoded(job["impact_relations_json"], []), "summary": job["summary"],
+        "reason": job["reason"], "material": _live_material(job["payload_json"], now_dt),
+    }
+
+
+def _batch_playbook_entry(job: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    material = candidate.get("material") if isinstance(candidate.get("material"), dict) else {}
+    return {
+        "id": f"{_BATCH_PLAYBOOK_PREFIX}{int(job['id'])}",
+        "subject": candidate["subject"],
+        "driver_logic": candidate["summary"],
+        "playbook_json": {"event_summary": candidate["summary"], "headline_call": ""},
+        "quoted_post_ids": sorted(_quoted_post_ids(material)),
+    }
+
+
+def _parse_batch_leader_id(dup_lead_id: str) -> int | None:
+    if dup_lead_id.startswith(_BATCH_PLAYBOOK_PREFIX):
+        return int(dup_lead_id[len(_BATCH_PLAYBOOK_PREFIX):])
+    return None
+
+
 def _normalize_subject_key(value: str) -> str:
     import re
     return re.sub(r"[\s\-_/·,，。:：;；()（）\[\]【】\"'“”]+", "", value.casefold())
@@ -2410,6 +2506,8 @@ def _normalize_subject_key(value: str) -> str:
 def _find_duplicate_playbook(candidate: dict[str, Any], recent_playbooks: list[dict[str, Any]]) -> str:
     cand_subject = _normalize_subject_key(str(candidate.get("subject") or ""))
     cand_terms = _terms(" ".join(str(candidate.get(k) or "") for k in ("subject", "action", "change_object", "summary")))
+    cand_material = candidate.get("material") if isinstance(candidate.get("material"), dict) else {}
+    cand_quoted_ids = _quoted_post_ids(cand_material)
     for existing in recent_playbooks:
         lead_id = str(existing.get("id") or "")
         if not lead_id:
@@ -2422,9 +2520,17 @@ def _find_duplicate_playbook(candidate: dict[str, Any], recent_playbooks: list[d
         if isinstance(pb, dict):
             pb_text = f"{pb.get('event_summary') or ''} {pb.get('headline_call') or ''}"
         exist_terms = _terms(f"{existing.get('subject') or ''} {existing.get('driver_logic') or ''} {pb_text}")
+        exist_quoted_ids = {
+            str(item).strip()
+            for item in (existing.get("quoted_post_ids") or [])
+            if str(item).strip()
+        }
+        shared = len(cand_terms & exist_terms) if (cand_terms and exist_terms) else 0
+        if cand_quoted_ids and exist_quoted_ids and (cand_quoted_ids & exist_quoted_ids):
+            if shared >= 1 or not cand_terms or not exist_terms:
+                return lead_id
         if not cand_terms or not exist_terms:
             continue
-        shared = len(cand_terms & exist_terms)
         overlap = shared / max(1, min(len(cand_terms), len(exist_terms)))
         if shared >= 3 and overlap >= 0.45:
             return lead_id

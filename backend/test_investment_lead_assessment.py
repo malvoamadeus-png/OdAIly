@@ -586,3 +586,261 @@ def test_derive_classify_relationships_preserves_lead_relation_with_assets():
         assert output.items[0]["relation"] == expected_relation
         assert output.items[0]["assets"][0]["relation"] == "与 NVIDIA 系统协同并进入客户数据中心部署，可能提升收入预期"
 
+
+def test_playbook_in_batch_dedup_merges_same_event_and_releases_on_leader_failure():
+    from packages.investment_leads.analysis import (
+        PlaybookContextOutput,
+        PlaybookOutput,
+        _normalize_playbook,
+        _playbook_to_lead,
+    )
+    from packages.investment_leads.service import persist_capture_materials
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute(
+        "CREATE TABLE hottopic_accounts(screen_name_lower TEXT PRIMARY KEY,status TEXT NOT NULL,"
+        "created_at TEXT NOT NULL,investment_leads_enabled INTEGER NOT NULL DEFAULT 1,"
+        "investment_leads_enabled_at TEXT)"
+    )
+    now = _iso()
+    for acct in ("dongbnb", "musinoot"):
+        db.execute(
+            "INSERT INTO hottopic_accounts(screen_name_lower,status,created_at,investment_leads_enabled,investment_leads_enabled_at) "
+            "VALUES(?,'followed',?,1,?)",
+            (acct, now, now),
+        )
+
+    search_calls = 0
+    generate_calls = 0
+    fail_first_search = True
+
+    class InBatchAnalyzer:
+        primary_model = "gpt-6-luna"
+
+        def scan(self, materials):
+            items = []
+            for m in materials:
+                subject = "Nina Rong、BNB Chain" if m["material_id"] == "quote:1" else "BNB Chain 高管变动"
+                items.append({
+                    "material_id": m["material_id"],
+                    "content_hash": m["content_hash"],
+                    "classification": "driver_candidate",
+                    "playbook_trigger": "anomaly_behavior",
+                    "subject": subject,
+                    "action": "决定卸任执行董事",
+                    "change_object": "BNB Chain 核心管理层",
+                    "event_time": "刚刚",
+                    "impact_relations": ["BNB Chain 管理连续性受影响"],
+                    "summary": "Nina Rong 宣布卸任 BNB Chain 执行董事。",
+                    "reason": "核心管理层变动",
+                })
+            return ModelOutput(items, "gpt-6-luna", None, 40, 15, 1)
+
+        def derive(self, candidate, related_events, existing_leads):
+            return ModelOutput([], "gpt-6-luna", None, 20, 10, 1)
+
+        def search_playbook_context(self, candidate):
+            nonlocal search_calls, fail_first_search
+            search_calls += 1
+            if fail_first_search:
+                fail_first_search = False
+                raise RuntimeError("transient search error")
+            return PlaybookContextOutput(
+                summary_text="BNB Chain 核心生态与 BNB 代币。",
+                citations=[{"url": "https://example.com/bnb", "title": "BNB Chain"}],
+                queries=["Nina Rong BNB Chain"],
+                actual_model="gpt-6-luna", input_tokens=50, output_tokens=20,
+            )
+
+        def generate_playbook(self, candidate, related_events, *, context_text, citations, trigger_type):
+            nonlocal generate_calls
+            generate_calls += 1
+            pb = _normalize_playbook(
+                {
+                    "headline_call": "先做空 BNB 短线管理连续性溢价。",
+                    "primary_bet": {"target": "BNB", "ticker": "BNB", "market": "Crypto", "direction": "做空", "asymmetry_pitch": "管理层突变"},
+                    "hidden_motive_redteam": {"most_lethal_hypothesis": "增长团队重组", "why_not_normal": "未说明生效日期"},
+                    "counterparty_run_simulation": {"crowd_blindspot": "当作普通告别", "market_maker_reaction": "收缩深度", "short_hunter_angle": "先空 BNB"},
+                    "staged_playbook": [
+                        {"stage": "第一阶段", "opportunity": "主攻 BNB", "direction": "做空", "targets": ["BNB"], "logic": "连续性折价", "current_status": "重点验证"},
+                    ],
+                    "assumption_boundary": "仅原帖与公开资料为事实。",
+                    "risk_and_invalidation": {
+                        "trade_nature": "左侧赔率博弈",
+                        "confirming_signals": ["官方公告"],
+                        "thesis_stop_loss": "立即公布继任人选",
+                        "time_stop_loss": "24 小时",
+                    },
+                },
+                trigger_type=trigger_type,
+                citations=citations,
+                research_summary=context_text,
+                fallback_event_summary=candidate["summary"],
+            )
+            return PlaybookOutput(
+                playbook=pb, lead=_playbook_to_lead(candidate, pb),
+                actual_model="gpt-6-luna", fallback_reason=None, input_tokens=70, output_tokens=40, calls=1,
+            )
+
+    service = InvestmentLeadService(Path(":memory:"), analyzer=InBatchAnalyzer(), connection=db)
+    service.flush_seconds = 0
+    service.playbook_concurrency = 2
+
+    post_time = _iso()
+    quoted = {
+        "material_id": "orig:nina-1", "author_screen_name": "nina_rong", "role": "quoted_post",
+        "relation": "quoted_by", "created_at_iso": post_time, "activity_at": post_time, "activity_time_complete": True,
+        "url": "https://x.com/nina_rong/status/1", "text": "I decided to step down as Executive Director of BNB Chain.",
+    }
+    persist_capture_materials(
+        db,
+        account_lower="dongbnb",
+        materials=[
+            {"material_id": "quote:1", "author_screen_name": "dongbnb", "role": "source_post", "relation": "quote",
+             "created_at_iso": post_time, "activity_at": post_time, "activity_time_complete": True,
+             "url": "https://x.com/dongbnb/status/1", "text": "Thank you Nina!"},
+            quoted,
+        ],
+        observed_at=post_time,
+    )
+    persist_capture_materials(
+        db,
+        account_lower="musinoot",
+        materials=[
+            {"material_id": "quote:2", "author_screen_name": "musinoot", "role": "source_post", "relation": "quote",
+             "created_at_iso": post_time, "activity_at": post_time, "activity_time_complete": True,
+             "url": "https://x.com/musinoot/status/2", "text": "感谢 Nina 祝好！"},
+            quoted,
+        ],
+        observed_at=post_time,
+    )
+
+    service.process_once()
+    assert search_calls == 1
+    assert generate_calls == 0
+    sibling_row = db.execute(
+        "SELECT status, attempts, lease_until FROM investment_lead_tasks WHERE material_id='quote:2' AND stage='playbook'"
+    ).fetchone()
+    assert sibling_row["status"] == "pending"
+    assert sibling_row["attempts"] == 0
+    assert sibling_row["lease_until"] is None
+
+    service.process_once()
+    assert search_calls == 2
+    assert generate_calls == 1
+    leads = service.list_leads(mode="playbook")
+    assert leads["total"] == 1
+
+    db.execute("DELETE FROM investment_leads")
+    db.execute(
+        "UPDATE investment_lead_tasks SET status='pending',attempts=0,next_attempt_at=NULL,lease_until=NULL "
+        "WHERE stage='playbook'"
+    )
+    db.commit()
+
+    service.process_once()
+    assert search_calls == 3
+    assert generate_calls == 2
+    leads = service.list_leads(mode="playbook")
+    assert leads["total"] == 1
+    detail = service.lead_detail(leads["items"][0]["id"])
+    assert detail is not None
+    assert {s["materialId"] for s in detail["sources"]} == {"quote:1", "quote:2"}
+
+
+def test_postgres_playbook_batch_defers_in_batch_duplicates_and_releases_on_failure():
+    from packages.investment_leads.analysis import (
+        PlaybookContextOutput,
+        PlaybookOutput,
+        _normalize_playbook,
+        _playbook_to_lead,
+    )
+
+    now = datetime(2026, 12, 1, 13, 21, tzinfo=UTC)
+    quoted_payload = {
+        "related_materials": [{"material_id": "orig:1", "role": "quoted_post"}],
+    }
+    job1 = {
+        "id": 101, "material_id": "q:1", "content_hash": "h1", "attempts": 1, "lease_until": now + timedelta(minutes=60),
+        "prompt_version": "investment_leads_playbook_v1", "classification": "driver_candidate",
+        "playbook_trigger": "anomaly_behavior", "subject": "Nina Rong、BNB Chain",
+        "action": "卸任执行董事", "change_object": "BNB Chain", "event_time": "刚刚",
+        "impact_relations_json": [], "summary": "Nina Rong 决定卸任 BNB Chain 执行董事。",
+        "reason": "高管变动", "payload_json": quoted_payload,
+    }
+    job2 = {
+        **job1, "id": 102, "material_id": "q:2", "content_hash": "h2",
+    }
+
+    class FakeRepo:
+        def __init__(self):
+            self.attached: list[tuple[int, str]] = []
+            self.released: list[int] = []
+            self.saved: list[int] = []
+            self.failed: list[int] = []
+            self.fail_save = False
+
+        def claim_playbook_batch(self, **_kwargs):
+            return [dict(job1), dict(job2)]
+
+        def recent_playbooks(self, **_kwargs):
+            return []
+
+        def related_event_candidates(self, **_kwargs):
+            return []
+
+        def record_usage(self, **_kwargs):
+            pass
+
+        def save_playbook_result(self, *, job, **_kwargs):
+            if self.fail_save:
+                raise RuntimeError("db error")
+            self.saved.append(int(job["id"]))
+            return "lead-pg-1"
+
+        def attach_playbook_source(self, *, job, lead_id, **_kwargs):
+            self.attached.append((int(job["id"]), lead_id))
+            return True
+
+        def release_playbook_task(self, *, job, **_kwargs):
+            self.released.append(int(job["id"]))
+            return True
+
+        def fail_scan_task(self, *, task_id, **_kwargs):
+            self.failed.append(int(task_id))
+            return True
+
+    class FakeAnalyzer:
+        def search_playbook_context(self, candidate):
+            return PlaybookContextOutput("ctx", [], ["q"], "gpt-6-luna", 10, 5)
+
+        def generate_playbook(self, candidate, related_events, *, context_text, citations, trigger_type):
+            pb = _normalize_playbook(
+                {"headline_call": "short BNB", "staged_playbook": [{"stage": "S1", "targets": ["BNB"], "direction": "做空", "logic": "x"}]},
+                trigger_type=trigger_type, citations=citations, research_summary=context_text,
+                fallback_event_summary=candidate["summary"],
+            )
+            return PlaybookOutput(playbook=pb, lead=_playbook_to_lead(candidate, pb), actual_model="gpt-6-luna",
+                                  fallback_reason=None, input_tokens=10, output_tokens=10, calls=1)
+
+    repo = FakeRepo()
+    service = InvestmentLeadService(Path(":memory:"), analyzer=FakeAnalyzer(), reader_only=False)
+    service.postgres_repository = repo  # type: ignore[assignment]
+    service.analyzer = FakeAnalyzer()  # type: ignore[assignment]
+
+    completed = service._process_playbook_batch_postgres(now.isoformat())
+    assert completed == 2
+    assert repo.saved == [101]
+    assert repo.attached == [(102, "lead-pg-1")]
+    assert repo.released == []
+
+    repo2 = FakeRepo()
+    repo2.fail_save = True
+    service.postgres_repository = repo2  # type: ignore[assignment]
+    completed2 = service._process_playbook_batch_postgres(now.isoformat())
+    assert completed2 == 1
+    assert repo2.failed == [101]
+    assert repo2.released == [102]
+    assert repo2.attached == []
+

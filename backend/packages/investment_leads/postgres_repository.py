@@ -821,42 +821,24 @@ class InvestmentLeadPostgresRepository:
     def recent_playbooks(self, *, cutoff: datetime, limit: int = 50) -> list[dict[str, Any]]:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             rows = connection.execute(
-                "SELECT id,subject,driver_logic,source_claims_json,playbook_json,last_substantive_at "
-                "FROM investment_leads WHERE playbook_json <> '{}'::jsonb AND last_substantive_at>=%s "
-                "ORDER BY last_substantive_at DESC LIMIT %s",
+                "SELECT l.id,l.subject,l.driver_logic,l.source_claims_json,l.playbook_json,l.last_substantive_at,"
+                "COALESCE(ARRAY("
+                "SELECT DISTINCT rm->>'material_id' "
+                "FROM investment_lead_sources s "
+                "JOIN investment_lead_materials m USING(material_id,content_hash) "
+                "CROSS JOIN LATERAL jsonb_array_elements("
+                "CASE WHEN jsonb_typeof(m.payload_json->'related_materials')='array' "
+                "THEN m.payload_json->'related_materials' ELSE '[]'::jsonb END"
+                ") rm "
+                "WHERE s.lead_id=l.id AND rm->>'role'='quoted_post' AND COALESCE(rm->>'material_id','')<>''"
+                "), ARRAY[]::text[]) AS quoted_post_ids "
+                "FROM investment_leads l WHERE l.playbook_json <> '{}'::jsonb AND l.last_substantive_at>=%s "
+                "ORDER BY l.last_substantive_at DESC LIMIT %s",
                 (cutoff, limit),
             ).fetchall()
             return [dict(row) for row in rows]
 
     def attach_playbook_source(self, *, job: dict[str, Any], lead_id: str, now: datetime) -> bool:
-        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
-            with connection.transaction():
-                current = connection.execute(
-                    "SELECT 1 FROM investment_lead_tasks WHERE id=%s AND stage='playbook' AND status='processing' "
-                    "AND attempts=%s AND lease_until=%s AND lease_until>%s FOR UPDATE",
-                    (job["id"], job["attempts"], job["lease_until"], now),
-                ).fetchone()
-                if current is None:
-                    return False
-                connection.execute(
-                    "INSERT INTO investment_lead_sources(lead_id,material_id,content_hash,role,created_at) "
-                    "VALUES(%s,%s,%s,'evidence',%s) ON CONFLICT(lead_id,material_id,content_hash,role) DO NOTHING",
-                    (lead_id, job["material_id"], job["content_hash"], now),
-                )
-                connection.execute(
-                    "UPDATE investment_lead_tasks SET status='succeeded',lease_until=NULL,next_attempt_at=NULL,"
-                    "last_error=NULL,completed_at=%s,updated_at=%s WHERE id=%s AND attempts=%s AND lease_until=%s AND lease_until>%s",
-                    (now, now, job["id"], job["attempts"], job["lease_until"], now),
-                )
-                return True
-
-    def save_playbook_result(
-        self, *, job: dict[str, Any], lead: dict[str, Any], playbook: dict[str, Any],
-        actual_model: str, fallback_reason: str | None, input_tokens: int, output_tokens: int,
-        now: datetime, playbook_prompt_version: str,
-    ) -> bool:
-        from uuid import uuid4
-
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             with connection.transaction():
                 current = connection.execute(
@@ -879,6 +861,58 @@ class InvestmentLeadPostgresRepository:
                         (now, now, job["id"], job["attempts"], job["lease_until"], now),
                     )
                     return False
+                connection.execute(
+                    "INSERT INTO investment_lead_sources(lead_id,material_id,content_hash,role,created_at) "
+                    "VALUES(%s,%s,%s,'evidence',%s) ON CONFLICT(lead_id,material_id,content_hash,role) DO NOTHING",
+                    (lead_id, job["material_id"], job["content_hash"], now),
+                )
+                connection.execute(
+                    "UPDATE investment_lead_tasks SET status='succeeded',lease_until=NULL,next_attempt_at=NULL,"
+                    "last_error=NULL,completed_at=%s,updated_at=%s WHERE id=%s AND attempts=%s AND lease_until=%s AND lease_until>%s",
+                    (now, now, job["id"], job["attempts"], job["lease_until"], now),
+                )
+                return True
+
+    def release_playbook_task(self, *, job: dict[str, Any], now: datetime) -> bool:
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                cursor = connection.execute(
+                    "UPDATE investment_lead_tasks SET status='pending',attempts=GREATEST(0, attempts-1),"
+                    "lease_until=NULL,updated_at=%s WHERE id=%s AND stage='playbook' AND status='processing' "
+                    "AND attempts=%s AND lease_until=%s AND lease_until>%s",
+                    (now, job["id"], job["attempts"], job["lease_until"], now),
+                )
+                return cursor.rowcount == 1
+
+    def save_playbook_result(
+        self, *, job: dict[str, Any], lead: dict[str, Any], playbook: dict[str, Any],
+        actual_model: str, fallback_reason: str | None, input_tokens: int, output_tokens: int,
+        now: datetime, playbook_prompt_version: str,
+    ) -> str | None:
+        from uuid import uuid4
+
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                current = connection.execute(
+                    "SELECT 1 FROM investment_lead_tasks WHERE id=%s AND stage='playbook' AND status='processing' "
+                    "AND attempts=%s AND lease_until=%s AND lease_until>%s FOR UPDATE",
+                    (job["id"], job["attempts"], job["lease_until"], now),
+                ).fetchone()
+                if current is None:
+                    return None
+                eligible = connection.execute(
+                    "SELECT EXISTS(SELECT 1 FROM investment_lead_observations o JOIN hottopic_accounts a "
+                    "ON a.screen_name_lower=o.screen_name_lower WHERE o.material_id=%s AND o.content_hash=%s "
+                    "AND a.status='followed' AND a.investment_leads_enabled) AS eligible",
+                    (job["material_id"], job["content_hash"]),
+                ).fetchone()["eligible"]
+                if not eligible:
+                    connection.execute(
+                        "UPDATE investment_lead_tasks SET status='ignored',lease_until=NULL,completed_at=%s,updated_at=%s "
+                        "WHERE id=%s AND attempts=%s AND lease_until=%s AND lease_until>%s",
+                        (now, now, job["id"], job["attempts"], job["lease_until"], now),
+                    )
+                    return None
                 existing_source = connection.execute(
                     "SELECT l.* FROM investment_leads l JOIN investment_lead_sources s ON s.lead_id=l.id "
                     "WHERE s.material_id=%s AND s.content_hash=%s ORDER BY l.last_substantive_at DESC LIMIT 1 FOR UPDATE OF l",
@@ -940,7 +974,7 @@ class InvestmentLeadPostgresRepository:
                     (actual_model, fallback_reason, input_tokens, output_tokens, now, now,
                      job["id"], job["attempts"], job["lease_until"], now),
                 )
-                return True
+                return lead_id
 
     @staticmethod
     def _attach_sources(connection, lead_id: str, sources: list[tuple[str, str]], now: datetime) -> None:
