@@ -514,6 +514,12 @@ def test_dashboard_fixed_scenarios_without_data(tmp_path):
     from packages.hyperliquid_news.scenarios import PRODUCTION_SCENARIOS, scenario_cards
     store = NewsStore(tmp_path / 'empty.sqlite')
     data = dashboard(store, scenario='giveback')
+    assert data['rules']['giveback_major_pnl'] == D('6000000')
+    assert data['rules']['giveback_other_pnl'] == D('3000000')
+    assert data['rules']['large_pnl_major'] == D('10000000')
+    assert data['rules']['large_pnl_other'] == D('5000000')
+    assert data['rules']['large_pnl_major_ratio'] == D('0.25')
+    assert data['rules']['large_pnl_other_ratio'] == D('0.33')
     assert not data['initialized'] and len(data['scenarios']) == 10
     assert {s['key'] for s in data['scenarios']} == set(PRODUCTION_SCENARIOS)
     assert [s['key'] for s in data['scenarios']] == [s['key'] for s in scenario_cards(dataset='live')]

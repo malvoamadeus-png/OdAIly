@@ -62,14 +62,24 @@ def test_large_position_oi_cap_and_no_repeat_or_fake_action():
     assert 'oi_share' in kinds(changed)
 
 
-@pytest.mark.parametrize('coin,line', [('BTC', '5000000'), ('ETH', '5000000'), ('xyz:GOLD', '2000000'), ('xyz:BTC', '2000000')])
-def test_pnl_thresholds_by_market(coin, line):
-    p = position(notional='3000000', coin=coin, pnl=line)
+@pytest.mark.parametrize('coin,line,giveback_line', [
+    ('BTC', '10000000', '6000000'),
+    ('ETH', '10000000', '6000000'),
+    ('xyz:GOLD', '5000000', '3000000'),
+    ('xyz:BTC', '5000000', '3000000'),
+])
+def test_pnl_thresholds_by_market(coin, line, giveback_line):
+    p = position(notional='3000000', coin=coin, pnl='1000000')
     events, state = evaluate(p)
-    assert events==[]
+    assert events == []
     assert not evaluate(p, previous=state, stamp=300)[0]
-    assert 'large_profit' in kinds(evaluate(replace(p, unrealized_pnl=D(line) * 2), previous=state, stamp=300)[0])
-    assert 'pnl_sign_flip' in kinds(evaluate(replace(p, unrealized_pnl=-D(line)), previous=state, stamp=300)[0])
+    assert 'large_profit' in kinds(evaluate(replace(p, unrealized_pnl=D('1000000') + D(line)), previous=state, stamp=300)[0])
+    below_flip = position(notional='3000000', coin=coin, pnl=str(D(giveback_line) - D('1')))
+    _, below_state = evaluate(below_flip)
+    assert 'pnl_sign_flip' not in kinds(evaluate(replace(below_flip, unrealized_pnl=-(D(giveback_line) - D('1'))), previous=below_state, stamp=300)[0])
+    flip_p = position(notional='3000000', coin=coin, pnl=giveback_line)
+    _, flip_state = evaluate(flip_p)
+    assert 'pnl_sign_flip' in kinds(evaluate(replace(flip_p, unrealized_pnl=-D(giveback_line)), previous=flip_state, stamp=300)[0])
 
 
 def test_large_pnl_requires_directional_expansion_and_price_only_position_value_change_is_reportable():
@@ -78,12 +88,38 @@ def test_large_pnl_requires_directional_expansion_and_price_only_position_value_
     narrowed = position(size='100', notional='24500000', pnl='-24500000', coin='ZEC')
     assert not evaluate(narrowed, previous=previous, stamp=200)[0]
 
-    expanded = position(size='100', notional='27000000', pnl='-27000000', coin='ZEC')
+    below_ratio = position(size='100', notional='27000000', pnl='-31000000', coin='ZEC')
+    assert not evaluate(below_ratio, previous=previous, stamp=200)[0]
+
+    expanded = position(size='100', notional='34000000', pnl='-34000000', coin='ZEC')
     assert 'large_loss' in kinds(evaluate(expanded, previous=previous, stamp=200)[0])
 
     old_large = position(size='100', notional='9000000')
     current_large = position(size='100', notional='13000000')
     assert 'large_position' in kinds(evaluate(current_large, previous=baseline(old_large), stamp=300)[0])
+
+
+@pytest.mark.parametrize('coin,line,ratio_anchor,below_ratio_pnl,at_ratio_pnl', [
+    ('BTC', '10000000', '50000000', '62499999', '62500000'),
+    ('ETH', '10000000', '50000000', '62499999', '62500000'),
+    ('SOL', '5000000', '20000000', '26599999', '26600000'),
+    ('xyz:BTC', '5000000', '20000000', '26599999', '26600000'),
+])
+def test_large_pnl_amount_and_ratio_thresholds(coin, line, ratio_anchor, below_ratio_pnl, at_ratio_pnl):
+    # From zero baseline, reaching the exact dollar floor passes the ratio check.
+    zero_state = baseline(position(coin=coin, pnl='0'))
+    assert 'large_profit' not in kinds(evaluate(position(coin=coin, pnl=str(D(line) - D('1'))), previous=zero_state, stamp=300)[0])
+    assert 'large_profit' in kinds(evaluate(position(coin=coin, pnl=line), previous=zero_state, stamp=300)[0])
+    assert 'large_loss' in kinds(evaluate(position(coin=coin, pnl=f'-{line}'), previous=zero_state, stamp=300)[0])
+
+    # Above large anchor, delta >= dollar floor alone is blocked until ratio >= 25% (BTC/ETH) or 33% (other).
+    profit_state = baseline(position(coin=coin, pnl=ratio_anchor))
+    assert 'large_profit' not in kinds(evaluate(position(coin=coin, pnl=below_ratio_pnl), previous=profit_state, stamp=300)[0])
+    assert 'large_profit' in kinds(evaluate(position(coin=coin, pnl=at_ratio_pnl), previous=profit_state, stamp=300)[0])
+
+    loss_state = baseline(position(coin=coin, pnl=f'-{ratio_anchor}'))
+    assert 'large_loss' not in kinds(evaluate(position(coin=coin, pnl=f'-{below_ratio_pnl}'), previous=loss_state, stamp=300)[0])
+    assert 'large_loss' in kinds(evaluate(position(coin=coin, pnl=f'-{at_ratio_pnl}'), previous=loss_state, stamp=300)[0])
 
 
 def test_writer_material_has_execution_prices_but_omits_small_close_pnl():
@@ -274,6 +310,29 @@ def test_giveback_and_turn_to_loss_once():
     assert not evaluate(position(pnl='-100000'), previous=state, stamp=400)[0]
 
 
+@pytest.mark.parametrize('coin,below,at_line', [
+    ('BTC', '5999999', '6000000'),
+    ('ETH', '5999999', '6000000'),
+    ('SOL', '2999999', '3000000'),
+    ('xyz:BTC', '2999999', '3000000'),
+])
+def test_giveback_thresholds_by_market(coin, below, at_line):
+    rules = Rules()
+    assert rules.giveback_pnl_line(coin) == D(at_line)
+
+    low_old = baseline(position(coin=coin, pnl=below))
+    low_events, low_state = evaluate(position(coin=coin, pnl='1000000'), previous=low_old)
+    assert 'profit_giveback' not in kinds(low_events)
+    low_loss_events, _ = evaluate(position(coin=coin, pnl='-100000'), previous=low_state, stamp=300)
+    assert 'profit_to_loss' not in kinds(low_loss_events)
+
+    old = baseline(position(coin=coin, pnl=at_line))
+    events, state = evaluate(position(coin=coin, pnl=str(D(at_line) * D('0.5'))), previous=old)
+    assert 'profit_giveback' in kinds(events)
+    events, _ = evaluate(position(coin=coin, pnl='-100000'), previous=state, stamp=300)
+    assert 'profit_to_loss' in kinds(events)
+
+
 def test_loss_addition_merge_highlights_and_big_loss():
     old = baseline(position(pnl='-2000000'))
     events, _ = evaluate(position(size='140', notional='14000000', pnl='-4000000'), previous=old,
@@ -357,7 +416,7 @@ def test_service_discovery_restart_failure_preserves_baseline_and_dedup(tmp_path
     assert store.load(A, state_table='hl_news_normal_state')['state']['observed_ms'] == 200000
     assert len(store.candidates()) == 0
     client.fail = False
-    client.pnl = '2000000'
+    client.pnl = '5000000'
     monitor.run_once(now_ms=400000)
     assert len(store.candidates()) == 2
 
@@ -391,8 +450,8 @@ def test_offline_replay_runs_persistence_and_merges_candidates():
                 'unrealizedPnl': str(p.unrealized_pnl), 'liquidationPx': None}
     payload = {'observations': [
         {'observed_ms': 100, 'addresses': {A: {'positions': [raw(position())]}}},
-        {'observed_ms': 200, 'addresses': {A: {'positions': [raw(position(pnl='2000000'))]}}},
-        {'observed_ms': 300, 'addresses': {A: {'positions': [raw(position(pnl='2000000'))]}}}]}
+        {'observed_ms': 200, 'addresses': {A: {'positions': [raw(position(pnl='5000000'))]}}},
+        {'observed_ms': 300, 'addresses': {A: {'positions': [raw(position(pnl='5000000'))]}}}]}
     result = replay(payload)
     assert len(result['candidates']) == 1
     assert result['candidates'][-1]['kinds'] == ['large_profit']
@@ -554,11 +613,11 @@ def test_price_only_large_position_value_change_is_news_but_not_an_action():
 
 def test_profit_crossing_contains_comparable_before_after_and_does_not_repeat():
     old=baseline(position(pnl='1000000'))
-    events,state=evaluate(position(pnl='3000000'),previous=old)
+    events,state=evaluate(position(pnl='6000000'),previous=old)
     assert kinds(events)=={'large_profit'}
     assert events[0].evidence['news_change']['previous_observed_ms']==old['observed_ms']
     assert events[0].evidence['news_change']['previous_floating_pnl']=='1000000'
-    assert not evaluate(position(pnl='3000000'),previous=state,stamp=300)[0]
+    assert not evaluate(position(pnl='6000000'),previous=state,stamp=300)[0]
 
 
 def test_newly_visible_old_position_without_fills_is_baseline_not_new_action():

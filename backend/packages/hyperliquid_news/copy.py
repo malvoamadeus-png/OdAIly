@@ -10,7 +10,7 @@ from typing import Any
 from packages.x_processing.formatter import ODAILY_PREFIX, format_brief
 from packages.x_processing.models import DraftBrief
 from .client import address_key
-from .models import number
+from .models import large_pnl_thresholds, number
 from .actions import snapshot_net_change, single_reversal_legs
 from .history import completed_round_net_pnl
 
@@ -720,13 +720,14 @@ def scenario_title(event: dict[str, Any]) -> str | None:
                 return None
             previous_value = number(previous)
             pnl_label = '浮盈' if current_value >= 0 else '浮亏'
-            threshold = number(evidence.get('threshold_rules', {}).get(
-                'major_pnl' if coin in ('BTC', 'ETH') else 'other_pnl',
-                '5000000' if coin in ('BTC', 'ETH') else '2000000'))
-            expanded = ((current_value >= threshold and previous_value >= 0 and
-                         current_value - previous_value >= threshold) or
-                        (current_value <= -threshold and previous_value <= 0 and
-                         previous_value - current_value >= threshold))
+            threshold, ratio = large_pnl_thresholds(evidence.get('threshold_rules'), contract)
+            delta = abs(current_value - previous_value)
+            ratio_met = delta >= abs(previous_value) * ratio
+            expanded = ratio_met and (
+                (current_value >= threshold and previous_value >= 0 and
+                 current_value - previous_value >= threshold) or
+                (current_value <= -threshold and previous_value <= 0 and
+                 previous_value - current_value >= threshold))
             if expanded:
                 return f'{address}持有的{coin}{side}{pnl_label}扩大至{money(abs(current_value))}'
     labels = set(evidence.get('highlights', []))

@@ -34,7 +34,7 @@ def scenario(name):
         market={COIN:{'oi_notional':'100000000','market_cap':'100000000'}}
     elif name in ('large_profit','large_loss'):
         old=baseline(position(pnl='1000000' if name=='large_profit' else '-1000000'))
-        new=position(pnl='3000000' if name=='large_profit' else '-3000000')
+        new=position(pnl='6000000' if name=='large_profit' else '-6000000')
     elif name.startswith('win_'):
         expected='highlighted_address_action';history=stats(profit='0',account='0')
         if name=='win_open':
@@ -118,11 +118,11 @@ def test_every_direction_reaches_searchable_task_and_reader_material(tmp_path,na
 
 def test_pnl_changes_above_threshold_without_doubling_and_internal_dedup():
     old=baseline(position(pnl='6000000'))
-    first,state=evaluate(position(pnl='8000000'),previous=old,stamp=300)
-    second,state=evaluate(position(pnl='10000000'),previous=state,stamp=400)
+    first,state=evaluate(position(pnl='11000000'),previous=old,stamp=300)
+    second,state=evaluate(position(pnl='16000000'),previous=state,stamp=400)
     assert 'large_profit' in first[0].kinds and 'large_profit' in second[0].kinds
     assert fingerprint(asdict(first[0]))!=fingerprint(asdict(second[0]))
-    assert evaluate(position(pnl='10000000'),previous=state,stamp=500)[0]==[]
+    assert evaluate(position(pnl='16000000'),previous=state,stamp=500)[0]==[]
 
 
 def test_partial_profit_realization_is_not_passive_giveback():

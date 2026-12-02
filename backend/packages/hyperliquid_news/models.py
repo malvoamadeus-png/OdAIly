@@ -25,6 +25,10 @@ class Rules:
     market_cap_share: Decimal = Decimal('0.10')
     major_pnl: Decimal = Decimal('5000000')
     other_pnl: Decimal = Decimal('2000000')
+    large_pnl_major: Decimal = Decimal('10000000')
+    large_pnl_other: Decimal = Decimal('5000000')
+    large_pnl_major_ratio: Decimal = Decimal('0.25')
+    large_pnl_other_ratio: Decimal = Decimal('0.33')
     action: Decimal = Decimal('3000000')
     account_profit_action: Decimal = Decimal('5000000')
     win_rate_action: Decimal = Decimal('1000000')
@@ -37,18 +41,20 @@ class Rules:
     min_rounds: int = 5
     liquidation_distance: Decimal = Decimal('0.20')
     giveback_fraction: Decimal = Decimal('0.40')
-    giveback_major_pnl: Decimal = Decimal('3000000')
-    giveback_other_pnl: Decimal = Decimal('1000000')
+    giveback_major_pnl: Decimal = Decimal('6000000')
+    giveback_other_pnl: Decimal = Decimal('3000000')
     escalation: Decimal = Decimal('2')
     new_address_window_ms: int = 3600000
 
     def __post_init__(self) -> None:
-        for key in ('large_position', 'major_pnl', 'other_pnl', 'action', 'account_profit_action', 'asset_profit',
+        for key in ('large_position', 'major_pnl', 'other_pnl', 'large_pnl_major', 'large_pnl_other',
+                    'action', 'account_profit_action', 'asset_profit',
                     'other_asset_profit', 'asset_profit_action', 'account_profit',
                     'historical_loss', 'win_rate_action', 'giveback_major_pnl', 'giveback_other_pnl'):
             if number(getattr(self, key)) <= 0:
                 raise ValueError(f'{key} must be positive')
-        for key in ('oi_share', 'market_cap_share', 'win_rate', 'liquidation_distance', 'giveback_fraction'):
+        for key in ('oi_share', 'market_cap_share', 'win_rate', 'liquidation_distance',
+                    'giveback_fraction', 'large_pnl_major_ratio', 'large_pnl_other_ratio'):
             if not ZERO < number(getattr(self, key)) <= 1:
                 raise ValueError(f'{key} must be in (0, 1]')
         if self.escalation <= 1 or min(self.min_rounds, self.new_address_window_ms) < 1:
@@ -58,12 +64,35 @@ class Rules:
         # Namespaced assets retain their identity, even if their ticker is BTC.
         return self.major_pnl if coin in ('BTC', 'ETH') else self.other_pnl
 
+    def large_pnl_line(self, coin: str) -> Decimal:
+        # Namespaced assets retain their identity, even if their ticker is BTC.
+        return self.large_pnl_major if coin in ('BTC', 'ETH') else self.large_pnl_other
+
+    def large_pnl_ratio(self, coin: str) -> Decimal:
+        # Namespaced assets retain their identity, even if their ticker is BTC.
+        return self.large_pnl_major_ratio if coin in ('BTC', 'ETH') else self.large_pnl_other_ratio
+
     def giveback_pnl_line(self, coin: str) -> Decimal:
         return self.giveback_major_pnl if coin in ('BTC', 'ETH') else self.giveback_other_pnl
 
     def asset_profit_line(self, coin: str) -> Decimal:
         # Namespaced assets retain their identity, even if their ticker is BTC.
         return self.asset_profit if coin in ('BTC', 'ETH') else self.other_asset_profit
+
+
+def large_pnl_thresholds(threshold_rules: dict[str, Any] | None, coin: str) -> tuple[Decimal, Decimal]:
+    """Resolve (amount_threshold, ratio_threshold) for large floating PnL events, preserving legacy snapshots."""
+    defaults = Rules()
+    rules = threshold_rules or {}
+    is_major = coin in ('BTC', 'ETH')
+    amount_key = 'large_pnl_major' if is_major else 'large_pnl_other'
+    ratio_key = 'large_pnl_major_ratio' if is_major else 'large_pnl_other_ratio'
+    legacy_key = 'major_pnl' if is_major else 'other_pnl'
+    if amount_key in rules:
+        return number(rules[amount_key]), number(rules.get(ratio_key, ZERO))
+    if legacy_key in rules:
+        return number(rules[legacy_key]), ZERO
+    return defaults.large_pnl_line(coin), defaults.large_pnl_ratio(coin)
 
 
 @dataclass(frozen=True)

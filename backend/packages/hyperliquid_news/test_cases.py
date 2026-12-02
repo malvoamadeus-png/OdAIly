@@ -14,7 +14,7 @@ from .client import NewsClient
 from .discovery import trade_candidates
 from .detector import evaluate_address
 from .history import _ordered_by_position, fill_key, perp_fill, profitable_win_rate_sample, summarize
-from .models import Candidate, Position, Rules, ZERO, number
+from .models import Candidate, Position, Rules, ZERO, large_pnl_thresholds, number
 from .scenarios import (EXPERIMENTAL_SCENARIOS, PRODUCTION_SCENARIOS, SCENARIOS,
                         TEST_SCENARIOS, prompt_key_for_event)
 from .store import NewsStore, encode
@@ -45,10 +45,10 @@ def _valid_large_pnl_movement(event: dict[str, Any], kind: str) -> bool:
     if current is None or previous is None:
         return False
     coin = event.get('coin', '')
-    key = 'major_pnl' if coin in ('BTC', 'ETH') else 'other_pnl'
-    default = '5000000' if key == 'major_pnl' else '2000000'
-    threshold = number(evidence.get('threshold_rules', {}).get(key, default))
+    threshold, ratio = large_pnl_thresholds(evidence.get('threshold_rules'), coin)
     before, after = number(previous), number(current)
+    if abs(after - before) < abs(before) * ratio:
+        return False
     if kind == 'large_profit':
         return before >= 0 and after >= threshold and after - before >= threshold
     return before <= 0 and after <= -threshold and before - after >= threshold
@@ -506,6 +506,7 @@ def _test_rules(profile: str) -> Rules:
     if distance is None:
         raise ValueError('Unknown prelaunch threshold profile')
     return replace(base, major_pnl=number('300000'), other_pnl=number('100000'),
+                   large_pnl_major=number('300000'), large_pnl_other=number('100000'),
                    asset_profit=number('3000000'), other_asset_profit=number('1000000'),
                    giveback_fraction=number('0.15'), liquidation_distance=number(distance))
 

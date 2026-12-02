@@ -87,7 +87,7 @@ def test_cached_replay_removes_reviewed_cases_and_keeps_unresearched(tmp_path, m
     weaker={
         'key':'test:large-loss-weaker','observed_ms':10,'addresses':['0x'+f'{8:040x}'],
         'coin':'ETH','kinds':['large_loss'],'evidence':{
-            'position':{'size':'-10','notional':'10000000','unrealized_pnl':'-6000000'},
+            'position':{'size':'-10','notional':'10000000','unrealized_pnl':'-10000000'},
             'previous_reported_floating_pnl':'0','actions':{},'highlights':[],
             'test_replay':{'real_address':True}},
     }
@@ -162,10 +162,17 @@ def test_requested_asset_pnl_reversal_and_sign_flip_titles():
 
     loss={
         'coin':'NEAR','kinds':['large_loss'],'evidence':{
-            'position':{'size':'-100','notional':'17410000','unrealized_pnl':'-4000000'},
+            'position':{'size':'-100','notional':'17410000','unrealized_pnl':'-6000000'},
             'previous_reported_floating_pnl':'-1000000'}
     }
-    assert scenario_title(loss)=='某地址持有的NEAR空单浮亏扩大至400 万美元'
+    assert scenario_title(loss)=='某地址持有的NEAR空单浮亏扩大至600 万美元'
+    legacy_loss={
+        'coin':'NEAR','kinds':['large_loss'],'evidence':{
+            'position':{'size':'-100','notional':'17410000','unrealized_pnl':'-4000000'},
+            'previous_reported_floating_pnl':'-1000000',
+            'threshold_rules':{'other_pnl':'2000000'}}
+    }
+    assert scenario_title(legacy_loss)=='某地址持有的NEAR空单浮亏扩大至400 万美元'
     reversal={
         'coin':'BTC','kinds':['large_reversal'],'evidence':{
             'previous_position':{'size':'1'},'position':{'size':'-1'},

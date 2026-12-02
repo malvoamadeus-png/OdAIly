@@ -177,12 +177,14 @@ def evaluate_address(*, address: str, observed_ms: int, first_seen_ms: int,
             pnl_anchors[coin] = str(anchor)
             pnl_anchor_times[coin] = (previous or {}).get('pnl_anchor_times', {}).get(coin, previous['observed_ms']) if comparable_pnl else observed_ms
             pnl_delta = p.unrealized_pnl - anchor
-            if comparable_pnl and pnl_delta >= rules.pnl_line(coin) and p.unrealized_pnl >= rules.pnl_line(coin):
+            large_pnl_line = rules.large_pnl_line(coin)
+            large_pnl_ratio_met = abs(pnl_delta) >= abs(anchor) * rules.large_pnl_ratio(coin)
+            if comparable_pnl and large_pnl_ratio_met and pnl_delta >= large_pnl_line and p.unrealized_pnl >= large_pnl_line:
                 if anchor >= ZERO:
                     kinds.append('large_profit')
-            elif (comparable_pnl and pnl_delta <= -rules.pnl_line(coin)
-                  and p.unrealized_pnl <= -rules.pnl_line(coin) and anchor <= ZERO):
-                if p.unrealized_pnl <= -rules.pnl_line(coin):
+            elif (comparable_pnl and large_pnl_ratio_met and pnl_delta <= -large_pnl_line
+                  and p.unrealized_pnl <= -large_pnl_line and anchor <= ZERO):
+                if p.unrealized_pnl <= -large_pnl_line:
                     kinds.append('large_loss')
             if 'large_profit' in kinds or 'large_loss' in kinds:
                 facts['previous_reported_floating_pnl'] = str(anchor)
