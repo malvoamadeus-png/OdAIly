@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import gzip
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.client import HTTPConnection
 from threading import Thread
@@ -15,9 +16,11 @@ from packages.editor_plugin_api import (
     EditorPluginForbiddenError,
     EditorPluginNewsGenService,
     EditorPluginRequestModel,
+    _build_plugin_author_bios_context,
+    _collect_plugin_author_profiles,
 )
 from packages.x_processing.worker import build_writer_prompt
-from packages.x_processing.models import PromptTemplateVersion
+from packages.x_processing.models import PromptTemplateVersion, TaskRecord
 from packages.x_capture.client import FXTwitterClient
 
 
@@ -175,6 +178,107 @@ def test_plugin_generation_uses_context_chain_without_replacing_edited_current_t
     assert fetched == [("ai_9684xtpa", "2108221765877133461"), ("ai_9684xtpa", "previous")]
     assert task.content == request.post_text
     assert prompt.index("编辑后的最新事实") < prompt.index("麻吉再次减仓")
+
+
+def test_plugin_discussion_prompt_uses_explicit_chain_facts_without_inference() -> None:
+    task = TaskRecord(
+        id=1,
+        source="x",
+        source_item_id="elon-post",
+        source_url="https://x.com/elonmusk/status/123",
+        title=None,
+        content="Your Bitcoin is safe (for now).",
+        metadata={
+            "author_username": "elonmusk",
+            "author_display_name": "Elon Musk",
+            "effective_author_name": "Elon Musk",
+            "context_chain": [
+                {
+                    "relation": "reply",
+                    "author_username": "grok",
+                    "author_display_name": "Grok",
+                    "created_at": "2026-12-03T05:00:00+00:00",
+                    "url": "https://x.com/grok/status/3",
+                    "text": "Bitcoin uses secp256k1 elliptic-curve signatures, so it falls under the RSA/ECC risk discussion.",
+                },
+                {
+                    "relation": "reply",
+                    "author_username": "eastdakota",
+                    "author_display_name": "Matthew Prince",
+                    "created_at": "2026-12-03T04:00:00+00:00",
+                    "url": "https://x.com/eastdakota/status/2",
+                    "text": "Assume anything that uses RSA or Elliptic Curve cryptography.",
+                },
+                {
+                    "relation": "quote",
+                    "author_username": "Cloudflare",
+                    "author_display_name": "Cloudflare",
+                    "created_at": "2026-12-03T03:00:00+00:00",
+                    "url": "https://x.com/Cloudflare/status/1",
+                    "text": "Joint statement on transition to post-quantum cryptography.",
+                },
+            ],
+        },
+    )
+
+    prompt = build_writer_prompt(
+        task=task,
+        prompt=PromptTemplateVersion(id=1, template_key="x_regular_writer", version_number=1, content="只写事实"),
+        context_chain_oldest_first=True,
+        context_chain_discussion_flow=True,
+    )
+
+    cloudflare = prompt.index("1. quote @Cloudflare账号")
+    matthew = prompt.index("2. reply Matthew Prince(@eastdakota)")
+    grok = prompt.index("3. reply @grok账号")
+    assert cloudflare < matthew < grok
+    assert "禁止自行添加原因、动机或影响的规则继续有效" in prompt
+    assert "可以简要转述并归属实际作者，不属于模型自行推测" in prompt
+    assert "不得仅凭时间先后写成因果" in prompt
+
+
+def test_plugin_generation_uses_fxtwitter_profiles_for_names_and_identity_context() -> None:
+    fetched: list[str] = []
+    profiles = {
+        "elonmusk": {"screen_name": "elonmusk", "name": "Elon Musk", "description": "X owner"},
+        "eastdakota": {
+            "screen_name": "eastdakota",
+            "name": "Matthew Prince",
+            "description": "Co-founder & CEO of Cloudflare.",
+        },
+    }
+
+    class ProfileClient:
+        def fetch_profile(self, handle: str) -> dict[str, str]:
+            fetched.append(handle)
+            return profiles[handle]
+
+    task = TaskRecord(
+        id=1,
+        source="x",
+        source_item_id="elon-post",
+        source_url="https://x.com/elonmusk/status/123",
+        title=None,
+        content="Your Bitcoin is safe (for now).",
+        metadata={
+            "author_username": "elonmusk",
+            "author_display_name": "@elonmusk",
+            "effective_author_name": "@elonmusk",
+            "context_chain": [{"author_username": "eastdakota", "author_display_name": "eastdakota", "text": "Assume RSA/ECC systems are affected."}],
+        },
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        fetched_profiles = _collect_plugin_author_profiles(ProfileClient(), task, executor)  # type: ignore[arg-type]
+
+    bios_context = _build_plugin_author_bios_context(fetched_profiles)
+    assert set(fetched) == {"elonmusk", "eastdakota"}
+    assert task.metadata["effective_author_name"] == "Elon Musk"
+    assert task.metadata["context_chain"][0]["author_display_name"] == "Matthew Prince"
+    assert bios_context is not None
+    assert "Matthew Prince(@eastdakota)" in bios_context
+    assert "Co-founder & CEO of Cloudflare." in bios_context
+    assert "简介不是事件或技术事实的证据" in bios_context
 
 
 def test_plugin_manual_text_without_post_url_does_not_fetch_quotes() -> None:

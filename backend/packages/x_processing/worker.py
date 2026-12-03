@@ -2101,6 +2101,8 @@ def build_writer_prompt(
     prompt: PromptTemplateVersion,
     structured_output: bool = False,
     context_chain_oldest_first: bool = False,
+    context_chain_discussion_flow: bool = False,
+    additional_context: str | None = None,
 ) -> str:
     prompt = effective_writer_prompt(task, prompt)
     if task.source == HYPERLIQUID_SOURCE:
@@ -2232,6 +2234,11 @@ def build_writer_prompt(
         or "Odaily"
     )
     context_chain = task.metadata.get("context_chain") if task.source == "x" else None
+    additional_context_text = (
+        f"{additional_context.strip()}\n\n"
+        if additional_context and additional_context.strip()
+        else ""
+    )
     if isinstance(context_chain, list) and context_chain:
         ordered_context_chain = (
             list(reversed(context_chain)) if context_chain_oldest_first else context_chain
@@ -2244,26 +2251,50 @@ def build_writer_prompt(
         for index, item in enumerate(ordered_context_chain, start=1):
             if not isinstance(item, dict) or not str(item.get("text") or "").strip():
                 continue
+            handle = str(item.get("author_username") or "unknown").lstrip("@")
+            display_name = str(item.get("author_display_name") or "").strip()
+            if display_name.lstrip("@").casefold() == handle.casefold():
+                display_name = ""
+            author_label = (
+                f"{display_name}(@{handle})"
+                if context_chain_discussion_flow and display_name and handle != "unknown"
+                else (f"@{handle}账号" if context_chain_discussion_flow else f"@{handle}")
+            )
             context_lines.append(
-                f"{index}. {item.get('relation') or '前序'} @{item.get('author_username') or 'unknown'} "
+                f"{index}. {item.get('relation') or '前序'} {author_label} "
                 f"({item.get('created_at') or '时间未知'}; {item.get('url') or item.get('id') or '链接未知'})\n"
                 f"{item['text']}"
             )
         if context_lines:
             context_text = "\n\n".join(context_lines)
+            if context_chain_discussion_flow:
+                context_chain_rules = (
+                    "最新帖仍是播报主体，当前已取得的引用/回复链也是本次来源材料。按时间检查整条链，区分最初提出风险或主张的人、提问/转述者、补充技术或资产关联的人、直接回应者和最新发帖者。"
+                    "若短回应脱离前情会让读者无法理解它在回应什么，正文须简要交代最早相关事实或主张，以及原文明确提供的关键承接信息，再写直接回应和最新帖；只纳入理解当前回应所需的相关内容。"
+                    "禁止自行添加原因、动机或影响的规则继续有效：它禁止根据常识、时间顺序或未证实假设补出原文没有的关系。若前序帖子明确陈述某项背景、判断或技术/资产关联，这些仍是来源中的说法，可以简要转述并归属实际作者，不属于模型自行推测。"
+                    "提问或承上启下的人不自动等于事实起点；不能因为某条帖子离当前帖最近，就忽略更早且能解释回应对象的原帖。"
+                    "链中明示的技术或资产关系须用清楚的一句话写出并保留归属，例如‘Grok称，比特币使用椭圆曲线签名，因此属于相关风险讨论范围’；不得把作者的判断升级成未经核实的客观事实，也不得仅凭时间先后写成因果。"
+                    "只写链中明确支持的关系，不自行补造技术关系、风险或结论；区分未来潜在风险与当前可实施攻击。"
+                    "每项说法就近归属实际作者；若现有链缺少关键桥接事实，不得假装已经解释清楚，也不得声称已还原完整讨论。\n\n"
+                )
+            else:
+                context_chain_rules = (
+                    "本次播报只由最新帖决定：标题和正文优先写最新动作、结果与最新数值。"
+                    "前序链仅用于确认当前帖省略的主体、资产、连续动作和必要背景。"
+                    "只有同一主体同一事件的相关旧事实才可简述；旧数值必须明确标为“此前”或写明旧帖时间，"
+                    "不得当成当前状态。不得把前序帖的其他事件、作者观点或旧状态提升为标题和核心播报。"
+                    "不得因为前序帖作者与当前作者相同，就把作者当作事件主体；无法确认的主体不要猜测。\n\n"
+                )
             return (
                 f"{prompt_content}\n\n"
                 "【引用/回复前序链写作规则】\n"
-                "本次播报只由最新帖决定：标题和正文优先写最新动作、结果与最新数值。"
-                "前序链仅用于确认当前帖省略的主体、资产、连续动作和必要背景。"
-                "只有同一主体同一事件的相关旧事实才可简述；旧数值必须明确标为“此前”或写明旧帖时间，"
-                "不得当成当前状态。不得把前序帖的其他事件、作者观点或旧状态提升为标题和核心播报。"
-                "不得因为前序帖作者与当前作者相同，就把作者当作事件主体；无法确认的主体不要猜测。\n\n"
+                f"{context_chain_rules}"
                 f"{context}"
                 "【本次播报（最新帖）】\n"
                 f"发布人：{author}\n来源链接：{task.source_url or ''}\n原文内容：{task.content}\n\n"
                 f"【引用/回复前序链背景（{'由远到近' if context_chain_oldest_first else '由近到远'}）】\n"
                 f"{context_text}\n\n"
+                f"{additional_context_text}"
                 f"{output_instruction}"
             )
     if task.source == "x" and is_x_article_content_format(task.metadata):
@@ -2277,6 +2308,7 @@ def build_writer_prompt(
             f"发布人：{author}\n"
             f"来源链接：{task.source_url or ''}\n"
             f"原文内容：{task.content}\n\n"
+            f"{additional_context_text}"
             f"{output_instruction}"
         )
     return (
@@ -2285,6 +2317,7 @@ def build_writer_prompt(
         f"发布人：{author}\n"
         f"来源链接：{task.source_url or ''}\n"
         f"原文内容：{task.content}\n\n"
+        f"{additional_context_text}"
         f"{output_instruction}"
     )
 

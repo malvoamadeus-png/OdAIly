@@ -330,6 +330,8 @@ class FXTwitterClient:
         self.before_request = before_request
         self._token_symbol_cache: dict[tuple[tuple[str, ...], str], str | None] = {}
         self._token_symbol_cache_lock = threading.Lock()
+        self._profile_cache: dict[str, dict[str, Any]] = {}
+        self._profile_cache_lock = threading.Lock()
         self._session_local = threading.local()
         self._sessions: list[requests.Session] = []
         self._sessions_lock = threading.Lock()
@@ -458,6 +460,25 @@ class FXTwitterClient:
         payload = self._get_json(f"https://api.fxtwitter.com/{normalized}/status/{tweet_id}")
         tweet = payload.get("tweet")
         return tweet if isinstance(tweet, dict) else {}
+
+    def fetch_profile(self, username: str) -> dict[str, Any]:
+        normalized = normalize_username(username)
+        cache_key = normalized.casefold()
+        with self._profile_cache_lock:
+            cached = self._profile_cache.get(cache_key)
+            if cached is not None:
+                return dict(cached)
+
+        payload = self._get_json(
+            f"https://api.fxtwitter.com/2/profile/{normalized}",
+            timeout_seconds=min(self.timeout_seconds, 5.0),
+        )
+        user = payload.get("user")
+        if not isinstance(user, dict):
+            return {}
+        with self._profile_cache_lock:
+            self._profile_cache[cache_key] = dict(user)
+        return dict(user)
 
     def collect_context_chain(
         self, detail: dict[str, Any], *, root_id: str, author_hint: str = "",
