@@ -178,6 +178,7 @@ def test_plugin_generation_uses_context_chain_without_replacing_edited_current_t
     assert fetched == [("ai_9684xtpa", "2108221765877133461"), ("ai_9684xtpa", "previous")]
     assert task.content == request.post_text
     assert prompt.index("编辑后的最新事实") < prompt.index("麻吉再次减仓")
+    assert "插件讨论链成稿检查" not in prompt
 
 
 def test_plugin_discussion_prompt_uses_explicit_chain_facts_without_inference() -> None:
@@ -232,9 +233,11 @@ def test_plugin_discussion_prompt_uses_explicit_chain_facts_without_inference() 
     matthew = prompt.index("2. reply Matthew Prince(@eastdakota)")
     grok = prompt.index("3. reply @grok账号")
     assert cloudflare < matthew < grok
-    assert "禁止自行添加原因、动机或影响的规则继续有效" in prompt
-    assert "可以简要转述并归属实际作者，不属于模型自行推测" in prompt
-    assert "不得仅凭时间先后写成因果" in prompt
+    assert "如果链中明确提供了这三环，正文必须分别写出并按逻辑顺序归因" in prompt
+    assert "禁止的是模型补造链外推断" in prompt
+    assert "人物首次提及时使用 FXTwitter Profile 姓名(@handle)" in prompt
+    assert "【插件讨论链成稿检查】" in prompt
+    assert prompt.index("【插件讨论链成稿检查】") > grok
 
 
 def test_plugin_generation_uses_fxtwitter_profiles_for_names_and_identity_context() -> None:
