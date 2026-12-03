@@ -234,6 +234,7 @@ def test_plugin_discussion_prompt_uses_explicit_chain_facts_without_inference() 
     grok = prompt.index("3. reply @grok账号")
     assert cloudflare < matthew < grok
     assert "如果链中明确提供了这三环，正文必须分别写出并按逻辑顺序归因" in prompt
+    assert "不能只并列关系两端、让读者自行推导" in prompt
     assert "禁止的是模型补造链外推断" in prompt
     assert "人物首次提及时使用 FXTwitter Profile 姓名(@handle)" in prompt
     assert "【插件讨论链成稿检查】" in prompt
