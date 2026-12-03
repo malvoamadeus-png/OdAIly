@@ -126,6 +126,32 @@ class EditorPluginUpstreamError(EditorPluginApiError):
     status_code = HTTPStatus.BAD_GATEWAY
 
 
+class EditorPluginContextPostModel(BaseModel):
+    relation: Literal["quote", "reply"] = "quote"
+    post_id: str | None = None
+    post_text: str = Field(min_length=1, max_length=20000)
+    post_url: HttpUrl | None = None
+    author_display_name: str | None = None
+    author_handle: str | None = None
+    posted_at: datetime | None = None
+
+    @field_validator("post_text")
+    @classmethod
+    def normalize_context_text(cls, value: str) -> str:
+        text = normalize_multiline_text(value)
+        if not text:
+            raise ValueError("context post_text is required")
+        return text
+
+    @field_validator("post_id", "author_display_name", "author_handle")
+    @classmethod
+    def normalize_context_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        return text or None
+
+
 class EditorPluginRequestModel(BaseModel):
     source_type: str = "x_post"
     platform: str = "x"
@@ -135,6 +161,7 @@ class EditorPluginRequestModel(BaseModel):
     author_display_name: str | None = None
     author_handle: str | None = None
     posted_at: datetime | None = None
+    context_posts: list[EditorPluginContextPostModel] = Field(default_factory=list, max_length=8)
     news_type: PluginNewsType | None = None
     generation_mode: PluginGenerationMode = "x"
 
@@ -1368,6 +1395,14 @@ class EditorPluginNewsGenService:
             task = self._build_task_record(request, route=route)
             prompt = self._get_prompt(PLUGIN_PROMPT_KEY_BY_ROUTE[route])
             writer_prompt = build_writer_prompt(task=task, prompt=prompt)
+            if route != "external_media" and task.metadata.get("context_chain"):
+                writer_prompt += (
+                    "\n\n【插件快讯的前情要求】\n"
+                    "已自动带入这条 X 帖文的引用或回复前序内容。只要前序内容解释了当前帖回应的问题、对象、判断或结论，"
+                    "标题或正文就必须简要交代这段前情，不能只把当前短句改写一遍。先准确概括最相关的前序观点，再写当前作者的回应；"
+                    "分别归属每句话的作者，明确区分被引用者与当前发帖者，不得把前序观点写成当前作者所说。"
+                    "只使用带入的原文能支持的信息，不补写推测。\n"
+                )
             raw_output = self._build_writer_ai_client(model=writer_model).generate_text(
                 model=writer_model,
                 prompt=writer_prompt,
@@ -1466,6 +1501,41 @@ class EditorPluginNewsGenService:
             except Exception as exc:
                 metadata["context_chain_status"] = "partial"
                 metadata["context_chain_error"] = f"current detail: {type(exc).__name__}: {exc}"
+        if route != "external_media" and request.context_posts:
+            context_chain = list(metadata.get("context_chain") or [])
+            seen_ids = {str(item.get("id") or "") for item in context_chain if isinstance(item, dict)}
+            seen_urls = {str(item.get("url") or "") for item in context_chain if isinstance(item, dict)}
+            seen_texts = {
+                (str(item.get("author_username") or "").lower(), str(item.get("text") or ""))
+                for item in context_chain if isinstance(item, dict)
+            }
+            for context_post in reversed(request.context_posts):
+                author_handle = (context_post.author_handle or "").lstrip("@").strip()
+                context_item = {
+                    "id": context_post.post_id or "",
+                    "relation": context_post.relation,
+                    "url": str(context_post.post_url) if context_post.post_url else "",
+                    "author_username": author_handle,
+                    "author_display_name": context_post.author_display_name or "",
+                    "created_at": context_post.posted_at.isoformat() if context_post.posted_at else "",
+                    "text": context_post.post_text,
+                }
+                identity_text = (author_handle.lower(), context_post.post_text)
+                if (
+                    (context_item["id"] and context_item["id"] in seen_ids)
+                    or (context_item["url"] and context_item["url"] in seen_urls)
+                    or identity_text in seen_texts
+                ):
+                    continue
+                context_chain.insert(0, context_item)
+                if context_item["id"]:
+                    seen_ids.add(context_item["id"])
+                if context_item["url"]:
+                    seen_urls.add(context_item["url"])
+                seen_texts.add(identity_text)
+            if context_chain:
+                metadata["context_chain"] = context_chain
+                metadata.setdefault("context_chain_status", "complete")
         return TaskRecord(
             id=0,
             source="mainstream_media" if route == "external_media" else "x",

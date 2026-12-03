@@ -161,7 +161,18 @@ function sanitizeNewsGenDraft(value) {
     post_id: value.post_id ? String(value.post_id).trim() : null,
     author_display_name: value.author_display_name ? String(value.author_display_name).trim() : null,
     author_handle: value.author_handle ? String(value.author_handle).trim() : null,
-    posted_at: value.posted_at ? String(value.posted_at).trim() : null
+    posted_at: value.posted_at ? String(value.posted_at).trim() : null,
+    context_posts: (Array.isArray(value.context_posts) ? value.context_posts : []).slice(0, 8)
+      .filter((item) => item && typeof item === "object" && String(item.post_text || "").trim())
+      .map((item) => ({
+        relation: item.relation === "reply" ? "reply" : "quote",
+        post_id: item.post_id ? String(item.post_id).trim() : null,
+        post_text: String(item.post_text).trim().slice(0, 20000),
+        post_url: item.post_url ? String(item.post_url).trim() : null,
+        author_display_name: item.author_display_name ? String(item.author_display_name).trim() : null,
+        author_handle: item.author_handle ? String(item.author_handle).trim() : null,
+        posted_at: item.posted_at ? String(item.posted_at).trim() : null
+      }))
   };
 }
 

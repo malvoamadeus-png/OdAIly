@@ -19,6 +19,92 @@ function findHandle(userNameRoot) {
   return "";
 }
 
+function extractQuotedPosts(tweet) {
+  const quoteCards = [...tweet.querySelectorAll("[data-testid='quoteTweet']")];
+  return quoteCards.slice(0, 8).flatMap((card) => {
+    const text = safeText(card.querySelector("div[data-testid='tweetText']"));
+    if (!text) {
+      return [];
+    }
+
+    const userNameRoot = card.querySelector("div[data-testid='User-Name']");
+    const authorHandle = findHandle(userNameRoot).replace(/^@/, "");
+    const timeLink = card.querySelector("time")?.closest("a");
+    const postUrl = timeLink?.href || "";
+    const postIdMatch = postUrl.match(/status\/(\d+)/);
+
+    return [{
+      relation: "quote",
+      post_id: postIdMatch?.[1] || null,
+      post_text: text,
+      post_url: postUrl || null,
+      author_display_name: safeText(userNameRoot?.querySelector("a[role='link'] span")) || null,
+      author_handle: authorHandle || null,
+      posted_at: card.querySelector("time")?.getAttribute("datetime") || null
+    }];
+  });
+}
+
+function parseStatusLink(value) {
+  if (!value) {
+    return null;
+  }
+  try {
+    const url = new URL(value, window.location.href);
+    if (!/^(?:www\.)?(?:x\.com|twitter\.com)$/i.test(url.hostname)) {
+      return null;
+    }
+    const match = url.pathname.match(/^\/([A-Za-z0-9_]+)\/status\/(\d+)\/?$/);
+    if (!match) {
+      return null;
+    }
+    return {
+      url: `https://x.com/${match[1]}/status/${match[2]}`,
+      authorHandle: match[1],
+      postId: match[2]
+    };
+  } catch {
+    return null;
+  }
+}
+
+function findCurrentPostLink(tweet, authorHandle) {
+  const candidates = [];
+  const currentTimes = [...tweet.querySelectorAll("time")].filter((time) => {
+    if (time.closest("[data-testid='quoteTweet']")) {
+      return false;
+    }
+    const owner = time.closest("article[data-testid='tweet']");
+    return !owner || owner === tweet;
+  });
+  for (const time of currentTimes) {
+    const link = time.closest("a");
+    if (link) {
+      candidates.push(link.href || link.getAttribute("href"));
+    }
+  }
+  for (const link of tweet.querySelectorAll("a[href*='/status/']")) {
+    if (link.closest("[data-testid='quoteTweet']")) {
+      continue;
+    }
+    const owner = link.closest("article[data-testid='tweet']");
+    if (owner && owner !== tweet) {
+      continue;
+    }
+    candidates.push(link.href || link.getAttribute("href"));
+  }
+  candidates.push(window.location.href);
+
+  const expectedHandle = authorHandle.replace(/^@/, "").toLowerCase();
+  for (const candidate of candidates) {
+    const parsed = parseStatusLink(candidate);
+    if (parsed && (!expectedHandle || parsed.authorHandle.toLowerCase() === expectedHandle)) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
 function extractTweetPayload(tweet) {
   const text = safeText(tweet.querySelector("div[data-testid='tweetText']"));
   if (!text) {
@@ -28,20 +114,26 @@ function extractTweetPayload(tweet) {
   const userNameRoot = tweet.querySelector("div[data-testid='User-Name']");
   const authorDisplayName = safeText(userNameRoot?.querySelector("a[role='link'] span"));
   const authorHandle = findHandle(userNameRoot);
-  const timeLink = tweet.querySelector("time")?.closest("a");
-  const postUrl = timeLink?.href || "";
-  const postIdMatch = postUrl.match(/status\/(\d+)/);
-  const postedAt = tweet.querySelector("time")?.getAttribute("datetime") || "";
+  const postLink = findCurrentPostLink(tweet, authorHandle);
+  const currentTime = [...tweet.querySelectorAll("time")].find((time) => {
+    if (time.closest("[data-testid='quoteTweet']")) {
+      return false;
+    }
+    const owner = time.closest("article[data-testid='tweet']");
+    return !owner || owner === tweet;
+  });
+  const postedAt = currentTime?.getAttribute("datetime") || "";
 
   return {
     source_type: "x_post",
     platform: "x",
     post_text: text,
-    post_url: postUrl || null,
-    post_id: postIdMatch?.[1] || null,
+    post_url: postLink?.url || null,
+    post_id: postLink?.postId || null,
     author_display_name: authorDisplayName || null,
     author_handle: authorHandle || null,
-    posted_at: postedAt || null
+    posted_at: postedAt || null,
+    context_posts: extractQuotedPosts(tweet)
   };
 }
 
