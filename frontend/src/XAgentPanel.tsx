@@ -495,7 +495,9 @@ function PlaybookDetailSection({ item, playbook }: { item: XAgentInvestmentLeadD
   const eventSummary = playbookEventSummary(item);
   const primary = playbook.primary_bet;
   const stages = playbook.staged_playbook.filter((row) => {
-    const samePrimary = Boolean(primary?.target) && row.targets.every((target) => samePlaybookTarget(target, primary.target, primary.ticker));
+    const samePrimary = primary?.target
+      ? row.targets.every((target) => samePlaybookTarget(target, primary.target, primary.ticker))
+      : false;
     const logic = row.logic.trim().toLocaleLowerCase();
     const repeatedLogic = [playbook.headline_call, primary?.asymmetry_pitch]
       .some((value) => Boolean(value?.trim()) && value!.trim().toLocaleLowerCase() === logic);
@@ -1422,8 +1424,8 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
                       <span className="playbookPreviewRow">
                         <strong className="playbookPreviewKey">主标的</strong>
                         <span className="playbookPreviewContent">
-                          <em className={`playbookInlineDir playbookInlineDir--${playbookDirectionTone(playbook.primary_bet.direction || '')}`}>
-                            {playbook.primary_bet.direction} {playbook.primary_bet.target}{playbook.primary_bet.ticker ? ` (${playbook.primary_bet.ticker})` : ''}
+                          <em className={`playbookInlineDir playbookInlineDir--${playbookDirectionTone(playbook.primary_bet?.direction || '')}`}>
+                            {playbook.primary_bet?.direction} {playbook.primary_bet?.target}{playbook.primary_bet?.ticker ? ` (${playbook.primary_bet.ticker})` : ''}
                           </em>
                         </span>
                       </span>

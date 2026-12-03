@@ -504,6 +504,7 @@ export type XAgentInvestmentLeadPlaybookSummary = {
   headline_call: string;
   primary_bet?: {
     target?: string;
+    ticker?: string;
     direction?: string;
     asymmetry_pitch?: string;
   };

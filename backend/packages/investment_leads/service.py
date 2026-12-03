@@ -2390,6 +2390,7 @@ class InvestmentLeadService:
                 "headline_call": raw_playbook.get("headline_call") or "",
                 "primary_bet": {
                     "target": primary.get("target") or "",
+                    "ticker": primary.get("ticker") or "",
                     "direction": primary.get("direction") or "",
                     "asymmetry_pitch": primary.get("asymmetry_pitch") or "",
                 } if isinstance(primary, dict) else None,
