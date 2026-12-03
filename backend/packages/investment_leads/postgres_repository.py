@@ -494,7 +494,7 @@ class InvestmentLeadPostgresRepository:
 
     def dashboard_rows(
         self, *, usage_date: datetime, derive_prompt_version: str,
-        playbook_prompt_version: str = "investment_leads_playbook_v1",
+        playbook_prompt_version: str = "investment_leads_playbook_v2",
     ) -> dict[str, Any]:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             account = connection.execute(
@@ -542,7 +542,7 @@ class InvestmentLeadPostgresRepository:
     def list_leads_rows(
         self, *, cutoff: datetime, query: str, account: str, unlocated_only: bool,
         impact: str, offset: int, limit: int, derive_prompt_version: str,
-        mode: str = "", playbook_prompt_version: str = "investment_leads_playbook_v1",
+        mode: str = "", playbook_prompt_version: str = "investment_leads_playbook_v2",
     ) -> tuple[int, list[dict[str, Any]]]:
         clauses = ["l.last_substantive_at>=%s", "EXISTS(SELECT 1 FROM investment_lead_revisions q "
                    "WHERE q.lead_id=l.id AND q.prompt_version IN ('investment_leads_derive_v4','investment_leads_derive_v5',%s,%s))"]
@@ -689,7 +689,7 @@ class InvestmentLeadPostgresRepository:
         self, *, job: dict[str, Any], leads: list[dict[str, Any]], related_events: list[dict[str, Any]],
         actual_model: str, fallback_reason: str | None, input_tokens: int, output_tokens: int,
         now: datetime, derive_prompt_version: str, identity_prompt_version: str, max_attempts: int,
-        playbook_prompt_version: str = "investment_leads_playbook_v1",
+        playbook_prompt_version: str = "investment_leads_playbook_v2",
     ) -> bool:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             with connection.transaction():

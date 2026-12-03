@@ -59,9 +59,16 @@ function badge(label, direction = "") {
 function assetSummary(card, item) {
   const assets = element("div", "assets");
   if (item.kind === "lead") {
-    for (const asset of item.assets || []) {
-      const name = asset.ticker || asset.name;
-      if (name) assets.append(badge(`${name} ${asset.direction || ""}`.trim(), asset.direction));
+    const isDeepPlaybook = item.playbook?.mode === "deep_playbook";
+    let shown = 0;
+    if (!isDeepPlaybook) {
+      for (const asset of item.assets || []) {
+        const name = asset.ticker || asset.name;
+        if (name && shown < 2) {
+          assets.append(badge(`${name} ${asset.direction || ""}`.trim(), asset.direction));
+          shown += 1;
+        }
+      }
     }
   } else {
     if (item.ticker) assets.append(badge(item.ticker));
@@ -73,34 +80,19 @@ function assetSummary(card, item) {
 }
 
 function leadDetails(details, item) {
-  section(details, "驱动逻辑（AI 推导）", item.logic);
-  section(details, "必要条件", item.conditions);
-  for (const asset of item.assets || []) {
-    const assessment = asset.assessment || {};
-    const grades = {high:"高", medium:"中", low:"低", unknown:"待判断"};
-    section(details, [asset.name, asset.ticker, asset.market, asset.direction, asset.driver_type === "theme" ? "题材驱动" : asset.driver_type === "operating" ? "经营驱动" : ""].filter(Boolean).join(" · "), [
-      asset.relation, asset.catalyst, assessment.impact || assessment.confidence ? `预期影响 ${grades[assessment.impact] || "待判断"} / 判断把握 ${grades[assessment.confidence] || "待判断"}` : "",
-      assessment.expectation_change, assessment.market_acceptance, assessment.key_uncertainty, assessment.reconsider_if
-    ].filter(Boolean));
-  }
   const playbook = item.playbook;
-  if (playbook?.mode === "deep_playbook") {
-    section(details, "深度剧本 · AI 假设", playbook.headline_call);
-    section(details, "主要交易假设", [playbook.primary_bet?.direction, playbook.primary_bet?.target, playbook.primary_bet?.asymmetry_pitch].filter(Boolean).join(" · "));
-    section(details, "动机推测", [playbook.hidden_motive?.most_lethal_hypothesis, playbook.hidden_motive?.why_not_normal].filter(Boolean));
-    section(details, "对手盘推演", [playbook.counterparty_simulation?.crowd_blindspot, playbook.counterparty_simulation?.market_maker_reaction, playbook.counterparty_simulation?.short_hunter_angle].filter(Boolean));
-    for (const stage of playbook.staged_playbook || []) {
-      section(details, [stage.stage, stage.direction, stage.current_status].filter(Boolean).join(" · "), [stage.targets?.join("、"), stage.opportunity, stage.logic].filter(Boolean));
-    }
-    section(details, "假设边界", playbook.assumption_boundary);
-    section(details, "风险与失效条件", [playbook.risk_and_invalidation?.trade_nature, ...(playbook.risk_and_invalidation?.confirming_signals || []), playbook.risk_and_invalidation?.thesis_stop_loss, playbook.risk_and_invalidation?.time_stop_loss].filter(Boolean));
-    section(details, "研究摘要", playbook.research_summary);
-    for (const citation of playbook.research_citations || []) {
-      const anchor = link(citation.title || "研究来源", citation.url);
-      if (anchor) details.append(anchor, element("br"));
+  const isDeepPlaybook = playbook?.mode === "deep_playbook";
+  if (!isDeepPlaybook) {
+    section(details, "驱动逻辑", item.logic);
+    section(details, "必要条件", item.conditions);
+    for (const asset of item.assets || []) {
+      const assessment = asset.assessment || {};
+      section(details, [asset.name, asset.ticker, asset.market, asset.direction].filter(Boolean).join(" · "), [
+        asset.relation, asset.catalyst, assessment.expectation_change
+      ].filter(Boolean));
     }
   }
-  for (const claim of item.sourceClaims || []) section(details, claim.kind === "post" ? "原帖主张" : "AI 推导", claim.text);
+  if (!isDeepPlaybook) for (const claim of item.sourceClaims || []) section(details, claim.kind === "post" ? "原帖主张" : "AI 推导", claim.text);
   const sources = element("section");
   sources.append(element("h3", "", "原始来源"));
   const cached = sourceCache.get(item.id);
@@ -109,11 +101,15 @@ function leadDetails(details, item) {
     retry.addEventListener("click", () => { sourceCache.delete(item.id); loadSources(item); });
     sources.append(retry);
   } else if (cached?.revision === item.revision && cached.sources) {
-    for (const source of cached.sources) {
+    for (const source of cached.sources.slice(0, 3)) {
       const block = element("div", "source");
       const label = [source.author ? `@${source.author}` : "原帖", timeLabel(source.postedAt)].filter(Boolean).join(" · ");
       block.append(link(label, source.url) || element("span", "muted", label));
-      if (source.text) block.append(element("p", "", source.text));
+      if (source.text) {
+        const original = element("details");
+        original.append(element("summary", "", "查看原帖内容"), element("p", "", source.text));
+        block.append(original);
+      }
       sources.append(block);
     }
     if (!cached.sources.length) sources.append(element("p", "muted", "暂无原帖链接"));
@@ -139,6 +135,8 @@ function callDetails(details, item) {
 }
 
 function card(item) {
+  const playbook = item.kind === "lead" && item.playbook?.mode === "deep_playbook" ? item.playbook : null;
+  const eventSummary = playbook?.event_summary?.trim() || item.sourceClaims?.find(claim => claim.kind === "post" && claim.text?.trim())?.text.trim() || "";
   const entry = element("article", `entry${item.unread ? " unread" : ""}`);
   entry.dataset.itemId = item.id;
   const meta = element("div", "meta");
@@ -148,12 +146,14 @@ function card(item) {
   if (tag) category.append(element("span", "tag", ` · ${tag}`));
   meta.append(category, element("time", "", timeLabel(item.occurredAt)));
   entry.append(meta, element("h2", "", item.title || "未命名标的"));
+  if (playbook && eventSummary && eventSummary !== item.title) entry.append(element("p", "event-summary", eventSummary));
   assetSummary(entry, item);
   if (item.kind === "lead") {
-    entry.append(element("p", "", item.playbook?.headline_call || item.logic || ""));
+    entry.append(element("p", "lead-call", playbook?.headline_call || item.logic || ""));
+    if (playbook?.primary_bet?.target) entry.append(element("div", "conditions", `${playbook.primary_bet.direction || "关注"} ${playbook.primary_bet.target}${playbook.primary_bet.ticker ? ` (${playbook.primary_bet.ticker})` : ""}`));
     const grades = {high:"高", medium:"中", low:"低", unknown:"待判断"};
     const judgments = [...new Set((item.assets || []).map(a => a.assessment).filter(Boolean).map(a => `影响${grades[a.impact] || "待判断"} · 把握${grades[a.confidence] || "待判断"}`))];
-    if (judgments.length || item.conditions) entry.append(element("div", "conditions", [...judgments, item.conditions].filter(Boolean).join("；")));
+    if (!playbook && (judgments.length || item.conditions)) entry.append(element("div", "conditions", [...judgments, item.conditions].filter(Boolean).join("；")));
   } else {
     if (item.directPromotion?.logic) entry.append(element("p", "", `作者观点 · ${item.directPromotion.logic}`));
     if (item.operationAdvice) {

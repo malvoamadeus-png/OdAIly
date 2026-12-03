@@ -467,6 +467,19 @@ function playbookTradeNature(value?: string): string {
   return value.split(/[|/、，,]+/)[0]?.trim() || value;
 }
 
+function samePlaybookTarget(target: string, name?: string, ticker?: string): boolean {
+  const values = [name, ticker].filter(Boolean).flatMap((value) => {
+    const label = value!.trim().toLocaleLowerCase();
+    const base = label.split('(', 1)[0].trim();
+    const code = label.match(/(?:^|:|\()\s*([a-z0-9.\-]+)\)?$/)?.[1];
+    return [label, base, code].filter(Boolean) as string[];
+  });
+  const label = target.trim().toLocaleLowerCase();
+  const base = label.split('(', 1)[0].trim();
+  const code = label.match(/(?:^|:|\()\s*([a-z0-9.\-]+)\)?$/)?.[1];
+  return values.includes(label) || values.includes(base) || Boolean(code && values.includes(code));
+}
+
 function playbookEventSummary(item: {
   playbook?: { event_summary?: string } | null;
   sourceClaims?: XAgentInvestmentLeadDetail['sourceClaims'];
@@ -481,6 +494,13 @@ function PlaybookDetailSection({ item, playbook }: { item: XAgentInvestmentLeadD
   const triggerLabel = playbook.trigger_type === 'anomaly_behavior' ? '反常博弈' : '多阶段催化';
   const eventSummary = playbookEventSummary(item);
   const primary = playbook.primary_bet;
+  const stages = playbook.staged_playbook.filter((row) => {
+    const samePrimary = Boolean(primary?.target) && row.targets.every((target) => samePlaybookTarget(target, primary.target, primary.ticker));
+    const logic = row.logic.trim().toLocaleLowerCase();
+    const repeatedLogic = [playbook.headline_call, primary?.asymmetry_pitch]
+      .some((value) => Boolean(value?.trim()) && value!.trim().toLocaleLowerCase() === logic);
+    return !(samePrimary && repeatedLogic);
+  });
   const motive = playbook.hidden_motive;
   const cp = playbook.counterparty_simulation;
   const risk = playbook.risk_and_invalidation;
@@ -533,7 +553,7 @@ function PlaybookDetailSection({ item, playbook }: { item: XAgentInvestmentLeadD
         </div>
       </section>
 
-      {playbook.staged_playbook.length > 0 && (
+      {stages.length > 0 && (
         <section className="playbookSection">
           <div className="playbookSectionHead">
             <h3>分阶段传导剧本</h3>
@@ -550,7 +570,7 @@ function PlaybookDetailSection({ item, playbook }: { item: XAgentInvestmentLeadD
                 </tr>
               </thead>
               <tbody>
-                {playbook.staged_playbook.map((row, index) => (
+                {stages.map((row, index) => (
                   <tr key={`${row.stage}:${index}`}>
                     <td className="playbookTableStage">
                       <strong>{row.stage}</strong>
@@ -559,7 +579,8 @@ function PlaybookDetailSection({ item, playbook }: { item: XAgentInvestmentLeadD
                     <td className="playbookTableTargets">
                       <span className={`playbookDir playbookDir--${playbookDirectionTone(row.direction)}`}>{row.direction}</span>
                       <div className="playbookTargetList">
-                        {row.targets.map((target) => <span className="playbookTargetChip" key={target}>{target}</span>)}
+                        {row.targets.filter((target) => !samePlaybookTarget(target, primary?.target, primary?.ticker)).map((target) => <span className="playbookTargetChip" key={target}>{target}</span>)}
+                        {row.targets.every((target) => samePlaybookTarget(target, primary?.target, primary?.ticker)) && <span className="playbookTargetChip">主标的确认</span>}
                       </div>
                     </td>
                     <td className="playbookTableStatus">
@@ -1377,7 +1398,6 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
             const selected = investmentSelectedId === item.id;
             const playbook = item.playbook?.mode === 'deep_playbook' ? item.playbook : null;
             const eventSummary = playbook ? playbookEventSummary(item) : '';
-            const tradeNature = playbook ? playbookTradeNature(playbook.risk_and_invalidation?.trade_nature) : '';
             return <article className={`${selected ? 'xAgentInvestmentCard active' : 'xAgentInvestmentCard'}${playbook ? ' xAgentInvestmentCard--playbook' : ''}`} key={item.id}>
               <button className="xAgentInvestmentCardButton" type="button" aria-expanded={selected} onClick={() => setInvestmentSelectedId((current) => current === item.id ? null : item.id)}>
                 {playbook ? (
@@ -1387,8 +1407,6 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
                         <span className={`playbookBadge playbookBadge--${playbook.trigger_type === 'anomaly_behavior' ? 'anomaly' : 'catalyst'}`}>
                           深度剧本 · {playbook.trigger_type === 'anomaly_behavior' ? '反常博弈' : '多阶段催化'}
                         </span>
-                        <span className="playbookMetaTag">高思考 · 公开检索</span>
-                        {tradeNature && <span className="playbookMetaTag">{tradeNature}</span>}
                       </span>
                       <time>{formatTime(item.lastSubstantiveAt)}</time>
                     </span>
@@ -1400,43 +1418,16 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
                       </span>
                     </span>
                     <span className="playbookHeadline">{playbook.headline_call}</span>
-                    <span className="playbookPreviewBox">
-                      {(playbook.primary_bet?.target || playbook.hidden_motive?.most_lethal_hypothesis) && (
-                        <span className="playbookPreviewRow">
-                          <strong className="playbookPreviewKey">核心逻辑</strong>
-                          <span className="playbookPreviewContent">
-                            {playbook.primary_bet?.target && (
-                              <em className={`playbookInlineDir playbookInlineDir--${playbookDirectionTone(playbook.primary_bet.direction || '')}`}>
-                                {playbook.primary_bet.direction} {playbook.primary_bet.target}
-                              </em>
-                            )}
-                            <span>{playbook.hidden_motive?.most_lethal_hypothesis || playbook.primary_bet?.asymmetry_pitch}</span>
-                          </span>
+                    {playbook.primary_bet?.target && <span className="playbookPreviewBox">
+                      <span className="playbookPreviewRow">
+                        <strong className="playbookPreviewKey">主标的</strong>
+                        <span className="playbookPreviewContent">
+                          <em className={`playbookInlineDir playbookInlineDir--${playbookDirectionTone(playbook.primary_bet.direction || '')}`}>
+                            {playbook.primary_bet.direction} {playbook.primary_bet.target}{playbook.primary_bet.ticker ? ` (${playbook.primary_bet.ticker})` : ''}
+                          </em>
                         </span>
-                      )}
-                      {playbook.counterparty_simulation?.market_maker_reaction && (
-                        <span className="playbookPreviewRow">
-                          <strong className="playbookPreviewKey">对手盘抢跑</strong>
-                          <span>{playbook.counterparty_simulation.market_maker_reaction}</span>
-                        </span>
-                      )}
-                      {playbook.risk_and_invalidation?.time_stop_loss && (
-                        <span className="playbookPreviewRow playbookPreviewRow--stop">
-                          <strong className="playbookPreviewKey">时间止损</strong>
-                          <span>{playbook.risk_and_invalidation.time_stop_loss}</span>
-                        </span>
-                      )}
-                    </span>
-                    <span className="playbookStageStrip">
-                      {playbook.staged_playbook.map((stage, index) => (
-                        <span className={`playbookStagePill playbookStagePill--${playbookDirectionTone(stage.direction)}`} key={`${stage.stage}:${index}`}>
-                          <span className="playbookStageCode">{playbookStageShort(stage.stage)}</span>
-                          <strong>{stage.targets.slice(0, 2).join(' / ')}</strong>
-                          <span className={`playbookDir playbookDir--${playbookDirectionTone(stage.direction)}`}>{stage.direction}</span>
-                          <span className={`playbookStatus playbookStatus--${playbookStatusTone(stage.current_status)}`}>{stage.current_status}</span>
-                        </span>
-                      ))}
-                    </span>
+                      </span>
+                    </span>}
                   </>
                 ) : (
                   <>

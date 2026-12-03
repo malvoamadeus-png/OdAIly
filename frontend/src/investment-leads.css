@@ -150,6 +150,10 @@
 
 .playbookFactText {
   color: #465863;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .playbookSection--fact {
@@ -173,6 +177,10 @@
 
 .playbookHeadline {
   display: block;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   color: #19262e;
   font-size: 15px;
   font-weight: 700;

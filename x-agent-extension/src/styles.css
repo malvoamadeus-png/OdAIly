@@ -218,6 +218,18 @@ a:hover {
   margin:5px 0;
   white-space:pre-wrap;
 }
+.entry .event-summary {
+  display:-webkit-box;
+  overflow:hidden;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:2;
+}
+.entry .lead-call {
+  display:-webkit-box;
+  overflow:hidden;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:3;
+}
 .muted,.conditions {
   color:var(--muted);
   font-size:11px;

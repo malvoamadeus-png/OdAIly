@@ -26,6 +26,7 @@ class FeedStore:
     def initialize(self) -> None:
         sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         lead_v6_sql = Path(__file__).with_name("lead_v6.sql").read_text(encoding="utf-8")
+        playbook_v2_sql = Path(__file__).with_name("playbook-v2.sql").read_text(encoding="utf-8")
         with connect_postgres(schema=SCHEMA, application_name=APP_NAME) as connection:
             apply_schema_migrations(
                 connection, schema=SCHEMA, migrations=(
@@ -33,6 +34,8 @@ class FeedStore:
                                       lambda conn: conn.execute(sql)),
                     PostgresMigration(2, "investment_lead_derive_v6", sha256(lead_v6_sql.encode()).hexdigest(),
                                       lambda conn: conn.execute(lead_v6_sql)),
+                    PostgresMigration(3, "x_agent_feed_playbook_v2", sha256(playbook_v2_sql.encode()).hexdigest(),
+                                      lambda conn: conn.execute(playbook_v2_sql)),
                 ),
             )
             # Idempotent after an interruption between migration and initial history import.
