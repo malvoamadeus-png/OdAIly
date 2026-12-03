@@ -1394,14 +1394,20 @@ class EditorPluginNewsGenService:
             route = self._resolve_generation_route(request)
             task = self._build_task_record(request, route=route)
             prompt = self._get_prompt(PLUGIN_PROMPT_KEY_BY_ROUTE[route])
-            writer_prompt = build_writer_prompt(task=task, prompt=prompt)
+            writer_prompt = build_writer_prompt(
+                task=task,
+                prompt=prompt,
+                context_chain_oldest_first=route != "external_media",
+            )
             if route != "external_media" and task.metadata.get("context_chain"):
                 writer_prompt += (
                     "\n\n【插件快讯的前情要求】\n"
-                    "已自动带入这条 X 帖文的引用或回复前序内容。只要前序内容解释了当前帖回应的问题、对象、判断或结论，"
-                    "标题或正文就必须简要交代这段前情，不能只把当前短句改写一遍。先准确概括最相关的前序观点，再写当前作者的回应；"
-                    "分别归属每句话的作者，明确区分被引用者与当前发帖者，不得把前序观点写成当前作者所说。"
-                    "只使用带入的原文能支持的信息，不补写推测。\n"
+                    "已自动带入当前帖的完整引用/回复前序链，列表已按时间从最早背景到最近回复排列。必须检查整条链，不能只摘最后一条前序帖。"
+                    "先找出发起这场讨论、提出核心问题或风险的原帖，再找出直接解释当前回应的关键回复，"
+                    "筛掉与当前帖无关的支线，按‘讨论起因/关键背景 -> 直接回应 -> 当前帖’组织快讯。"
+                    "只要较早的原帖能解释当前短回应，即使作者不同，也必须在标题或正文中简要交代；当前帖仍是新闻主句。"
+                    "每项观点都要归属实际作者，明确区分原帖作者、回复者与当前发帖者，不得把前序观点写成当前作者所说。"
+                    "只使用链中原文能支持的信息，不补写推测；前序链不完整时不得声称已经还原全部讨论。\n"
                 )
             raw_output = self._build_writer_ai_client(model=writer_model).generate_text(
                 model=writer_model,

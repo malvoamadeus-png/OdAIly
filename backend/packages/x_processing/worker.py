@@ -2100,6 +2100,7 @@ def build_writer_prompt(
     task: TaskRecord,
     prompt: PromptTemplateVersion,
     structured_output: bool = False,
+    context_chain_oldest_first: bool = False,
 ) -> str:
     prompt = effective_writer_prompt(task, prompt)
     if task.source == HYPERLIQUID_SOURCE:
@@ -2232,12 +2233,15 @@ def build_writer_prompt(
     )
     context_chain = task.metadata.get("context_chain") if task.source == "x" else None
     if isinstance(context_chain, list) and context_chain:
+        ordered_context_chain = (
+            list(reversed(context_chain)) if context_chain_oldest_first else context_chain
+        )
         prompt_content = writer_prompt_content
         if is_x_article_content_format(task.metadata) and X_ARTICLE_RULE_MARKER not in prompt_content:
             prompt_content = f"{prompt_content}\n\n{X_ARTICLE_WRITER_RULES}"
         context = f"{X_ARTICLE_WRITER_CONTEXT}\n" if is_x_article_content_format(task.metadata) else ""
         context_lines = []
-        for index, item in enumerate(context_chain, start=1):
+        for index, item in enumerate(ordered_context_chain, start=1):
             if not isinstance(item, dict) or not str(item.get("text") or "").strip():
                 continue
             context_lines.append(
@@ -2258,7 +2262,7 @@ def build_writer_prompt(
                 f"{context}"
                 "【本次播报（最新帖）】\n"
                 f"发布人：{author}\n来源链接：{task.source_url or ''}\n原文内容：{task.content}\n\n"
-                "【引用/回复前序链背景（由近到远）】\n"
+                f"【引用/回复前序链背景（{'由远到近' if context_chain_oldest_first else '由近到远'}）】\n"
                 f"{context_text}\n\n"
                 f"{output_instruction}"
             )
