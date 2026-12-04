@@ -718,7 +718,7 @@ def test_us_digest_titles_round_to_integer_and_body_includes_all_members() -> No
     assert content.count("现报") == len(members)
     assert all(name in content for name in ("CYPH", "USAR", "CRML", "AMD", "MU", "苹果"))
     lines = content.splitlines()
-    assert lines[0] == "Odaily星球日报讯 据 MSX.COM 数据，多只美股 24 小时普跌。"
+    assert lines[0] == "Odaily星球日报讯 据 MSX.COM 数据，多只美股近 24 小时普跌。"
     assert len(lines) == 1 + len(members)
     assert all(line.endswith("；") for line in lines[1:-1])
     assert lines[-1].endswith("。")

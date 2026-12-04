@@ -59,6 +59,7 @@ def render_digest(
     stats = breadth.get(common, {}) if common else {}
     broad = stats.get("broad", False)
     if market == "us":
+        lead_window_label = f"近{window_label}" if common == "24h" else window_label
         title_members = members[:2]
         title_changes = "、".join(
             f"{member.instrument.asset_name}{verb}{percent_integer_text(member.change_pct)}%"
@@ -67,10 +68,10 @@ def render_digest(
         title = f"多只美股{verb}，{title_changes}"
         if broad:
             trend = "普涨" if direction == "up" else "普跌"
-            lead = f"多只美股{window_label}{trend}"
+            lead = f"多只美股{lead_window_label}{trend}"
         else:
             trend = "上涨" if direction == "up" else "下跌"
-            lead = f"多只美股{window_label}{trend}"
+            lead = f"多只美股{lead_window_label}{trend}"
     else:
         market_name = MARKET_LABELS[market] + "相关合约"
         if broad:
