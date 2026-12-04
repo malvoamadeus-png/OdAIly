@@ -198,7 +198,7 @@ def _brief_prefix(kind: BriefKind) -> str:
 
 def _title_for_stock_moves(kind: BriefKind, moves: list[tuple[MarketQuote, float]], trend: str) -> str:
     quote, value = _sorted_moves_for_trend(moves, trend=trend)[0]
-    action = "涨超" if value >= 0 else "跌超"
+    action = "涨" if value >= 0 else "跌"
     return f"{_brief_prefix(kind)}AI概念股{trend}，{_display_name(quote)}{action}{_format_percent(value)}"
 
 
