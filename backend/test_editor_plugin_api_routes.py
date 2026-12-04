@@ -24,7 +24,8 @@ from packages.x_processing.models import PromptTemplateVersion, TaskRecord
 from packages.x_capture.client import FXTwitterClient
 
 
-def test_manual_text_rejection_is_persisted_even_when_case_cannot_be_linked():
+@pytest.mark.parametrize("feed_item_id", ["auditor:41", "fact_auditor:41"])
+def test_manual_reviewer_rejection_is_persisted_even_when_case_cannot_be_linked(feed_item_id):
     class LocalStore:
         def __init__(self):
             self.recorded = None
@@ -44,9 +45,9 @@ def test_manual_text_rejection_is_persisted_even_when_case_cannot_be_linked():
     service.ai_text_self_upgrade_repository = object()
     actor = AuthenticatedEditor("operator", "operator@example.com", "operator")
     result = service.submit_feedback(actor, {
-        "p_feed_item_id": "auditor:41", "p_feed_kind": "auditor_alert", "p_feedback": "reject",
+        "p_feed_item_id": feed_item_id, "p_feed_kind": "auditor_alert", "p_feedback": "reject",
     })
-    assert local_store.recorded["feed_item_id"] == "auditor:41"
+    assert local_store.recorded["feed_item_id"] == feed_item_id
     assert result["feedback_id"] == 9
     assert result["queued"] is True
     assert result["queue_id"] == "manual-rejection-feedback:9"

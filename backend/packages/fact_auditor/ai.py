@@ -14,6 +14,7 @@ from .settings import FactAuditorSettings
 class FactReviewAI:
     def __init__(self, settings: FactAuditorSettings) -> None:
         self.settings = settings
+        self.reasoning_effort = settings.reasoning_effort
         if not settings.api_key:
             raise ValueError("Missing fact auditor model credentials")
         self.text_client = OpenAIResponsesClient(
@@ -23,8 +24,11 @@ class FactReviewAI:
 
     def review(self, prompt: str) -> dict[str, Any]:
         started = time.perf_counter()
-        raw = self.text_client.generate_text(model=self.settings.model, prompt=prompt, reasoning_effort="medium")
+        raw = self.text_client.generate_text(
+            model=self.settings.model, prompt=prompt, reasoning_effort=self.reasoning_effort
+        )
         return {"result": parse_object(raw), "raw_output": raw, "model": self.settings.model,
+                "reasoning_effort": self.reasoning_effort,
                 "duration_ms": round((time.perf_counter() - started) * 1000)}
 
     def search(self, prompt: str) -> dict[str, Any]:
@@ -33,7 +37,8 @@ class FactReviewAI:
         url = base if base.endswith("/responses") else base + "/responses"
         response = requests.post(url, headers={"Authorization": "Bearer " + (self.settings.search_api_key or self.settings.api_key)},
             json={"model": self.settings.model, "input": prompt, "tools": [{"type": "web_search"}],
-                  "tool_choice": "required", "include": ["web_search_call.action.sources"], "reasoning": {"effort": "medium"}},
+                  "tool_choice": "required", "include": ["web_search_call.action.sources"],
+                  "reasoning": {"effort": self.reasoning_effort}},
             timeout=self.settings.request_timeout)
         response.raise_for_status()
         payload = parse_openai_response_payload(response)
@@ -51,5 +56,6 @@ class FactReviewAI:
                         sources.add(annotation["url"])
         raw = extract_response_text(payload)
         return {"result": parse_object(raw), "raw_output": raw, "model": payload.get("model") or self.settings.model,
+                "reasoning_effort": self.reasoning_effort,
                 "duration_ms": round((time.perf_counter() - started) * 1000), "usage": payload.get("usage", {}),
                 "tool_calls": calls, "sources": sorted(sources)}

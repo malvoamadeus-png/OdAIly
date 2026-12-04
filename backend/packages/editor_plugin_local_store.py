@@ -70,9 +70,23 @@ class PendingPluginFeedback:
 @dataclass(frozen=True, slots=True)
 class PendingManualRejection:
     id: int
-    auditor_check_id: int
+    source_type: str
+    review_id: int
     actor_email: str
     status: str
+
+    @property
+    def auditor_check_id(self) -> int:
+        return self.review_id if self.source_type == "text_auditor" else 0
+
+
+def parse_manual_rejection_feed_item_id(feed_item_id: str) -> tuple[str, int] | None:
+    prefix, separator, raw_id = feed_item_id.strip().partition(":")
+    source_type = {"auditor": "text_auditor", "fact_auditor": "fact_auditor"}.get(prefix)
+    if not separator or source_type is None or not raw_id.isdigit():
+        return None
+    review_id = int(raw_id)
+    return (source_type, review_id) if review_id > 0 else None
 
 
 class LocalEditorPluginStore:
@@ -196,7 +210,8 @@ class LocalEditorPluginStore:
                 """UPDATE editor_plugin_local_feedbacks SET manual_rejection_status='pending',
                    manual_rejection_next_attempt_at=created_at
                    WHERE manual_rejection_status='not_applicable' AND feed_kind='auditor_alert'
-                     AND feedback='reject' AND feed_item_id GLOB 'auditor:[0-9]*'"""
+                     AND feedback='reject' AND (feed_item_id GLOB 'auditor:[0-9]*'
+                         OR feed_item_id GLOB 'fact_auditor:[0-9]*')"""
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_editor_plugin_local_manual_rejections "
@@ -556,12 +571,9 @@ class LocalEditorPluginStore:
         if clean_feedback not in {"accept", "reject"}:
             raise ValueError("editor_plugin_invalid_feedback")
         manual_rejection_status = "not_applicable"
-        if clean_feed_kind == "auditor_alert" and clean_feedback == "reject" and clean_feed_item_id.startswith("auditor:"):
-            try:
-                if int(clean_feed_item_id.split(":", 1)[1]) > 0:
-                    manual_rejection_status = "pending"
-            except ValueError:
-                pass
+        if (clean_feed_kind == "auditor_alert" and clean_feedback == "reject"
+                and parse_manual_rejection_feed_item_id(clean_feed_item_id)):
+            manual_rejection_status = "pending"
         now = encode_dt()
         with self._connect() as conn:
             cursor = conn.execute(
@@ -606,11 +618,14 @@ class LocalEditorPluginStore:
             ).fetchall()
         result = []
         for row in rows:
-            try:
-                audit_id = int(str(row["feed_item_id"]).split(":", 1)[1])
-            except (IndexError, ValueError):
+            identity = parse_manual_rejection_feed_item_id(str(row["feed_item_id"]))
+            if identity is None:
                 continue
-            result.append(PendingManualRejection(int(row["id"]), audit_id, str(row["actor_email"]), str(row["manual_rejection_status"])))
+            source_type, review_id = identity
+            result.append(PendingManualRejection(
+                int(row["id"]), source_type, review_id,
+                str(row["actor_email"]), str(row["manual_rejection_status"]),
+            ))
         return result
 
     def mark_manual_rejection_queued(self, feedback_id: int) -> None:

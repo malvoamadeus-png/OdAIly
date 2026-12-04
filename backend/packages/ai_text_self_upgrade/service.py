@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,67 @@ def _fact_review_brief(value: Any) -> dict[str, Any]:
     }
 
 
+def build_fact_manual_rejection_case(
+    row: dict[str, Any],
+    writer_task: dict[str, Any] | None,
+    *,
+    actor: str,
+    authoring_path: str,
+) -> dict[str, Any]:
+    title = str(row.get("title") or "")
+    content = str(row.get("content") or "")
+    source_item_id = str(row.get("source_item_id") or f"fact-check:{row['id']}")
+    content_digest = calculate_content_hash(title, content)
+    reviewer_hash = str(row.get("content_hash") or content_digest)
+    writer_task = writer_task or {}
+    rejection = {
+        "actor": actor[:200],
+        "rejected_at": datetime.now(UTC).isoformat(),
+        "authoring_path": authoring_path,
+        "writer1_snapshot": "unavailable" if not writer_task else "available",
+        **({"authoring_basis": "writer1_snapshot_unavailable"} if not writer_task and authoring_path == "unknown_publication" else {}),
+    }
+    audit_result = {
+        "summary": str(row.get("summary") or ""),
+        "reason": str(row.get("reason") or ""),
+        "manual_rejection": rejection,
+    }
+    return {
+        "case_key": case_key("fact_auditor", source_item_id, reviewer_hash),
+        "source_type": "fact_auditor",
+        "auditor_check_id": 0,
+        "fact_check_id": int(row["id"]),
+        "fact_policy_version": row.get("policy_version"),
+        "fact_model": row.get("model"),
+        "fact_status": row.get("status"),
+        "fact_reason": row.get("reason") or "",
+        "fact_summary": row.get("summary") or "",
+        "fact_result": _fact_review_brief(_decode(row.get("result_json"), {})),
+        "fact_original_text": row.get("original_text") or "",
+        "fact_original_url": row.get("original_url") or "",
+        "fact_completed_at": row.get("fact_completed_at"),
+        "source_item_id": source_item_id,
+        "content_hash": reviewer_hash,
+        "audit_prompt_version": None,
+        "audit_model": row.get("model"),
+        "audited_title": title,
+        "audited_content": content,
+        "audit_result": audit_result,
+        "published_at": row.get("published_at"),
+        "source_url": writer_task.get("source_url") or row.get("original_url") or row.get("source_url"),
+        "source_title": writer_task.get("source_title") or "",
+        "source_content": writer_task.get("source_content") or "",
+        "task_id": int(writer_task["task_id"]) if writer_task.get("task_id") is not None else None,
+        "writer_model": writer_task.get("writer_model"),
+        "prompt_template_key": writer_task.get("prompt_template_key"),
+        "prompt_version_id": writer_task.get("prompt_version_id"),
+        "draft_title": writer_task.get("draft_title"),
+        "draft_content": writer_task.get("draft_content"),
+        "final_title": writer_task.get("final_title") or title,
+        "final_content": writer_task.get("final_content") or content,
+    }
+
+
 def _published_body_signature(value: str) -> str:
     body = normalize_multiline_text(value).strip()
     if body.startswith(ODAILY_PREFIX):
@@ -148,6 +210,27 @@ class AITextSelfUpgradeService:
 
     def fail_run(self, run_key: str, error: str) -> None:
         self.repository.finish_run(run_key, status="failed", error=error)
+
+    def analyze_pending_manual_rejections(self, *, limit: int = 10) -> dict[str, int]:
+        case_keys = self.repository.pending_manual_rejection_case_keys(limit=limit)
+        completed = failed = 0
+        for key in case_keys:
+            case = self.repository.claim_next(included_case_keys={key})
+            if case is None:
+                continue
+            try:
+                result = self._analyze(case)
+                self.repository.complete_analysis(
+                    key,
+                    model=self.model,
+                    prompt_version=PROMPT_VERSION,
+                    result=result,
+                )
+                completed += 1
+            except Exception as exc:
+                self.repository.fail_analysis(key, error=f"{type(exc).__name__}: {exc}")
+                failed += 1
+        return {"analysis_completed": completed, "analysis_failed": failed}
 
     def _discover_cases(self, *, since: str | None = None, until: str | None = None) -> tuple[list[dict[str, Any]], int]:
         unlinked = 0
@@ -379,10 +462,11 @@ class AITextSelfUpgradeService:
         return list(cases.values()), unlinked
 
     def _analyze(self, case: dict[str, Any]) -> dict[str, Any]:
+        reasoning_effort = "high" if case.get("source_type") == "fact_auditor" else "medium"
         raw = self.ai_client.generate_text(
             model=self.model,
             prompt=build_prompt(case),
             text_format=OUTPUT_SCHEMA,
-            reasoning_effort="medium",
+            reasoning_effort=reasoning_effort,
         )
         return parse_output(raw, case)

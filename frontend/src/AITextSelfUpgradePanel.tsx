@@ -135,7 +135,7 @@ export default function AITextSelfUpgradePanel({ refreshToken = 0 }: { refreshTo
                 <span>#{item.id} · {item.analysis_status === 'completed' ? verdictLabel(item) : analysisLabel(item.analysis_status)}</span>
                 <time>{formatDate(item.published_at || item.created_at)}</time>
               </span>
-              <span className="aiTextUpgradeSummary">{item.audit_result.summary || '文本审查者标记待复核问题'}</span>
+              <span className="aiTextUpgradeSummary">{item.audit_result.summary || `${REVIEWER_LABELS[item.source_type]}标记待复核问题`}</span>
             </button>
           ))}
           {!loading && !page?.items.length && <div className="aiTextUpgradeEmpty">当前筛选没有案例。</div>}
@@ -270,6 +270,7 @@ function effectiveAuthoringPath(item: AITextSelfUpgradeListItem): string | undef
   const rejection = item.audit_result.manual_rejection;
   if (rejection?.authoring_path === 'unknown_publication'
       && rejection.writer1_snapshot === 'unavailable'
+      && rejection.authoring_basis !== 'writer1_snapshot_unavailable'
       && rejection.authoring_basis !== 'explicit_non_manual_metadata'
       && rejection.authoring_basis !== 'ambiguous_writer1_mapping') {
     return 'manual_publication';

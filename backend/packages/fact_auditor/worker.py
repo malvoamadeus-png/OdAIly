@@ -64,7 +64,8 @@ class FactAuditorWorker:
                 result = {"status": "exempt", "reason": reason, "summary": reason, "exclusion_rules": matched, "stages": {}}
             else:
                 result = self.engine.review(title=task["title"] or "", content=task["content"],
-                    original_loader=lambda: resolve_original(self.repository.path, task, linked))
+                    original_loader=lambda: resolve_original(self.repository.path, task, linked),
+                    source_item_id=str(task["source_item_id"]))
         except Exception as exc:
             result = {"status": "failed", "reason": "", "summary": "事实审查执行失败", "error": str(exc)[:1000], "stages": {}}
         saved = self.repository.save(task, result, worker_id=self.worker_id)

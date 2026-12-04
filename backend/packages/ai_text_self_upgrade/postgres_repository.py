@@ -53,6 +53,14 @@ CREATE INDEX IF NOT EXISTS idx_ai_text_upgrade_manual_rejections_due
 MANUAL_REJECTIONS_CHECKSUM = hashlib.sha256(MANUAL_REJECTIONS_SQL.encode()).hexdigest()
 NULLABLE_TASK_ID_SQL = "ALTER TABLE ai_text_self_upgrade_items ALTER COLUMN task_id DROP NOT NULL"
 NULLABLE_TASK_ID_CHECKSUM = hashlib.sha256(NULLABLE_TASK_ID_SQL.encode()).hexdigest()
+GENERALIZED_MANUAL_REJECTIONS_SQL = """
+ALTER TABLE ai_text_self_upgrade_manual_rejections ADD COLUMN IF NOT EXISTS source_type text NOT NULL DEFAULT 'text_auditor';
+ALTER TABLE ai_text_self_upgrade_manual_rejections ADD COLUMN IF NOT EXISTS review_id bigint;
+UPDATE ai_text_self_upgrade_manual_rejections SET review_id=auditor_check_id WHERE review_id IS NULL;
+ALTER TABLE ai_text_self_upgrade_manual_rejections ALTER COLUMN auditor_check_id DROP NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_text_upgrade_manual_rejection_identity ON ai_text_self_upgrade_manual_rejections(source_type,review_id)
+"""
+GENERALIZED_MANUAL_REJECTIONS_CHECKSUM = hashlib.sha256(GENERALIZED_MANUAL_REJECTIONS_SQL.encode()).hexdigest()
 
 
 def _now() -> str:
@@ -107,6 +115,7 @@ class PostgresAITextSelfUpgradeRepository:
                 PostgresMigration(2, "AI text self-upgrade deletion tombstones", DELETED_CASES_CHECKSUM, lambda connection: connection.execute(DELETED_CASES_SQL)),
                 PostgresMigration(3, "AI text self-upgrade manual rejection queue", MANUAL_REJECTIONS_CHECKSUM, lambda connection: [connection.execute(statement) for statement in MANUAL_REJECTIONS_SQL.split(";") if statement.strip()]),
                 PostgresMigration(4, "AI text self-upgrade independent manual snapshots", NULLABLE_TASK_ID_CHECKSUM, lambda connection: connection.execute(NULLABLE_TASK_ID_SQL)),
+                PostgresMigration(5, "Generalized Faust manual rejection queue", GENERALIZED_MANUAL_REJECTIONS_CHECKSUM, lambda connection: [connection.execute(statement) for statement in GENERALIZED_MANUAL_REJECTIONS_SQL.split(";") if statement.strip()]),
             ))
 
     def initialize(self, *, recover_inflight: bool = True) -> None:
@@ -152,24 +161,26 @@ class PostgresAITextSelfUpgradeRepository:
                     return False
                 return bool(conn.execute(f"INSERT INTO ai_text_self_upgrade_items({columns}) VALUES({','.join(['%s']*len(values))}) ON CONFLICT(case_key) DO NOTHING", values).rowcount)
 
-    def queue_manual_rejection(self, auditor_check_id: int, *, actor: str) -> str | None:
-        """Persist a manual rejection for background exact-link resolution."""
+    def queue_manual_rejection(self, review_id: int, *, actor: str, source_type: str = "text_auditor") -> str | None:
+        if source_type not in {"text_auditor", "fact_auditor"} or review_id <= 0:
+            raise ValueError("invalid manual rejection identity")
         with self.connect() as conn:
             conn.execute(
-                """INSERT INTO ai_text_self_upgrade_manual_rejections(auditor_check_id,actor)
-                   VALUES(%s,%s) ON CONFLICT(auditor_check_id) DO UPDATE SET actor=excluded.actor,
+                """INSERT INTO ai_text_self_upgrade_manual_rejections(source_type,review_id,auditor_check_id,actor)
+                   VALUES(%s,%s,%s,%s) ON CONFLICT(source_type,review_id) DO UPDATE SET actor=excluded.actor,
                    status=CASE WHEN ai_text_self_upgrade_manual_rejections.status IN ('completed','deleted')
                                THEN ai_text_self_upgrade_manual_rejections.status ELSE 'pending' END,
                    next_attempt_at=CASE WHEN ai_text_self_upgrade_manual_rejections.status IN ('completed','deleted')
                                         THEN ai_text_self_upgrade_manual_rejections.next_attempt_at ELSE clock_timestamp() END,
                    updated_at=clock_timestamp()""",
-                (auditor_check_id, actor[:200]),
+                (source_type, review_id, review_id if source_type == "text_auditor" else None, actor[:200]),
             )
-        return f"manual-rejection:{auditor_check_id}"
+        prefix = "manual-rejection" if source_type == "text_auditor" else f"manual-rejection:{source_type}"
+        return f"{prefix}:{review_id}"
 
-    def manual_rejection_status(self, auditor_check_id: int) -> str | None:
+    def manual_rejection_status(self, review_id: int, *, source_type: str = "text_auditor") -> str | None:
         with self.connect() as conn:
-            row = conn.execute("SELECT status FROM ai_text_self_upgrade_manual_rejections WHERE auditor_check_id=%s", (auditor_check_id,)).fetchone()
+            row = conn.execute("SELECT status FROM ai_text_self_upgrade_manual_rejections WHERE source_type=%s AND review_id=%s", (source_type, review_id)).fetchone()
             return str(row["status"]) if row else None
 
     def process_manual_rejection_queue(self, *, limit: int = 10) -> dict[str, int]:
@@ -186,9 +197,11 @@ class PostgresAITextSelfUpgradeRepository:
         for row in rows:
             result["processed"] += 1
             try:
-                case_key = self._create_manual_rejection_case(int(row["auditor_check_id"]), actor=str(row["actor"]))
+                case_key = self._create_manual_rejection_case(
+                    int(row["review_id"]), actor=str(row["actor"]), source_type=str(row["source_type"])
+                )
                 if case_key is None:
-                    status, error = "pending", "精确发布关联尚未就绪"
+                    status, error = "pending", "审核记录快照暂不可用"
                     result["retrying"] += 1
                 elif case_key == "__deleted__":
                     status, error = "deleted", None
@@ -214,8 +227,26 @@ class PostgresAITextSelfUpgradeRepository:
                     )
         return result
 
-    def _create_manual_rejection_case(self, auditor_check_id: int, *, actor: str) -> str | None:
-        """Snapshot a rejection only when its published ID maps to one exact Writer1 version."""
+    def pending_manual_rejection_case_keys(self, *, limit: int = 10) -> list[str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """SELECT q.case_key FROM ai_text_self_upgrade_manual_rejections q
+                   JOIN ai_text_self_upgrade_items i ON i.case_key=q.case_key
+                   WHERE q.status='completed' AND i.analysis_status='pending'
+                   ORDER BY q.updated_at,q.id LIMIT %s""",
+                (max(1, min(int(limit), 100)),),
+            ).fetchall()
+        return [str(row["case_key"]) for row in rows if row["case_key"]]
+
+    def _create_manual_rejection_case(
+        self, review_id: int, *, actor: str, source_type: str = "text_auditor"
+    ) -> str | None:
+        """Snapshot a manually rejected audit, with or without a Writer1 link."""
+        if source_type == "fact_auditor":
+            return self._create_fact_manual_rejection_case(review_id, actor=actor)
+        if source_type != "text_auditor":
+            raise ValueError("unsupported manual reviewer source")
+        auditor_check_id = review_id
         from packages.auditor.repository import calculate_content_hash
 
         with connect_postgres(schema="main", application_name="odaily-ai-text-upgrade-manual-rejection") as source:
@@ -273,7 +304,7 @@ class PostgresAITextSelfUpgradeRepository:
                 unknown_authoring_basis = (
                     "explicit_non_manual_metadata" if explicit_non_manual
                     else "ambiguous_writer1_mapping" if ambiguous_writer1_metadata and not manual_publication
-                    else None
+                    else "writer1_snapshot_unavailable" if not manual_publication else None
                 )
                 task = None
                 task_tables = source.execute(
@@ -318,13 +349,34 @@ class PostgresAITextSelfUpgradeRepository:
                         if ((candidate["draft_title"] or candidate["draft_content"])
                                 and calculate_content_hash(candidate["final_title"], str(candidate["final_content"] or "")) == expected_hash):
                             task = candidate
+                if (task is None and hash_matches and row["published_at"]
+                        and task_tables["pipeline"] is not None and task_tables["tasks"] is not None
+                        and {"task_id", "writer_model", "prompt_template_key", "prompt_version_id", "draft_title", "draft_content",
+                             "final_title", "final_content", "write_completed_at", "publish_completed_at"} <= writer_columns.get("x_task_pipeline", set())
+                        and {"id", "source_url", "title", "content"} <= writer_columns.get("tasks", set())):
+                    nearby_tasks = source.execute(
+                        """SELECT p.task_id,p.writer_model,p.prompt_template_key,p.prompt_version_id,
+                                  p.draft_title,p.draft_content,p.final_title,p.final_content,
+                                  t.source_url,t.title AS source_title,t.content AS source_content
+                           FROM x_task_pipeline p JOIN tasks t ON t.id=p.task_id
+                           WHERE p.writer_model IS NOT NULL AND p.write_completed_at IS NOT NULL
+                             AND p.publish_completed_at IS NOT NULL
+                             AND p.publish_completed_at BETWEEN %s::timestamptz - interval '2 days'
+                                 AND %s::timestamptz + interval '2 days'""",
+                        (row["published_at"], row["published_at"]),
+                    ).fetchall()
+                    exact = [candidate for candidate in nearby_tasks
+                             if (candidate["draft_title"] or candidate["draft_content"])
+                             and calculate_content_hash(candidate["final_title"], str(candidate["final_content"] or "")) == expected_hash]
+                    if len(exact) == 1:
+                        task = exact[0]
                 if task is None:
                     task = {
                         "task_id": None, "writer_model": None, "prompt_template_key": None, "prompt_version_id": None,
                         "draft_title": None, "draft_content": None, "final_title": str(row["title"] or ""),
                         "final_content": str(row["content"] or ""), "source_url": row["source_url"],
                         "source_title": "", "source_content": "",
-                        "authoring_path": "unknown_publication" if unknown_authoring_basis else "manual_publication",
+                        "authoring_path": "unknown_publication",
                     }
                 audit_result = _decode(row["audit_result"], {})
                 if not isinstance(audit_result, dict):
@@ -334,7 +386,8 @@ class PostgresAITextSelfUpgradeRepository:
                     "actor": actor[:200], "rejected_at": datetime.now(UTC).isoformat(),
                     **({"authoring_path": authoring_path, "writer1_snapshot": "unavailable"}
                        if authoring_path in {"manual_publication", "unknown_publication"} else {}),
-                    **({"authoring_basis": unknown_authoring_basis} if unknown_authoring_basis else {}),
+                    **({"authoring_basis": unknown_authoring_basis}
+                       if authoring_path == "unknown_publication" and unknown_authoring_basis else {}),
                     **({"audit_snapshot_integrity": "content_hash_mismatch"} if not hash_matches else {}),
                 }
                 key = rejected_case_key
@@ -367,6 +420,121 @@ class PostgresAITextSelfUpgradeRepository:
                     if not exists:
                         return None
                 return key
+
+    def _create_fact_manual_rejection_case(self, fact_check_id: int, *, actor: str) -> str | None:
+        from packages.auditor.repository import calculate_content_hash
+        from packages.common.pg_native import connect_postgres
+        from .service import build_fact_manual_rejection_case, case_key
+
+        with connect_postgres(schema="main", application_name="odaily-ai-text-upgrade-fact-rejection") as source:
+            row = source.execute(
+                """SELECT f.*,r.status AS latest_run_status,r.completed_at AS fact_completed_at
+                   FROM fact_checks f JOIN LATERAL (
+                       SELECT status,completed_at FROM fact_check_runs WHERE check_id=f.id ORDER BY id DESC LIMIT 1
+                   ) r ON TRUE WHERE f.id=%s FOR SHARE OF f""",
+                (fact_check_id,),
+            ).fetchone()
+            if row is None or row["status"] != "flagged" or row["latest_run_status"] != "flagged":
+                return "__deleted__"
+            source_item_id = str(row["source_item_id"] or f"fact-check:{fact_check_id}")
+            content_digest = calculate_content_hash(row["title"], str(row["content"] or ""))
+            reviewer_hash = str(row["content_hash"] or content_digest)
+            key = case_key("fact_auditor", source_item_id, reviewer_hash)
+            with self.connect() as review_conn:
+                if review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_deleted_cases WHERE case_key=%s", (key,)).fetchone():
+                    return "__deleted__"
+            metadata_columns = {str(item["column_name"]) for item in source.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema='main' AND table_name='newsflash_production_metadata'"
+            ).fetchall()}
+            metadata_rows = []
+            writer_task = None
+            if {"delivery_key", "odaily_id", "id_match_status"} <= metadata_columns:
+                metadata_rows = source.execute(
+                    "SELECT * FROM newsflash_production_metadata WHERE odaily_id=%s",
+                    (source_item_id,),
+                ).fetchall()
+                candidates = source.execute(
+                    """SELECT p.task_id,p.writer_model,p.prompt_template_key,p.prompt_version_id,
+                              p.draft_title,p.draft_content,p.final_title,p.final_content,
+                              t.source_url,t.title AS source_title,t.content AS source_content
+                       FROM newsflash_production_metadata m
+                       JOIN x_task_pipeline p ON m.delivery_key='odaily-task-' || p.task_id::text
+                       JOIN tasks t ON t.id=p.task_id
+                       WHERE m.odaily_id=%s AND m.id_match_status='matched'
+                         AND p.writer_model IS NOT NULL AND p.write_completed_at IS NOT NULL
+                         AND p.publish_completed_at IS NOT NULL""",
+                    (source_item_id,),
+                ).fetchall()
+                exact = [candidate for candidate in candidates
+                         if (candidate["draft_title"] or candidate["draft_content"])
+                         and calculate_content_hash(candidate["final_title"], str(candidate["final_content"] or "")) == content_digest]
+                if len(exact) == 1:
+                    writer_task = dict(exact[0])
+            writer_tables = source.execute(
+                "SELECT to_regclass('main.x_task_pipeline') AS pipeline,to_regclass('main.tasks') AS tasks"
+            ).fetchone()
+            if writer_task is None and row["published_at"] and writer_tables["pipeline"] is not None and writer_tables["tasks"] is not None:
+                writer_columns: dict[str, set[str]] = {"x_task_pipeline": set(), "tasks": set()}
+                for item in source.execute(
+                    "SELECT table_name,column_name FROM information_schema.columns WHERE table_schema='main' AND table_name IN ('x_task_pipeline','tasks')"
+                ).fetchall():
+                    writer_columns[str(item["table_name"])].add(str(item["column_name"]))
+                if (
+                    {"task_id", "writer_model", "prompt_template_key", "prompt_version_id", "draft_title", "draft_content",
+                     "final_title", "final_content", "write_completed_at", "publish_completed_at"} <= writer_columns["x_task_pipeline"]
+                    and {"id", "source_url", "title", "content"} <= writer_columns["tasks"]
+                ):
+                    nearby_tasks = source.execute(
+                        """SELECT p.task_id,p.writer_model,p.prompt_template_key,p.prompt_version_id,
+                                  p.draft_title,p.draft_content,p.final_title,p.final_content,
+                                  t.source_url,t.title AS source_title,t.content AS source_content
+                           FROM x_task_pipeline p JOIN tasks t ON t.id=p.task_id
+                           WHERE p.writer_model IS NOT NULL AND p.write_completed_at IS NOT NULL
+                             AND p.publish_completed_at IS NOT NULL
+                             AND p.publish_completed_at BETWEEN %s::timestamptz - interval '2 days'
+                                 AND %s::timestamptz + interval '2 days'""",
+                        (row["published_at"], row["published_at"]),
+                    ).fetchall()
+                    exact = [candidate for candidate in nearby_tasks
+                             if (candidate["draft_title"] or candidate["draft_content"])
+                             and calculate_content_hash(candidate["final_title"], str(candidate["final_content"] or "")) == content_digest]
+                    if len(exact) == 1:
+                        writer_task = dict(exact[0])
+            manual_publication = any(
+                ("outlet_category" in item.keys() and item["outlet_category"] == "manual")
+                or ("origin_key" in item.keys() and item["origin_key"] == "manual")
+                for item in metadata_rows
+            )
+            fact_columns = {str(item["column_name"]) for item in source.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema='main' AND table_name='newsflash_operation_facts'"
+            ).fetchall()}
+            if {"source_item_id", "publisher_kind"} <= fact_columns:
+                publisher = source.execute(
+                    "SELECT publisher_kind FROM newsflash_operation_facts WHERE source_item_id=%s",
+                    (source_item_id,),
+                ).fetchone()
+                manual_publication = manual_publication or bool(
+                    publisher and publisher["publisher_kind"] in {"human", "human_unmapped"}
+                )
+            if manual_publication:
+                writer_task = None
+            authoring_path = "writer1" if writer_task else "manual_publication" if manual_publication else "unknown_publication"
+            case = build_fact_manual_rejection_case(
+                dict(row), writer_task, actor=actor, authoring_path=authoring_path,
+            )
+        inserted = self.insert_case(case)
+        if not inserted:
+            with self.connect() as review_conn:
+                if review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_deleted_cases WHERE case_key=%s", (case["case_key"],)).fetchone():
+                    return "__deleted__"
+                review_conn.execute(
+                    "UPDATE ai_text_self_upgrade_items SET audit_result_json=jsonb_set(audit_result_json,'{manual_rejection}',%s::jsonb,true),updated_at=clock_timestamp() WHERE case_key=%s",
+                    (_json(case["audit_result"]["manual_rejection"]), case["case_key"]),
+                )
+                exists = review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_items WHERE case_key=%s", (case["case_key"],)).fetchone()
+            if not exists:
+                return None
+        return case["case_key"]
 
     def has_run(self, run_key: str) -> bool:
         with self.connect() as conn: return conn.execute("SELECT 1 FROM ai_text_self_upgrade_runs WHERE run_key=%s", (run_key,)).fetchone() is not None
@@ -429,10 +597,9 @@ class PostgresAITextSelfUpgradeRepository:
         if scope not in {"all", "manual_recent"}: raise ValueError("不支持的案例范围")
         scope_clauses: list[str] = []; scope_params: list[Any] = []
         if scope == "manual_recent":
-            scope_clauses = ["source_type='text_auditor'",
+            scope_clauses = ["source_type IN ('text_auditor','fact_auditor')",
                 "audit_result_json->'manual_rejection' IS NOT NULL",
                 "audit_result_json->'manual_rejection' NOT IN ('null'::jsonb,'false'::jsonb,'0'::jsonb,'\"\"'::jsonb)",
-                "COALESCE(audit_result_json->'manual_rejection'->>'authoring_basis','') NOT IN ('explicit_non_manual_metadata','ambiguous_writer1_mapping')",
                 "COALESCE(published_at,created_at)>=%s"]
             scope_params = [datetime.now(UTC) - timedelta(hours=72)]
         clauses = list(scope_clauses); params: list[Any] = list(scope_params)

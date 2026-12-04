@@ -40,7 +40,7 @@ from packages.competitor_monitor.blockbeats_key_config import (
     load_blockbeats_key_config,
     save_blockbeats_key,
 )
-from packages.editor_plugin_local_store import LocalEditorPluginStore
+from packages.editor_plugin_local_store import LocalEditorPluginStore, parse_manual_rejection_feed_item_id
 from packages.failure_diagnostics import FailureDiagnosticsStore
 from packages.gate_market_broadcast.settings import load_gate_market_settings
 from packages.gate_market_broadcast.store import GateMarketStore
@@ -901,9 +901,9 @@ class EditorPluginNewsGenService:
                 )}
             if action == "delete":
                 if self.console_auth_repository.get_admin(actor.email) is None:
-                    raise EditorPluginApiError("只有控制台管理员可以删除 AI 自我升级案例")
+                    raise EditorPluginApiError("只有控制台管理员可以删除浮士德案例")
                 return {"deleted": self.ai_text_self_upgrade_repository.delete_case(case_key, actor=actor.email)}
-            raise EditorPluginApiError("不支持的AI文本自我升级操作")
+            raise EditorPluginApiError("不支持的浮士德操作")
         except ValueError as exc:
             raise EditorPluginApiError(str(exc)) from exc
 
@@ -1369,13 +1369,14 @@ class EditorPluginNewsGenService:
     def submit_feedback(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> Any:
         item_id = str(payload.get("p_feed_item_id") or "")
         kind = str(payload.get("p_feed_kind") or "")
-        manual_rejection = kind == "auditor_alert" and item_id.startswith("auditor:") and str(payload.get("p_feedback") or "") == "reject"
-        if manual_rejection:
-            try:
-                if int(item_id.split(":", 1)[1]) <= 0:
-                    raise ValueError("invalid id")
-            except (TypeError, ValueError) as exc:
-                raise EditorPluginApiError("文本审查反馈缺少有效审核记录 ID") from exc
+        manual_rejection_candidate = (
+            kind == "auditor_alert"
+            and str(payload.get("p_feedback") or "") == "reject"
+            and item_id.partition(":")[0] in {"auditor", "fact_auditor"}
+        )
+        manual_rejection = manual_rejection_candidate and parse_manual_rejection_feed_item_id(item_id) is not None
+        if manual_rejection_candidate and not manual_rejection:
+            raise EditorPluginApiError("审核反馈缺少有效审核记录 ID")
         result = self.local_store.record_feedback(
             feed_item_id=item_id,
             feed_kind=kind,

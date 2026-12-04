@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 @dataclass(frozen=True)
 class FactAuditorSettings:
     model: str = "gpt-6-luna"
+    reasoning_effort: str = "high"
     api_key: str = ""
     base_url: str = "https://api.openai.com/v1"
     api_style: str = "responses"
@@ -31,8 +32,11 @@ def load_settings() -> FactAuditorSettings:
     model = os.getenv("FACT_AUDITOR_MODEL") or "gpt-6-luna"
     if model != "gpt-6-luna":
         raise ValueError("FACT_AUDITOR_MODEL must be gpt-6-luna")
+    reasoning_effort = os.getenv("FACT_AUDITOR_REASONING_EFFORT") or "high"
+    if reasoning_effort not in {"low", "medium", "high"}:
+        raise ValueError("FACT_AUDITOR_REASONING_EFFORT must be low, medium, or high")
     result = FactAuditorSettings(
-        model=model, api_key=key, base_url=base,
+        model=model, reasoning_effort=reasoning_effort, api_key=key, base_url=base,
         api_style=os.getenv("FACT_AUDITOR_OPENAI_API_STYLE") or "responses",
         search_api_key=os.getenv("FACT_AUDITOR_SEARCH_API_KEY") or key,
         search_base_url=os.getenv("FACT_AUDITOR_SEARCH_BASE_URL") or base,

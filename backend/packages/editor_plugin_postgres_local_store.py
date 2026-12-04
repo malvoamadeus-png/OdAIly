@@ -7,7 +7,13 @@ from typing import Any
 
 from packages.common.pg_native import PostgresMigration, apply_schema_migrations, connect_postgres
 from packages.common.storage import load_storage_settings
-from packages.editor_plugin_local_store import LocalPluginSession, PendingManualRejection, PendingPluginFeedback, normalize_feed_lane
+from packages.editor_plugin_local_store import (
+    LocalPluginSession,
+    PendingManualRejection,
+    PendingPluginFeedback,
+    normalize_feed_lane,
+    parse_manual_rejection_feed_item_id,
+)
 
 
 SCHEMA_SQL = """
@@ -51,6 +57,11 @@ ALTER TABLE editor_plugin_local_feedbacks ADD COLUMN IF NOT EXISTS manual_reject
 CREATE INDEX IF NOT EXISTS idx_editor_plugin_local_manual_rejections ON editor_plugin_local_feedbacks(manual_rejection_status,manual_rejection_next_attempt_at,id);
 UPDATE editor_plugin_local_feedbacks SET manual_rejection_status='pending',manual_rejection_next_attempt_at=created_at WHERE manual_rejection_status='not_applicable' AND feed_kind='auditor_alert' AND feedback='reject' AND feed_item_id ~ '^auditor:[1-9][0-9]*$'
 """
+FACT_MANUAL_REJECTION_OUTBOX_SQL = """
+UPDATE editor_plugin_local_feedbacks SET manual_rejection_status='pending',manual_rejection_next_attempt_at=created_at
+WHERE manual_rejection_status='not_applicable' AND feed_kind='auditor_alert' AND feedback='reject'
+AND feed_item_id ~ '^fact_auditor:[1-9][0-9]*$'
+"""
 
 
 def _now() -> datetime:
@@ -88,6 +99,8 @@ class PostgresEditorPluginLocalStore:
                                   lambda connection: connection.execute(SCHEMA_SQL)),
                 PostgresMigration(2, 'editor plugin manual rejection outbox', hashlib.sha256(MANUAL_REJECTION_OUTBOX_SQL.encode()).hexdigest(),
                                   lambda connection: [connection.execute(statement) for statement in MANUAL_REJECTION_OUTBOX_SQL.split(';') if statement.strip()]),
+                PostgresMigration(3, 'fact auditor manual rejection outbox', hashlib.sha256(FACT_MANUAL_REJECTION_OUTBOX_SQL.encode()).hexdigest(),
+                                  lambda connection: [connection.execute(statement) for statement in FACT_MANUAL_REJECTION_OUTBOX_SQL.split(';') if statement.strip()]),
             ))
 
     def upsert_session(self, *, token_hash: str, user_id: str | None, email: str, display_name: str | None, expires_at: datetime) -> None:
@@ -173,10 +186,8 @@ class PostgresEditorPluginLocalStore:
         if not item_id:raise ValueError('editor_plugin_feed_item_id_required')
         if vote not in {'accept','reject'}:raise ValueError('editor_plugin_invalid_feedback')
         manual_status='not_applicable'
-        if kind=='auditor_alert' and vote=='reject' and item_id.startswith('auditor:'):
-            try:
-                if int(item_id.split(':',1)[1])>0:manual_status='pending'
-            except ValueError:pass
+        if kind=='auditor_alert' and vote=='reject' and parse_manual_rejection_feed_item_id(item_id):
+            manual_status='pending'
         now=_now()
         with connect_postgres(schema='main', application_name='odaily-editor-local-feedback') as conn:
             row=conn.execute("INSERT INTO editor_plugin_local_feedbacks(feed_item_id,feed_kind,feedback,actor_user_id,actor_email,actor_display_name,acted_at,session_id,extra_json,sync_status,manual_rejection_status,manual_rejection_next_attempt_at,created_at,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'pending',%s,CASE WHEN %s='pending' THEN %s END,%s,%s) RETURNING id",(item_id,kind,vote,actor_user_id,actor_email.strip().lower(),actor_display_name,now,session_id,json.dumps(extra_json,ensure_ascii=False),manual_status,manual_status,now,now,now)).fetchone()
@@ -187,9 +198,10 @@ class PostgresEditorPluginLocalStore:
             rows=conn.execute("SELECT id,feed_item_id,actor_email,manual_rejection_status FROM editor_plugin_local_feedbacks WHERE manual_rejection_status IN ('pending','queued') AND (manual_rejection_status='queued' OR manual_rejection_next_attempt_at IS NULL OR manual_rejection_next_attempt_at<=clock_timestamp()) ORDER BY id LIMIT %s",(max(1,min(int(limit),500)),)).fetchall()
         result=[]
         for row in rows:
-            try:audit_id=int(str(row['feed_item_id']).split(':',1)[1])
-            except (IndexError,ValueError):continue
-            result.append(PendingManualRejection(int(row['id']),audit_id,str(row['actor_email']),str(row['manual_rejection_status'])))
+            identity=parse_manual_rejection_feed_item_id(str(row['feed_item_id']))
+            if identity is None:continue
+            source_type,review_id=identity
+            result.append(PendingManualRejection(int(row['id']),source_type,review_id,str(row['actor_email']),str(row['manual_rejection_status'])))
         return result
 
     def mark_manual_rejection_queued(self, feedback_id: int) -> None:

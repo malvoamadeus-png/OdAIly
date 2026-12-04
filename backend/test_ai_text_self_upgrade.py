@@ -248,7 +248,7 @@ def test_batch_uses_gpt6luna_and_records_decisions_as_history() -> None:
         assert result == {"cases_found": 1, "cases_completed": 1, "cases_failed": 0, "cases_unlinked": 0}
         assert len(client.calls) == 1
         assert client.calls[0]["model"] == "gpt-6-luna"
-        assert client.calls[0]["reasoning_effort"] == "medium"
+        assert client.calls[0]["reasoning_effort"] == "high"
         item = repository.list_items({"status": "pending"})["items"][0]
         assert item["verdict"] == "writer1_error"
         assert item["evidence"][0]["quote"] == "项目公布融资。"
@@ -372,7 +372,7 @@ def test_sqlite_manual_publication_rejection_creates_independent_inconclusive_ca
         assert repository.manual_rejection_status(77) == "completed"
 
 
-def test_sqlite_rejection_without_writer_snapshot_defaults_to_manual_publication() -> None:
+def test_sqlite_rejection_without_writer_snapshot_keeps_authoring_source_unknown() -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         primary = root / "main.sqlite"
@@ -398,12 +398,12 @@ def test_sqlite_rejection_without_writer_snapshot_defaults_to_manual_publication
         item = repository.list_items({})["items"][0]
         case = repository.detail(item["case_key"])
         assert case["task_id"] is None
-        assert case["audit_result"]["manual_rejection"]["authoring_path"] == "manual_publication"
-        assert "manual_publication_without_writer1_snapshot" in build_prompt(case)
+        assert case["audit_result"]["manual_rejection"]["authoring_path"] == "unknown_publication"
+        assert "unknown_source_without_writer1_snapshot" in build_prompt(case)
 
         result = parse_output(json.dumps({
             "verdict": "reviewer_correct_unattributed", "confidence": "medium",
-            "rationale": "审核意见可由已发布文本确认；人工稿不属于 Writer1 写作。",
+            "rationale": "审核意见可由已发布文本确认，但作者来源未知，不能归因 Writer1。",
             "evidence": [{"location": "published_text", "quote": "typoo", "explanation": "正文中存在被指出的拼写错误。"}],
         }, ensure_ascii=False), case)
         repository.complete_analysis(case["case_key"], model="gpt-6-luna", prompt_version="test", result=result)
@@ -411,6 +411,65 @@ def test_sqlite_rejection_without_writer_snapshot_defaults_to_manual_publication
         assert completed["analysis_status"] == "completed"
         assert completed["verdict"] == "reviewer_correct_unattributed"
         assert repository.manual_rejection_status(78) == "completed"
+
+
+def test_fact_manual_rejection_without_writer_snapshot_is_created_and_reviewed() -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        primary = root / "main.sqlite"
+        _create_primary_database(primary)
+        stamp = datetime.now(UTC).isoformat()
+        title = "人工稿标题"
+        content = "这条稿件保留完整正文。"
+        digest = calculate_content_hash(title, content)
+        original = "原始来源记录了相关事实。"
+        with sqlite3.connect(primary) as conn:
+            conn.execute(
+                "INSERT INTO fact_checks VALUES(81,'manual-news-81',?,?,?,?,'https://source.test/manual-fact',"
+                "'https://source.test/manual-fact',?,'flagged','gpt-6-luna','来源未提及该事实',"
+                "'缺少来源依据',?, 'https://source.test/manual-fact',?)",
+                (digest, POLICY_VERSION, title, content, stamp, original, json.dumps({
+                    "status": "flagged", "summary": "缺少来源依据",
+                    "stages": {"comparison": {"result": {"status": "flagged", "summary": "待核实"}}},
+                }, ensure_ascii=False)),
+            )
+            conn.execute(
+                "INSERT INTO fact_check_runs VALUES(81,81,'flagged','缺少来源依据',?,?)",
+                (json.dumps({"status": "flagged"}, ensure_ascii=False), stamp),
+            )
+            conn.execute("CREATE TABLE newsflash_operation_facts(source_item_id TEXT,publisher_kind TEXT)")
+            conn.execute("INSERT INTO newsflash_operation_facts VALUES('manual-news-81','human')")
+
+        repository = AITextSelfUpgradeRepository(root / "review.sqlite", source_database_path=primary)
+        client = FakeAIClient([json.dumps({
+            "verdict": "reviewer_correct_unattributed", "confidence": "medium",
+            "rationale": "人工稿中的审核意见成立，但 Writer1 归因不适用。",
+            "evidence": [{"location": "published_text", "quote": content, "explanation": "复核针对这条已发布快讯。"}],
+        }, ensure_ascii=False)])
+        service = AITextSelfUpgradeService(primary, repository, client)
+
+        repository.queue_manual_rejection(81, actor="editor@example.com", source_type="fact_auditor")
+        processed = repository.process_manual_rejection_queue()
+        with repository.connect() as conn:
+            queue_row = conn.execute(
+                "SELECT status,last_error FROM ai_text_self_upgrade_manual_rejections WHERE source_type='fact_auditor' AND review_id=81"
+            ).fetchone()
+        assert processed == {
+            "processed": 1, "completed": 1, "retrying": 0, "deleted": 0,
+        }, dict(queue_row)
+        item = repository.list_items({})["items"][0]
+        case = repository.detail(item["case_key"])
+        assert case["source_type"] == "fact_auditor"
+        assert case["fact_check_id"] == 81
+        assert case["task_id"] is None
+        assert case["audited_content"] == content
+        assert case["fact_original_text"] == original
+        assert case["audit_result"]["manual_rejection"]["authoring_path"] == "manual_publication"
+        assert service.analyze_pending_manual_rejections() == {"analysis_completed": 1, "analysis_failed": 0}
+        assert client.calls[0]["reasoning_effort"] == "high"
+        completed = repository.detail(item["case_key"])
+        assert completed["analysis_status"] == "completed"
+        assert completed["verdict"] == "reviewer_correct_unattributed"
 
 
 def test_sqlite_existing_review_schema_migrates_task_id_to_nullable() -> None:
@@ -430,7 +489,7 @@ def test_sqlite_existing_review_schema_migrates_task_id_to_nullable() -> None:
             assert task_column["notnull"] == 0
 
 
-def test_manual_rejection_snapshots_ambiguous_link_and_stops_at_tombstone() -> None:
+def test_manual_rejection_recovers_unique_hash_link_and_stops_at_tombstone() -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         primary = root / "main.sqlite"
@@ -454,8 +513,8 @@ def test_manual_rejection_snapshots_ambiguous_link_and_stops_at_tombstone() -> N
         assert first == {"processed": 1, "completed": 1, "retrying": 0, "deleted": 0}
         item = repository.list_items({})["items"][0]
         case = repository.detail(item["case_key"])
-        assert case["task_id"] is None
-        assert case["audit_result"]["manual_rejection"]["authoring_path"] == "unknown_publication"
+        assert case["task_id"] == 12
+        assert case["final_content"] == content
         with repository.connect() as conn:
             queued = conn.execute("SELECT status,attempt_count,last_error FROM ai_text_self_upgrade_manual_rejections").fetchone()
             assert tuple(queued) == ("completed", 1, None)
@@ -518,13 +577,20 @@ def test_worker_processes_manual_rejections_even_when_analysis_slot_is_done() ->
         def start_run(self, run_key):
             raise AssertionError("existing analysis slot must not start again")
 
-    service = type("Service", (), {"repository": Repository()})()
+    service = type("Service", (), {
+        "repository": Repository(),
+        "analyze_pending_manual_rejections": lambda self, *, limit: {
+            "analysis_completed": 0, "analysis_failed": 0,
+        },
+    })()
     result = AITextSelfUpgradeWorker(service).run_due(now=datetime(2026, 11, 9, 12, tzinfo=ZoneInfo("Asia/Shanghai")))
     assert result == {
         "manual_rejections_processed": 1,
         "manual_rejections_completed": 1,
         "manual_rejections_retrying": 0,
         "manual_rejections_deleted": 0,
+        "manual_rejections_analysis_completed": 0,
+        "manual_rejections_analysis_failed": 0,
     }
 
 
@@ -656,7 +722,10 @@ def test_worker_compensates_feedback_committed_before_manual_queue_insert() -> N
 
         def pending_manual_rejections(self, *, limit):
             assert limit == 100
-            return [SimpleNamespace(id=9, auditor_check_id=41, actor_email="editor@example.com", status=self.status)] if self.status in {"pending", "queued"} else []
+            return [SimpleNamespace(
+                id=9, source_type="text_auditor", review_id=41,
+                actor_email="editor@example.com", status=self.status,
+            )] if self.status in {"pending", "queued"} else []
 
         def mark_manual_rejection_queued(self, feedback_id):
             assert feedback_id == 9
@@ -672,8 +741,8 @@ def test_worker_compensates_feedback_committed_before_manual_queue_insert() -> N
     class Repository:
         status = None
 
-        def queue_manual_rejection(self, auditor_check_id, *, actor):
-            assert auditor_check_id == 41 and actor == "editor@example.com"
+        def queue_manual_rejection(self, review_id, *, source_type, actor):
+            assert review_id == 41 and source_type == "text_auditor" and actor == "editor@example.com"
             self.status = "pending"
             return "manual-rejection:41"
 
@@ -681,8 +750,8 @@ def test_worker_compensates_feedback_committed_before_manual_queue_insert() -> N
             self.status = "completed"
             return {"processed": 1, "completed": 1, "retrying": 0, "deleted": 0}
 
-        def manual_rejection_status(self, auditor_check_id):
-            assert auditor_check_id == 41
+        def manual_rejection_status(self, review_id, *, source_type):
+            assert review_id == 41 and source_type == "text_auditor"
             return self.status
 
         def has_run(self, _run_key):
@@ -692,7 +761,13 @@ def test_worker_compensates_feedback_committed_before_manual_queue_insert() -> N
             raise AssertionError("analysis slot is already complete")
 
     outbox, repository = Outbox(), Repository()
-    service = type("Service", (), {"repository": repository, "manual_rejection_outbox": outbox})()
+    service = type("Service", (), {
+        "repository": repository,
+        "manual_rejection_outbox": outbox,
+        "analyze_pending_manual_rejections": lambda self, *, limit: {
+            "analysis_completed": 0, "analysis_failed": 0,
+        },
+    })()
     result = AITextSelfUpgradeWorker(service).run_due(
         now=datetime(2026, 11, 20, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
     )

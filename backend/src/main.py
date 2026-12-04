@@ -1858,6 +1858,7 @@ def fact_auditor_command(args: argparse.Namespace) -> int:
             title=str(case.get("title") or ""), content=str(case["content"]),
             original_loader=lambda: {"status": "available" if original else "unavailable", "text": original,
                 "url": str(case.get("original_url") or ""), "origin": "offline_case", "reason": "测试未提供原文" if not original else ""},
+            source_item_id=str(case.get("source_item_id") or ""),
         )
         output = json.dumps(result, ensure_ascii=False, indent=2)
         if args.output:

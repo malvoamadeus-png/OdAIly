@@ -4,6 +4,7 @@ import re
 from typing import Any, Callable
 from urllib.parse import urldefrag, urlparse
 
+from .feedback import load_recent_faust_feedback
 from .prompts import comparison_prompt, screening_prompt, search_prompt
 
 
@@ -39,11 +40,25 @@ class FactReviewEngine:
         self.ai = ai
         self.max_questions = max_questions
 
-    def review(self, *, title: str, content: str, original_loader: Callable[[], dict[str, str]]) -> dict[str, Any]:
+    def review(
+        self,
+        *,
+        title: str,
+        content: str,
+        original_loader: Callable[[], dict[str, str]],
+        source_item_id: str = "",
+    ) -> dict[str, Any]:
         result: dict[str, Any] = {"model": "gpt-6-luna", "stages": {}}
         published = title + "\n" + content
         try:
-            screening = self.ai.review(screening_prompt(title, content))
+            calibration_examples = load_recent_faust_feedback(source_item_id=source_item_id)
+            result["faust_calibration"] = {
+                "source": "human_confirmed_fact_audits",
+                "examples_used": len(calibration_examples),
+            }
+            screening = self.ai.review(screening_prompt(
+                title, content, calibration_examples=calibration_examples,
+            ))
             result["stages"]["screening"] = screening
             gate = screening["result"]
             if type(gate.get("needs_review")) is not bool or not isinstance(gate.get("reason"), str) or not gate["reason"].strip():
@@ -61,7 +76,10 @@ class FactReviewEngine:
             result["stages"]["original_material"] = {key: value for key, value in original.items() if key != "text"}
             source_flagged = False
             if original.get("status") == "available" and original.get("text"):
-                comparison = self.ai.review(comparison_prompt(title, content, original["text"], original.get("url", "")))
+                comparison = self.ai.review(comparison_prompt(
+                    title, content, original["text"], original.get("url", ""),
+                    calibration_examples=calibration_examples,
+                ))
                 result["stages"]["comparison"] = comparison
                 compared = comparison["result"]
                 if compared.get("status") not in {"passed", "flagged", "source_mismatch"} or not isinstance(compared.get("summary"), str):
@@ -73,7 +91,7 @@ class FactReviewEngine:
                     if (not isinstance(issue, dict) or not isinstance(issue.get("original"), str)
                             or not _contains(published, issue["original"]) or not isinstance(issue.get("reason"), str)
                             or not issue["reason"].strip() or not isinstance(issue.get("evidence"), str)
-                            or (issue["evidence"] and not _contains(original["text"], issue["evidence"]))):
+                            or not issue["evidence"].strip() or not _contains(original["text"], issue["evidence"])):
                         raise ValueError("Original review issue lacks a real text anchor")
                 suggestions = compared.get("suggestions", [])
                 if not isinstance(suggestions, list):

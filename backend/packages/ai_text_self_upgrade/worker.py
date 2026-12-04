@@ -51,6 +51,7 @@ class AITextSelfUpgradeWorker:
             manual_result = process_manual()
             if manual_result.get("processed"):
                 self._sync_manual_rejection_outbox()
+            manual_result.update(self.service.analyze_pending_manual_rejections(limit=10))
         manual_result.update(outbox_result)
         run_key = current_run_key(now or datetime.now(UTC))
         repository = self.service.repository
@@ -81,7 +82,8 @@ class AITextSelfUpgradeWorker:
             try:
                 if row.status == "pending":
                     queue_id = self.service.repository.queue_manual_rejection(
-                        row.auditor_check_id,
+                        row.review_id,
+                        source_type=row.source_type,
                         actor=row.actor_email,
                     )
                     if not queue_id:
@@ -89,7 +91,10 @@ class AITextSelfUpgradeWorker:
                     outbox.mark_manual_rejection_queued(row.id)
                     result["outbox_queued"] += 1
                 elif row.status == "queued":
-                    status = self.service.repository.manual_rejection_status(row.auditor_check_id)
+                    status = self.service.repository.manual_rejection_status(
+                        row.review_id,
+                        source_type=row.source_type,
+                    )
                     if status == "completed":
                         outbox.mark_manual_rejection_complete(row.id)
                         result["outbox_completed"] += 1
