@@ -295,6 +295,10 @@ class XProcessingRepository(Protocol):
         appendix: str,
         note: str,
     ) -> tuple[PromptTemplateVersion, bool]: ...
+    def replace_prompt_version(
+        self, *, template_key: str, expected_version_id: int, expected_content_sha256: str,
+        content: str, note: str,
+    ) -> PromptTemplateVersion: ...
     def publish_prompt_policy(
         self,
         *,
@@ -960,6 +964,46 @@ class PostgresXProcessingRepository:
         if updated is None:
             raise ValueError(f"active prompt not found after update: {template_key}")
         return _row_to_prompt(updated), True
+
+    def replace_prompt_version(
+        self, *, template_key: str, expected_version_id: int, expected_content_sha256: str,
+        content: str, note: str,
+    ) -> PromptTemplateVersion:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT v.*,t.feature_mode_enabled,t.feature_mode_text FROM prompt_templates t "
+                "JOIN prompt_template_versions v ON v.id=t.active_version_id "
+                "WHERE t.template_key=%s AND v.deleted_at IS NULL FOR UPDATE OF t",
+                (template_key,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"active prompt not found: {template_key}")
+            active = _row_to_prompt(row)
+            if active.id != expected_version_id or sha256(active.content.encode("utf-8")).hexdigest() != expected_content_sha256:
+                raise RuntimeError("目标 Prompt 已变化，请重新生成提案")
+            version_number = int(conn.execute(
+                "SELECT COALESCE(MAX(version_number),0)+1 AS version_number "
+                "FROM prompt_template_versions WHERE template_key=%s",
+                (template_key,),
+            ).fetchone()["version_number"])
+            timestamp = utc_now()
+            version = conn.execute(
+                "INSERT INTO prompt_template_versions(template_key,version_number,content,note,created_at,published_at) "
+                "VALUES(%s,%s,%s,%s,%s,%s) RETURNING id",
+                (template_key, version_number, content, note, timestamp, timestamp),
+            ).fetchone()
+            updated = conn.execute(
+                "UPDATE prompt_templates SET active_version_id=%s,updated_at=%s WHERE template_key=%s RETURNING template_key",
+                (version["id"], timestamp, template_key),
+            ).fetchone()
+            result = conn.execute(
+                "SELECT v.*,t.feature_mode_enabled,t.feature_mode_text FROM prompt_templates t "
+                "JOIN prompt_template_versions v ON v.id=t.active_version_id WHERE t.template_key=%s",
+                (template_key,),
+            ).fetchone() if updated else None
+        if result is None:
+            raise ValueError(f"active prompt not found after replacement: {template_key}")
+        return _row_to_prompt(result)
 
     def publish_prompt_policy(
         self, *, template_key: str, prompt_appendix: str, feature_mode_appendix: str, note: str,
@@ -1858,6 +1902,25 @@ class InMemoryXProcessingRepository:
         )
         self.prompts[template_key] = migrated
         return migrated, True
+
+    def replace_prompt_version(
+        self, *, template_key: str, expected_version_id: int, expected_content_sha256: str,
+        content: str, note: str,
+    ) -> PromptTemplateVersion:
+        current = self.prompts[template_key]
+        if current.id != expected_version_id or sha256(current.content.encode("utf-8")).hexdigest() != expected_content_sha256:
+            raise RuntimeError("目标 Prompt 已变化，请重新生成提案")
+        updated = replace(
+            current,
+            id=max(prompt.id for prompt in self.prompts.values()) + 1,
+            version_number=current.version_number + 1,
+            content=content,
+            note=note,
+            created_at=utc_now(),
+            published_at=utc_now(),
+        )
+        self.prompts[template_key] = updated
+        return updated
 
     def publish_prompt_policy(
         self,

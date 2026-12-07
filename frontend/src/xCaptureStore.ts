@@ -1651,6 +1651,57 @@ export type AITextSelfUpgradePage = {
   } | null;
 };
 
+export type AITextSelfUpgradePromptProposal = {
+  id: number;
+  proposal_key: string;
+  run_key: string;
+  target_prompt: string;
+  title: string;
+  general_rule: string;
+  rationale: string;
+  operation: 'insert_after' | 'replace' | 'delete';
+  anchor?: string;
+  replacement?: string;
+  before_prompt?: string;
+  after_prompt?: string;
+  base_version?: string;
+  case_keys: string[];
+  case_summaries: Array<{
+    case_key: string;
+    source_item_id?: string;
+    title: string;
+    source_type: 'text_auditor' | 'fact_auditor';
+    verdict: string;
+    published_at: string | null;
+    reviewer_summary?: string;
+    faust_rationale?: string;
+    faust_evidence?: Array<{ location: string; quote: string; explanation: string }>;
+  }>;
+  status: 'pending' | 'approved' | 'activated' | 'rejected' | 'stale' | 'failed';
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  activated_version?: string | null;
+  error?: string | null;
+  created_at: string;
+};
+
+export type AITextSelfUpgradeProposalPage = {
+  items: AITextSelfUpgradePromptProposal[];
+  total: number;
+  offset: number;
+  limit: number;
+  schedule: { enabled_at: string; next_at: string };
+  latest_run: {
+    run_key: string;
+    status: string;
+    started_at: string;
+    completed_at: string | null;
+    cases_found: number;
+    proposals_created: number;
+    error: string | null;
+  } | null;
+};
+
 export async function listAITextSelfUpgradeItems(filters: { scope?: 'manual_recent'; status?: string; offset?: number; limit?: number } = {}) {
   return consoleApiPost<AITextSelfUpgradePage>('/console/ai-text-self-upgrade', { action: 'list', ...filters });
 }
@@ -1660,21 +1711,32 @@ export async function getAITextSelfUpgradeItem(caseKey: string) {
   return result.item;
 }
 
-export async function decideAITextSelfUpgradeItem(
-  caseKey: string,
-  decision: 'reviewer_correct' | 'writer_correct' | 'ignored',
-  note: string,
-) {
-  const result = await consoleApiPost<{ item: AITextSelfUpgradeItem }>('/console/ai-text-self-upgrade', {
-    action: 'decide', case_key: caseKey, decision, note,
-  });
-  return result.item;
-}
-
 export async function deleteAITextSelfUpgradeItem(caseKey: string) {
   return consoleApiPost<{ deleted: boolean }>('/console/ai-text-self-upgrade', {
     action: 'delete', case_key: caseKey,
   });
+}
+
+export async function listAITextSelfUpgradeProposals(filters: { status?: string; offset?: number; limit?: number } = {}) {
+  return consoleApiPost<AITextSelfUpgradeProposalPage>('/console/ai-text-self-upgrade', { action: 'proposals', ...filters });
+}
+
+export async function getAITextSelfUpgradeProposal(proposalId: number) {
+  const result = await consoleApiPost<{ proposal: AITextSelfUpgradePromptProposal }>('/console/ai-text-self-upgrade', {
+    action: 'proposal_detail', proposal_id: proposalId,
+  });
+  return result.proposal;
+}
+
+export async function decideAITextSelfUpgradeProposal(
+  proposalId: number,
+  decision: 'approve' | 'reject',
+  note = '',
+) {
+  const result = await consoleApiPost<{ proposal: AITextSelfUpgradePromptProposal }>('/console/ai-text-self-upgrade', {
+    action: 'proposal_decide', proposal_id: proposalId, decision, note,
+  });
+  return result.proposal;
 }
 
 export function onConsoleAuthStateChange(listener: (session: Session | null) => void): () => void {

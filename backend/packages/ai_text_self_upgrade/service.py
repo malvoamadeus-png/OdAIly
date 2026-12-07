@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import UTC, datetime
+import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,11 @@ from packages.x_processing.ai_client import TextGenerationClient
 from packages.x_processing.formatter import ODAILY_PREFIX, _normalize_content_spaces
 
 from .prompts import MODEL, OUTPUT_SCHEMA, PROMPT_VERSION, build_prompt, parse_output
+from .proposal_prompts import PROPOSAL_SCHEMA, apply_patch, build_proposal_prompt, parse_proposals
 from .repository import AITextSelfUpgradeRepository
+
+
+PROMPT_PROPOSAL_CASE_BATCH_SIZE = 40
 
 
 def _decode(value: Any, default: Any) -> Any:
@@ -165,12 +170,15 @@ class AITextSelfUpgradeService:
         *,
         model: str = MODEL,
         manual_rejection_outbox: Any | None = None,
+        prompt_repository: Any | None = None,
     ) -> None:
         self.primary_database_path = primary_database_path
         self.repository = repository
         self.ai_client = ai_client
         self.model = model
         self.manual_rejection_outbox = manual_rejection_outbox
+        self.prompt_repository = prompt_repository
+        self._proposal_activation_lock = threading.Lock()
 
     def run_batch(self, *, run_key: str, since: str | None = None, until: str | None = None) -> dict[str, int]:
         discovered, unlinked = self._discover_cases(since=since, until=until)
@@ -470,3 +478,314 @@ class AITextSelfUpgradeService:
             reasoning_effort=reasoning_effort,
         )
         return parse_output(raw, case)
+
+    def run_prompt_proposals_due(self, *, now: datetime | None = None) -> dict[str, int] | None:
+        local_now = now or datetime.now(UTC)
+        if local_now.tzinfo is None:
+            local_now = local_now.replace(tzinfo=UTC)
+        schedule = self.repository.prompt_proposal_schedule()
+        scheduled_at = _parse_datetime(schedule["next_at"])
+        if local_now.astimezone(UTC) < scheduled_at.astimezone(UTC):
+            return None
+        run_key = "prompt-proposals:" + scheduled_at.astimezone(UTC).isoformat(timespec="seconds")
+        stamp = local_now.astimezone(UTC).isoformat()
+        if not self.repository.start_prompt_proposal_run(run_key, now=stamp):
+            return None
+        try:
+            cases = self.repository.prompt_proposal_cases(
+                since=schedule["enabled_at"], limit=PROMPT_PROPOSAL_CASE_BATCH_SIZE,
+            )
+            prepared, case_targets = self._proposal_inputs(cases)
+            proposals: list[dict[str, Any]] = []
+            if prepared:
+                targets = sorted({target for values in case_targets.values() for target in values})
+                prompts = {target: self._active_prompt_for_target(target)[0] for target in targets}
+                raw = self.ai_client.generate_text(
+                    model=self.model,
+                    prompt=build_proposal_prompt(prepared, prompts),
+                    text_format=PROPOSAL_SCHEMA,
+                    reasoning_effort="high",
+                )
+                proposals = self._validate_proposals(
+                    parse_proposals(raw), case_targets=case_targets, prompts=prompts, source_cases=cases,
+                )
+            next_at = local_now.astimezone(UTC) + timedelta(hours=48)
+            case_keys = [str(case["case_key"]) for case in cases]
+            self.repository.complete_prompt_proposal_run(
+                run_key, case_keys=case_keys, proposals=proposals, next_at=next_at.isoformat(),
+            )
+            return {"proposal_cases": len(cases), "prompt_proposals": len(proposals)}
+        except Exception as exc:
+            retry_after = (local_now.astimezone(UTC) + timedelta(minutes=5)).isoformat()
+            self.repository.fail_prompt_proposal_run(
+                run_key, error=f"{type(exc).__name__}: {exc}", retry_after=retry_after,
+            )
+            return {"proposal_failed": 1}
+
+    def _proposal_inputs(
+        self, cases: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], dict[str, set[str]]]:
+        prepared: list[dict[str, Any]] = []
+        targets_by_case: dict[str, set[str]] = {}
+        for case in cases:
+            targets = _upgrade_targets(case)
+            if not targets:
+                continue
+            case_key_value = str(case["case_key"])
+            targets_by_case[case_key_value] = targets
+            audit_result = case.get("audit_result") if isinstance(case.get("audit_result"), dict) else {}
+            fact_result = case.get("fact_result") if isinstance(case.get("fact_result"), dict) else {}
+            prepared.append({
+                "case_key": case_key_value,
+                "source_type": case.get("source_type"),
+                "manual_vs_ai": bool(audit_result.get("manual_rejection")),
+                "verdict": _canonical_verdict(case),
+                "allowed_targets": sorted(targets),
+                "prompt_template_key": case.get("prompt_template_key"),
+                "published_title": _clip(case.get("audited_title"), 300),
+                "published_text": _clip(case.get("audited_content"), 1800),
+                "writer_draft": _clip(case.get("draft_title"), 200) + "\n" + _clip(case.get("draft_content"), 1200),
+                "reviewer_opinion": _clip(case.get("fact_summary") or case.get("fact_reason") or audit_result.get("summary"), 900),
+                "reviewer_details": _clip(_json_for_prompt(case.get("fact_result") if case.get("source_type") == "fact_auditor" else audit_result), 1800),
+                "faust_rationale": _clip(case.get("rationale"), 1200),
+                "faust_evidence": [
+                    {
+                        "location": _clip(item.get("location"), 80),
+                        "quote": _clip(item.get("quote"), 300),
+                        "explanation": _clip(item.get("explanation"), 400),
+                    }
+                    for item in (case.get("evidence") or [])[:3]
+                    if isinstance(item, dict)
+                ],
+            })
+        return prepared, targets_by_case
+
+    def _active_prompt_for_target(self, target: str) -> tuple[str, str]:
+        if target.startswith("writer1:"):
+            prompt = self._writer_prompt_repository().get_active_prompt(target.partition(":")[2])
+            return prompt.content, str(prompt.id)
+        default = _default_auditor_prompt(target)
+        return self.repository.get_or_seed_prompt_override(target, default)
+
+    def _writer_prompt_repository(self):
+        if self.prompt_repository is None:
+            from packages.x_processing.repository import create_x_processing_repository
+
+            self.prompt_repository = create_x_processing_repository()
+        return self.prompt_repository
+
+    def _validate_proposals(
+        self,
+        candidates: list[dict[str, Any]],
+        *,
+        case_targets: dict[str, set[str]],
+        prompts: dict[str, str],
+        source_cases: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        prepared: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        seen_targets: set[str] = set()
+        case_by_key = {str(case["case_key"]): case for case in source_cases}
+        for candidate in candidates:
+            target = candidate["target_prompt"]
+            if target not in prompts:
+                raise ValueError("提案目标不在当前可升级 Prompt 范围内")
+            case_keys = candidate["case_keys"]
+            if any(key not in case_targets or target not in case_targets[key] for key in case_keys):
+                raise ValueError("提案引用了不能支持该 Prompt 目标的案例")
+            before = prompts[target]
+            after = apply_patch(
+                before, operation=candidate["operation"], anchor=candidate["anchor"],
+                replacement=candidate["replacement"],
+            )
+            if after == before:
+                continue
+            signature = (target, after)
+            if signature in seen:
+                raise ValueError("同一目标 Prompt 的重复规则应合并为一条提案并列出全部来源案例")
+            if target in seen_targets:
+                raise ValueError("同一轮归纳中，一个目标 Prompt 只能有一条合并后的提案")
+            seen.add(signature)
+            seen_targets.add(target)
+            case_summaries = [{
+                "case_key": key,
+                "source_item_id": case.get("source_item_id"),
+                "title": _clip(case.get("audited_title"), 300),
+                "source_type": case.get("source_type"),
+                "verdict": _canonical_verdict(case),
+                "published_at": case.get("published_at"),
+                "reviewer_summary": _clip(
+                    case.get("fact_summary") or case.get("fact_reason")
+                    or _object(case.get("audit_result")).get("summary"), 600,
+                ),
+                "faust_rationale": _clip(case.get("rationale"), 1000),
+                "faust_evidence": [
+                    {
+                        "location": _clip(item.get("location"), 80),
+                        "quote": _clip(item.get("quote"), 300),
+                        "explanation": _clip(item.get("explanation"), 400),
+                    }
+                    for item in (case.get("evidence") or [])[:2]
+                    if isinstance(item, dict)
+                ],
+            } for key in case_keys if (case := case_by_key.get(key)) is not None]
+            content, base_version = self._active_prompt_for_target(target)
+            if content != before:
+                raise RuntimeError("归纳期间目标 Prompt 已变化，请在下次归纳时重试")
+            base_hash = hashlib.sha256(before.encode("utf-8")).hexdigest()
+            proposal_key = hashlib.sha256(
+                f"{target}\n{candidate['operation']}\n{candidate['anchor']}\n{candidate['replacement']}\n{','.join(case_keys)}".encode("utf-8")
+            ).hexdigest()
+            prepared.append({
+                **candidate,
+                "proposal_key": proposal_key,
+                "before_prompt": before,
+                "after_prompt": after,
+                "base_version": base_version,
+                "base_content_sha256": base_hash,
+                "case_summaries": case_summaries,
+            })
+        return prepared
+
+    def decide_prompt_proposal(
+        self, proposal_id: int, *, decision: str, actor: str, note: str = "",
+    ) -> dict[str, Any]:
+        with self._proposal_activation_lock:
+            proposal = self.repository.decide_prompt_proposal(
+                proposal_id, decision=decision, actor=actor, note=note,
+            )
+            if decision == "reject":
+                return proposal
+            return self._activate_approved_prompt_proposal(proposal)
+
+    def recover_approved_prompt_proposals(self, *, limit: int = 20) -> dict[str, int]:
+        with self._proposal_activation_lock:
+            activated = stale = failed = 0
+            for proposal in self.repository.approved_prompt_proposals(limit=limit):
+                try:
+                    result = self._activate_approved_prompt_proposal(proposal)
+                    activated += int(result.get("status") == "activated")
+                except ValueError:
+                    stale += 1
+                except Exception:
+                    failed += 1
+            return {
+                "prompt_proposals_recovered": activated,
+                "prompt_proposals_stale": stale,
+                "prompt_proposals_recovery_failed": failed,
+            }
+
+    def _activate_approved_prompt_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
+        proposal_id = int(proposal["id"])
+        target = str(proposal["target_prompt"])
+        actor = str(proposal.get("reviewed_by") or "")
+        try:
+            current_content, current_version = self._active_prompt_for_target(target)
+            if current_version == proposal["base_version"] and hashlib.sha256(current_content.encode("utf-8")).hexdigest() == proposal["base_content_sha256"]:
+                if target.startswith("writer1:"):
+                    active = self._writer_prompt_repository().replace_prompt_version(
+                        template_key=target.partition(":")[2], expected_version_id=int(current_version),
+                        expected_content_sha256=proposal["base_content_sha256"], content=proposal["after_prompt"],
+                        note=f"Faust proposal {proposal['proposal_key']}",
+                    )
+                    activated_version = str(active.id)
+                else:
+                    activated_version = self.repository.activate_prompt_override(
+                        target, expected_version=current_version,
+                        expected_sha256=proposal["base_content_sha256"], content=proposal["after_prompt"],
+                        actor=actor, proposal_key=proposal["proposal_key"],
+                    )
+            elif current_content == proposal["after_prompt"] and target.startswith("writer1:"):
+                active = self._writer_prompt_repository().get_active_prompt(target.partition(":")[2])
+                if active.note != f"Faust proposal {proposal['proposal_key']}":
+                    raise RuntimeError("目标 Prompt 已被其他改动替换")
+                activated_version = str(active.id)
+            elif current_content == proposal["after_prompt"]:
+                activated_version = current_version
+            else:
+                self.repository.set_prompt_proposal_status(proposal_id, status="stale", error="目标 Prompt 已变化，请重新生成提案")
+                raise ValueError("目标 Prompt 已变化，本提案已标记过期")
+        except ValueError as exc:
+            current = self.repository.prompt_proposal_detail(proposal_id)
+            if current.get("status") == "approved":
+                self.repository.set_prompt_proposal_status(proposal_id, status="stale", error=str(exc))
+            raise
+        except RuntimeError as exc:
+            message = str(exc)
+            if "Prompt 已变化" in message or "Prompt 当前版本" in message:
+                self.repository.set_prompt_proposal_status(proposal_id, status="stale", error=message)
+                raise ValueError("目标 Prompt 已变化，本提案已标记过期") from exc
+            self.repository.set_prompt_proposal_status(proposal_id, status="failed", error=f"{type(exc).__name__}: {exc}")
+            raise
+        except Exception as exc:
+            self.repository.set_prompt_proposal_status(proposal_id, status="failed", error=f"{type(exc).__name__}: {exc}")
+            raise
+        # If this write fails after the Prompt became active, keep the proposal
+        # approved so the worker can safely retry the idempotent activation.
+        self.repository.set_prompt_proposal_status(proposal_id, status="activated", activated_version=activated_version)
+        return self.repository.prompt_proposal_detail(proposal_id)
+
+
+def _parse_datetime(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _canonical_verdict(case: dict[str, Any]) -> str:
+    verdict = str(case.get("verdict") or "")
+    return "auditor_false_positive" if verdict == "fact_auditor_error" else verdict
+
+
+def _upgrade_targets(case: dict[str, Any]) -> set[str]:
+    audit_result = case.get("audit_result") if isinstance(case.get("audit_result"), dict) else {}
+    manual_rejection = bool(audit_result.get("manual_rejection"))
+    verdict = _canonical_verdict(case)
+    source_type = str(case.get("source_type") or "")
+    if verdict == "auditor_false_positive":
+        if source_type == "text_auditor":
+            return {"auditor.text"}
+        if source_type == "fact_auditor":
+            fact_result = case.get("fact_result") if isinstance(case.get("fact_result"), dict) else {}
+            stages = fact_result.get("stages") if isinstance(fact_result.get("stages"), dict) else {}
+            targets: set[str] = set()
+            comparison_stage = stages.get("comparison") if isinstance(stages.get("comparison"), dict) else {}
+            comparison = comparison_stage.get("result") if isinstance(comparison_stage.get("result"), dict) else {}
+            if comparison.get("status") in {"flagged", "source_mismatch"} or comparison.get("issues"):
+                targets.add("fact_auditor.comparison")
+            external_stage = stages.get("external") if isinstance(stages.get("external"), dict) else {}
+            external = external_stage.get("result") if isinstance(external_stage.get("result"), dict) else {}
+            findings = external.get("findings") if isinstance(external.get("findings"), list) else []
+            if any(isinstance(item, dict) and item.get("verdict") == "contradicted" for item in findings):
+                targets.add("fact_auditor.search")
+            return targets
+    if verdict == "writer1_error" and not manual_rejection:
+        template_key = str(case.get("prompt_template_key") or "").strip()
+        if template_key:
+            return {f"writer1:{template_key}"}
+    return set()
+
+
+def _default_auditor_prompt(target: str) -> str:
+    if target == "auditor.text":
+        from packages.auditor.prompts import AUDITOR_INSTRUCTIONS
+
+        return AUDITOR_INSTRUCTIONS
+    from packages.fact_auditor.prompts import comparison_prompt, screening_prompt, search_prompt
+
+    defaults = {
+        "fact_auditor.screening": screening_prompt("", "", _resolve_active=False).partition("\n待审快讯：")[0],
+        "fact_auditor.comparison": comparison_prompt("", "", "", _resolve_active=False).partition("\n材料：")[0],
+        "fact_auditor.search": search_prompt("", "", [], "", _resolve_active=False).partition("\n材料：")[0],
+    }
+    try:
+        return defaults[target]
+    except KeyError as exc:
+        raise ValueError("不支持的审核者 Prompt 目标") from exc
+
+
+def _clip(value: Any, limit: int) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def _json_for_prompt(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)

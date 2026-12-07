@@ -625,6 +625,7 @@ class EditorPluginNewsGenService:
             self.ai_text_self_upgrade_repository,
             self.search_ai_client,
             manual_rejection_outbox=self.local_store,
+            prompt_repository=self.x_repository,
         )
         self.ai_text_self_upgrade_worker = AITextSelfUpgradeWorker(self.ai_text_self_upgrade_service)
         self.embedding_service = self._build_embedding_service()
@@ -887,18 +888,30 @@ class EditorPluginNewsGenService:
         try:
             if action == "list":
                 return self.ai_text_self_upgrade_repository.list_items(payload)
+            if action == "proposals":
+                return self.ai_text_self_upgrade_repository.list_prompt_proposals(payload)
+            if action == "proposal_detail":
+                proposal_id = int(payload.get("proposal_id") or 0)
+                if proposal_id <= 0:
+                    raise EditorPluginApiError("proposal_id 必须为正整数")
+                return {"proposal": self.ai_text_self_upgrade_repository.prompt_proposal_detail(proposal_id)}
+            if action == "proposal_decide":
+                if self.console_auth_repository.get_admin(actor.email) is None:
+                    raise EditorPluginApiError("只有控制台管理员可以审批 Prompt 升级提案")
+                proposal_id = int(payload.get("proposal_id") or 0)
+                if proposal_id <= 0:
+                    raise EditorPluginApiError("proposal_id 必须为正整数")
+                return {"proposal": self.ai_text_self_upgrade_service.decide_prompt_proposal(
+                    proposal_id, decision=str(payload.get("decision") or ""), actor=actor.email,
+                    note=str(payload.get("note") or ""),
+                )}
             case_key = str(payload.get("case_key") or "").strip()
             if not case_key:
                 raise EditorPluginApiError("case_key 不能为空")
             if action == "detail":
                 return {"item": self.ai_text_self_upgrade_repository.detail(case_key)}
             if action == "decide":
-                return {"item": self.ai_text_self_upgrade_repository.decide(
-                    case_key,
-                    decision=str(payload.get("decision") or ""),
-                    actor=actor.email,
-                    note=str(payload.get("note") or ""),
-                )}
+                raise EditorPluginApiError("浮士德案例不再进行人工正确性复核；请在 Prompt 升级提案中逐条审批")
             if action == "delete":
                 if self.console_auth_repository.get_admin(actor.email) is None:
                     raise EditorPluginApiError("只有控制台管理员可以删除浮士德案例")

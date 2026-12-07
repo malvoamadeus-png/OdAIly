@@ -13,7 +13,7 @@ from packages.x_processing.ai_client import OpenAIResponsesClient, TextGeneratio
 from packages.x_processing.telegram import TelegramClient, skipped_telegram_result
 
 from .models import AuditorResult, AuditorTask
-from .prompts import AUDITOR_PROMPT_VERSION, AUDITOR_SCHEMA, auditor_result_to_dict, build_auditor_prompt, parse_auditor_output
+from .prompts import AUDITOR_INSTRUCTIONS, AUDITOR_PROMPT_VERSION, AUDITOR_SCHEMA, auditor_result_to_dict, build_auditor_prompt, parse_auditor_output
 from .repository import AuditorRepository
 
 
@@ -57,16 +57,20 @@ class AuditorWorker:
         )
 
     def run_once(self) -> AuditorRunResult:
+        from packages.ai_text_self_upgrade.prompt_runtime import resolve_prompt
+
+        instructions, prompt_revision = resolve_prompt("auditor.text", AUDITOR_INSTRUCTIONS)
+        prompt_version = AUDITOR_PROMPT_VERSION if prompt_revision.endswith(":v1") else f"{AUDITOR_PROMPT_VERSION}+{prompt_revision}"
         task = self.repository.claim_task(
             worker_id=self.worker_id,
-            prompt_version=AUDITOR_PROMPT_VERSION,
+            prompt_version=prompt_version,
             lookback_minutes=self.settings.lookback_minutes,
         )
         if task is None:
             self._heartbeat(success=True, metadata={"processed": 0})
             return AuditorRunResult(processed=0, passed=0, flagged=0, failed=0, message="no ready auditor task")
         try:
-            result = self._process_task(task)
+            result = self._process_task(task, instructions=instructions, prompt_version=prompt_version)
             self._heartbeat(success=True, metadata={"processed": 1, "source_item_id": task.source_item_id, "result": result.message})
             return result
         except Exception as exc:
@@ -101,10 +105,10 @@ class AuditorWorker:
                 print(f"[odaily] auditor round failed: {exc}")
             time.sleep(self.settings.worker_idle_sleep_seconds)
 
-    def _process_task(self, task: AuditorTask) -> AuditorRunResult:
+    def _process_task(self, task: AuditorTask, *, instructions: str | None = None, prompt_version: str = AUDITOR_PROMPT_VERSION) -> AuditorRunResult:
         raw_output = self.ai_client.generate_text(
             model=self.settings.model,
-            prompt=build_auditor_prompt(task),
+            prompt=build_auditor_prompt(task, instructions),
             text_format=AUDITOR_SCHEMA,
             reasoning_effort=self.settings.reasoning_effort,
         )
@@ -114,7 +118,7 @@ class AuditorWorker:
             self.repository.complete_passed(
                 task,
                 model=self.settings.model,
-                prompt_version=AUDITOR_PROMPT_VERSION,
+                prompt_version=prompt_version,
                 raw_output=raw_output,
                 result=result_payload,
             )
@@ -125,7 +129,7 @@ class AuditorWorker:
         self.repository.complete_flagged(
             task,
             model=self.settings.model,
-            prompt_version=AUDITOR_PROMPT_VERSION,
+            prompt_version=prompt_version,
             raw_output=raw_output,
             result=result_payload,
             telegram_text=telegram_text,

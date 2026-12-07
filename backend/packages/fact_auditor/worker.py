@@ -43,9 +43,12 @@ class FactAuditorWorker:
                 component=component, worker_id=worker_id, status=status, success=success, error=error, metadata=metadata))
 
     def run_once(self) -> dict[str, Any] | None:
+        from packages.ai_text_self_upgrade.prompt_runtime import fact_prompt_snapshot
+
+        prompt_snapshot, policy_version, prompt_versions = fact_prompt_snapshot()
         task = self.repository.claim(worker_id=self.worker_id, lookback_minutes=self.settings.lookback_minutes,
             max_attempts=self.settings.max_attempts, start_after=self.settings.start_after,
-            lock_seconds=max(60, int(self.settings.request_timeout + 60)))
+            lock_seconds=max(60, int(self.settings.request_timeout + 60)), policy_version=policy_version)
         if task is None:
             self.heartbeat.send(status="ok", success=True, metadata={"processed": 0})
             return None
@@ -65,7 +68,8 @@ class FactAuditorWorker:
             else:
                 result = self.engine.review(title=task["title"] or "", content=task["content"],
                     original_loader=lambda: resolve_original(self.repository.path, task, linked),
-                    source_item_id=str(task["source_item_id"]))
+                    source_item_id=str(task["source_item_id"]), prompt_snapshot=prompt_snapshot,
+                    prompt_versions=prompt_versions)
         except Exception as exc:
             result = {"status": "failed", "reason": "", "summary": "事实审查执行失败", "error": str(exc)[:1000], "stages": {}}
         saved = self.repository.save(task, result, worker_id=self.worker_id)

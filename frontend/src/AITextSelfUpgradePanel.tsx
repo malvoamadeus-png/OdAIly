@@ -1,19 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, ExternalLink, RefreshCcw, X, EyeOff, Trash2 } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, ExternalLink, RefreshCcw, X, Trash2, FileDiff } from 'lucide-react';
 import {
-  decideAITextSelfUpgradeItem,
   deleteAITextSelfUpgradeItem,
   getAITextSelfUpgradeItem,
+  getAITextSelfUpgradeProposal,
+  listAITextSelfUpgradeProposals,
   listAITextSelfUpgradeItems,
+  decideAITextSelfUpgradeProposal,
   type AITextSelfUpgradeItem,
   type AITextSelfUpgradeListItem,
   type AITextSelfUpgradePage,
+  type AITextSelfUpgradePromptProposal,
+  type AITextSelfUpgradeProposalPage,
 } from './xCaptureStore';
 import './aiTextSelfUpgrade.css';
 
 const PAGE_SIZE = 30;
 const DECISION_LABELS: Record<string, string> = {
-  pending: '待审', accepted: '历史决定：接受AI判断', rejected: '历史决定：驳回AI判断', ignored: '已忽略',
+  pending: '不做逐案人工复核', accepted: '历史决定：接受AI判断', rejected: '历史决定：驳回AI判断', ignored: '历史决定：忽略',
   reviewer_correct: '审核者正确', writer_correct: '原文正确',
 };
 const VERDICT_LABELS: Record<string, string> = {
@@ -32,11 +36,11 @@ const REVIEWER_LABELS: Record<string, string> = {
 };
 
 export default function AITextSelfUpgradePanel({ refreshToken = 0 }: { refreshToken?: number }) {
+  const [activeTab, setActiveTab] = useState<'proposals' | 'cases'>('proposals');
   const [page, setPage] = useState<AITextSelfUpgradePage | null>(null);
   const [selected, setSelected] = useState<AITextSelfUpgradeItem | null>(null);
   const [status, setStatus] = useState('pending');
   const [offset, setOffset] = useState(0);
-  const [note, setNote] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -47,7 +51,7 @@ export default function AITextSelfUpgradePanel({ refreshToken = 0 }: { refreshTo
     setLoading(true);
     setError('');
     try {
-      const result = await listAITextSelfUpgradeItems({ scope: 'manual_recent', status, offset, limit: PAGE_SIZE });
+      const result = await listAITextSelfUpgradeItems({ status, offset, limit: PAGE_SIZE });
       if (version === requestVersion.current) setPage(result);
     } catch (err) {
       if (version === requestVersion.current) setError(err instanceof Error ? err.message : String(err));
@@ -62,23 +66,17 @@ export default function AITextSelfUpgradePanel({ refreshToken = 0 }: { refreshTo
     try {
       const detail = await getAITextSelfUpgradeItem(item.case_key);
       setSelected(detail);
-      setNote(detail.decision_note || '');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   }
 
-  async function decide(decision: 'reviewer_correct' | 'writer_correct' | 'ignored') {
-    if (!selected) return;
-    setSaving(true);
-    setError('');
+  async function openCase(caseKey: string) {
     try {
-      setSelected(await decideAITextSelfUpgradeItem(selected.case_key, decision, note));
-      await load();
+      setSelected(await getAITextSelfUpgradeItem(caseKey));
+      setActiveTab('cases');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
     }
   }
 
@@ -102,15 +100,17 @@ export default function AITextSelfUpgradePanel({ refreshToken = 0 }: { refreshTo
 
   return (
     <section className="aiTextUpgrade">
+      <div className="aiTextUpgradeTabs">
+        <button className={activeTab === 'proposals' ? 'selected' : ''} type="button" onClick={() => setActiveTab('proposals')}><FileDiff size={16} /> Prompt升级提案</button>
+        <button className={activeTab === 'cases' ? 'selected' : ''} type="button" onClick={() => setActiveTab('cases')}>逐案审核记录</button>
+      </div>
+      {activeTab === 'proposals' ? <PromptProposalPanel refreshToken={refreshToken} onOpenCase={openCase} /> : <>
       <div className="aiTextUpgradeToolbar">
-        <label><span>人工决定</span><select value={status} onChange={(event) => { setStatus(event.target.value); setOffset(0); }}>
-          <option value="pending">待审</option>
-          <option value="confirmed">已最终审核</option>
-          <option value="ignored">已忽略</option>
+        <label><span>案例状态</span><select value={status} onChange={(event) => { setStatus(event.target.value); setOffset(0); }}>
+          <option value="pending">未记录历史人工结论</option>
           <option value="legacy">历史决定</option>
           <option value="all">全部</option>
         </select></label>
-        <span>研究样本：{page?.confirmed_count || 0} 条人工确认</span>
         <span className="aiTextUpgradeRun">
           {latestRun
             ? `上次批次 ${formatDate(latestRun.started_at)} · 新增 ${latestRun.cases_found} · 完成 ${latestRun.cases_completed} · 待重试 ${latestRun.cases_failed} · 未关联 ${latestRun.cases_unlinked}`
@@ -233,20 +233,15 @@ export default function AITextSelfUpgradePanel({ refreshToken = 0 }: { refreshTo
               </div>
             </details>
             <div className="aiTextUpgradeDecisionMeaning">
-              人工确认审核意见正确或原文无误的案例计入研究样本。
+              浮士德逐案结论按正确处理。人工只审批独立的通用 Prompt 升级提案；此处不再复核浮士德结论。
             </div>
-            <label className="aiTextUpgradeNote"><span>决定备注（可选）</span><textarea value={note} onChange={(event) => setNote(event.target.value)} rows={2} maxLength={2000} /></label>
-            <div className="aiTextUpgradeActions">
-              <button className="primaryButton" type="button" disabled={saving} onClick={() => void decide('reviewer_correct')}><Check size={16} /> 审核者正确</button>
-              <button className="secondaryButton" type="button" disabled={saving} onClick={() => void decide('writer_correct')}><X size={16} /> 原文正确</button>
-              <button className="secondaryButton" type="button" disabled={saving} onClick={() => void decide('ignored')}><EyeOff size={16} /> 忽略</button>
-            </div>
-            {selected.decisions?.length ? <section className="aiTextUpgradeHistory"><h3>决定历史</h3>{selected.decisions.map((decision, index) => <article key={`${decision.decided_at}-${index}`}>
+            {selected.decisions?.length ? <section className="aiTextUpgradeHistory"><h3>历史人工决定（只读）</h3>{selected.decisions.map((decision, index) => <article key={`${decision.decided_at}-${index}`}>
               <time>{formatDate(decision.decided_at)}</time><strong>{decision.actor} · {decision.legacy && decision.decision === 'ignored' ? '历史决定：忽略' : DECISION_LABELS[decision.decision] || decision.decision}</strong><p>{decision.note || '无备注'}</p>
             </article>)}</section> : null}
           </>}
         </aside>
       </div>
+      </>}
     </section>
   );
 }
@@ -255,6 +250,159 @@ function decisionLabel(item: AITextSelfUpgradeListItem): string {
   if (item.human_resolution) return DECISION_LABELS[item.human_resolution];
   if (item.human_decision === 'ignored') return '历史决定：忽略';
   return DECISION_LABELS[item.human_decision];
+}
+
+function PromptProposalPanel({ refreshToken, onOpenCase }: { refreshToken: number; onOpenCase: (caseKey: string) => void }) {
+  const [page, setPage] = useState<AITextSelfUpgradeProposalPage | null>(null);
+  const [selected, setSelected] = useState<AITextSelfUpgradePromptProposal | null>(null);
+  const [status, setStatus] = useState('pending');
+  const [offset, setOffset] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const requestVersion = useRef(0);
+
+  async function load() {
+    const version = ++requestVersion.current;
+    setLoading(true);
+    setError('');
+    try {
+      const result = await listAITextSelfUpgradeProposals({ status, offset, limit: PAGE_SIZE });
+      if (version === requestVersion.current) setPage(result);
+    } catch (err) {
+      if (version === requestVersion.current) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (version === requestVersion.current) setLoading(false);
+    }
+  }
+
+  useEffect(() => { void load(); return () => { requestVersion.current += 1; }; }, [refreshToken, status, offset]);
+
+  async function openProposal(item: AITextSelfUpgradePromptProposal) {
+    try {
+      setSelected(await getAITextSelfUpgradeProposal(item.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function decide(decision: 'approve' | 'reject') {
+    if (!selected || saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      setSelected(await decideAITextSelfUpgradeProposal(selected.id, decision));
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      try { setSelected(await getAITextSelfUpgradeProposal(selected.id)); } catch { /* preserve the approval error */ }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const latest = page?.latest_run;
+  return <>
+    <div className="aiTextUpgradeToolbar">
+      <label><span>提案状态</span><select value={status} onChange={(event) => { setStatus(event.target.value); setOffset(0); }}>
+        <option value="pending">待人工确认</option>
+        <option value="approved">已批准，激活待完成</option>
+        <option value="activated">已激活</option>
+        <option value="rejected">已拒绝</option>
+        <option value="stale">Prompt 已变化</option>
+        <option value="failed">激活失败</option>
+        <option value="all">全部</option>
+      </select></label>
+      <span>每 48 小时归纳一次 · 下次归纳 {page?.schedule ? formatDate(page.schedule.next_at) : '—'}</span>
+      <span className="aiTextUpgradeRun">{latest ? `上次归纳：处理 ${latest.cases_found} 条案例 · 提出 ${latest.proposals_created} 条` : '等待首次归纳'}</span>
+      <button className="iconButton" type="button" title="刷新提案" onClick={() => void load()}><RefreshCcw size={16} /></button>
+    </div>
+    {error && <div className="notice error" role="alert">{error}</div>}
+    {latest?.error && <div className="notice error" role="status">最近归纳失败：{latest.error}</div>}
+    <div className="aiTextUpgradeColumns">
+      <div className="aiTextUpgradeList" aria-busy={loading}>
+        {page?.items.map((item) => (
+          <button className={selected?.id === item.id ? 'aiTextUpgradeRow selected' : 'aiTextUpgradeRow'} type="button" key={item.id} onClick={() => void openProposal(item)}>
+            <span className="aiTextUpgradeRowTitle"><strong>{item.title}</strong><span className={`aiTextUpgradeStatus ${item.status}`}>{proposalStatusLabel(item.status)}</span></span>
+            <span className="aiTextUpgradeRowMeta"><span>{targetPromptLabel(item.target_prompt)} · {item.case_keys.length} 个案例</span><time>{formatDate(item.created_at)}</time></span>
+            <span className="aiTextUpgradeSummary">{item.general_rule}</span>
+          </button>
+        ))}
+        {!loading && !page?.items.length && <div className="aiTextUpgradeEmpty">当前没有符合筛选条件的提案。</div>}
+        <div className="aiTextUpgradePagination">
+          <button className="secondaryButton" type="button" disabled={offset === 0 || loading} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}><ChevronLeft size={16} /> 上一页</button>
+          <span>{page?.total || 0} 条提案</span>
+          <button className="secondaryButton" type="button" disabled={!page || offset + PAGE_SIZE >= page.total || loading} onClick={() => setOffset((value) => value + PAGE_SIZE)}>下一页 <ChevronRight size={16} /></button>
+        </div>
+      </div>
+      <aside className="aiTextUpgradeDetail">
+        {!selected ? <div className="aiTextUpgradeEmpty">选择一条提案，查看修改前后内容和来源案例。</div> : <>
+          <header className="aiTextUpgradeDetailHeader"><div><span>#{selected.id} · {targetPromptLabel(selected.target_prompt)} · {proposalStatusLabel(selected.status)}</span><h2>{selected.title}</h2></div></header>
+          <section className="aiTextUpgradeSection"><h3>通用规则</h3><p>{selected.general_rule}</p><h3>归纳理由</h3><p>{selected.rationale}</p></section>
+          <section className="aiTextUpgradeSection">
+            <h3>具体修改操作 · {proposalOperationLabel(selected.operation)}</h3>
+            <div className="aiTextUpgradePatch">
+              <strong>{selected.operation === 'insert_after' ? '定位锚点' : '匹配并修改的原文'}</strong>
+              <pre>{selected.anchor || '无'}</pre>
+              {selected.operation === 'delete' ? <p>确认后删除以上内容。</p> : <>
+                <strong>{selected.operation === 'insert_after' ? '在锚点后添加' : '替换为'}</strong>
+                <pre>{selected.replacement || '无'}</pre>
+              </>}
+            </div>
+          </section>
+          <section className="aiTextUpgradeSection">
+            <h3>修改前后 Prompt</h3>
+            <div className="aiTextUpgradeDiff">
+              <div><strong>修改前</strong><pre>{selected.before_prompt || selected.anchor || '无'}</pre></div>
+              <div><strong>修改后</strong><pre>{selected.after_prompt || selected.replacement || '无'}</pre></div>
+            </div>
+          </section>
+          <section className="aiTextUpgradeSection"><h3>来源案例（{selected.case_summaries.length}）</h3>
+            {selected.case_summaries.map((source) => {
+              const href = source.source_item_id ? `https://www.odaily.news/zh-CN/newsflash/${encodeURIComponent(source.source_item_id)}` : null;
+              return <article className="aiTextUpgradeProposalSource" key={source.case_key}>
+                <div>
+                  <strong>{source.title || source.case_key}</strong>
+                  <span>案例 {source.case_key.slice(0, 12)} · {REVIEWER_LABELS[source.source_type]} · {VERDICT_LABELS[source.verdict] || source.verdict} · {formatDate(source.published_at)}</span>
+                  {source.reviewer_summary && <p>{source.reviewer_summary}</p>}
+                  {source.faust_rationale && <p>浮士德理由：{source.faust_rationale}</p>}
+                  {source.faust_evidence?.map((evidence, index) => <blockquote key={`${evidence.location}-${index}`}>
+                    <span>{EVIDENCE_LABELS[evidence.location] || evidence.location}</span><q>{evidence.quote}</q><p>{evidence.explanation}</p>
+                  </blockquote>)}
+                  <button className="aiTextUpgradeCaseLink" type="button" onClick={() => onOpenCase(source.case_key)}>查看浮士德案例</button>
+                </div>
+                {href && <a href={href} target="_blank" rel="noreferrer" title="打开来源快讯"><ExternalLink size={15} /></a>}
+              </article>;
+            })}
+          </section>
+          {selected.error && <div className="notice error" role="status">{selected.error}</div>}
+          {selected.status === 'pending' && <div className="aiTextUpgradeActions">
+            <button className="primaryButton" type="button" disabled={saving} onClick={() => void decide('approve')}><Check size={16} /> 确认并立即激活</button>
+            <button className="secondaryButton" type="button" disabled={saving} onClick={() => void decide('reject')}><X size={16} /> 拒绝提案</button>
+          </div>}
+          {selected.reviewed_by && <small>由 {selected.reviewed_by} 于 {formatDate(selected.reviewed_at || null)} 处理</small>}
+        </>}
+      </aside>
+    </div>
+  </>;
+}
+
+function targetPromptLabel(target: string): string {
+  if (target.startsWith('writer1:')) return `编写者1 · ${target.slice('writer1:'.length)}`;
+  return ({
+    'auditor.text': '文本审查者',
+    'fact_auditor.screening': '事实审查者 · 范围筛选',
+    'fact_auditor.comparison': '事实审查者 · 原文比对',
+    'fact_auditor.search': '事实审查者 · 外部搜索',
+  } as Record<string, string>)[target] || target;
+}
+
+function proposalStatusLabel(status: string): string {
+  return ({ pending: '待确认', approved: '激活处理中', activated: '已激活', rejected: '已拒绝', stale: '已过期', failed: '激活失败' } as Record<string, string>)[status] || status;
+}
+
+function proposalOperationLabel(operation: AITextSelfUpgradePromptProposal['operation']): string {
+  return ({ insert_after: '在指定位置添加规则', replace: '替换指定内容', delete: '删除指定内容' })[operation];
 }
 
 function verdictLabel(item: AITextSelfUpgradeListItem): string {

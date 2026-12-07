@@ -59,6 +59,7 @@ def claim_candidate_sql() -> str:
     return f"""SELECT fc.* FROM fact_checks fc INDEXED BY idx_fact_checks_due
         CROSS JOIN odaily_reference_items r
         WHERE fc.status IN ('pending','failed','processing') AND r.source_item_id=fc.source_item_id
+          AND fc.policy_version=?
           AND fc.id={current_check_id_sql()} AND fc.attempts<?
           AND (fc.status='pending' OR (fc.status='failed' AND julianday(fc.next_attempt_at)<=julianday(?))
             OR (fc.status='processing' AND julianday(fc.locked_until)<julianday(?)))
@@ -85,7 +86,7 @@ class FactReviewRepository:
         with connect_sqlite(path) as conn:
             conn.executescript(SCHEMA_SQL)
 
-    def claim(self, *, worker_id: str, lookback_minutes: int, max_attempts: int, start_after: str = "", lock_seconds: int = 600) -> dict[str, Any] | None:
+    def claim(self, *, worker_id: str, lookback_minutes: int, max_attempts: int, start_after: str = "", lock_seconds: int = 600, policy_version: str = POLICY_VERSION) -> dict[str, Any] | None:
         now = datetime.now(UTC)
         now_iso = now.isoformat()
         cutoff = (now - timedelta(minutes=lookback_minutes)).isoformat()
@@ -100,16 +101,17 @@ class FactReviewRepository:
                 AND julianday(r.published_at)<=julianday(?)
                 AND (?='' OR julianday(r.published_at)>=julianday(?))
                 AND NOT EXISTS(SELECT 1 FROM fact_checks c WHERE c.source_item_id=r.source_item_id
-                  AND c.title IS r.title AND c.content=r.content AND c.source_locator={locator_sql()})
+                  AND c.title IS r.title AND c.content=r.content AND c.source_locator={locator_sql()}
+                  AND c.policy_version=?)
                 ORDER BY julianday(r.published_at) DESC LIMIT 1""",
-                (cutoff, now_iso, start_after, start_after)).fetchone()
+                (cutoff, now_iso, start_after, start_after, policy_version)).fetchone()
             if row:
                 digest = hashlib.sha256(json.dumps([row["title"], row["content"], row["source_locator"]], ensure_ascii=False).encode()).hexdigest()
                 conn.execute("""INSERT OR IGNORE INTO fact_checks
                     (source_item_id,content_hash,policy_version,title,content,source_url,source_locator,published_at)
-                    VALUES(?,?,?,?,?,?,?,?)""", (row["source_item_id"], digest, POLICY_VERSION, row["title"], row["content"], row["source_url"], row["source_locator"], row["published_at"]))
+                    VALUES(?,?,?,?,?,?,?,?)""", (row["source_item_id"], digest, policy_version, row["title"], row["content"], row["source_url"], row["source_locator"], row["published_at"]))
             # Ignore obsolete pending/failed versions once the published copy changes.
-            selected = conn.execute(claim_candidate_sql(), (max_attempts, now_iso, now_iso)).fetchone()
+            selected = conn.execute(claim_candidate_sql(), (policy_version, max_attempts, now_iso, now_iso)).fetchone()
             if selected is None:
                 conn.commit()
                 return None
@@ -135,6 +137,9 @@ class FactReviewRepository:
             conn.commit()
 
     def retry(self, check_id: int) -> dict[str, Any]:
+        from packages.ai_text_self_upgrade.prompt_runtime import fact_prompt_snapshot
+
+        _prompts, current_policy_version, _prompt_versions = fact_prompt_snapshot()
         with connect_sqlite(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(f"SELECT fc.* FROM odaily_reference_items r {current_join()} WHERE fc.id=?", (check_id,)).fetchone()
@@ -142,13 +147,13 @@ class FactReviewRepository:
                 raise ValueError("只能重新审查当前稿件版本")
             if row["status"] in {"pending", "processing"}:
                 raise ValueError("该稿件已在等待或执行审查")
-            if row["policy_version"] != POLICY_VERSION:
+            if row["policy_version"] != current_policy_version:
                 reference = conn.execute(f"SELECT r.*, {locator_sql()} AS source_locator FROM odaily_reference_items r WHERE r.source_item_id=?", (row["source_item_id"],)).fetchone()
                 digest = hashlib.sha256(json.dumps([reference["title"], reference["content"], reference["source_locator"]], ensure_ascii=False).encode()).hexdigest()
                 conn.execute("""INSERT OR IGNORE INTO fact_checks
                     (source_item_id,content_hash,policy_version,title,content,source_url,source_locator,published_at)
-                    VALUES(?,?,?,?,?,?,?,?)""", (reference["source_item_id"], digest, POLICY_VERSION, reference["title"], reference["content"], reference["source_url"], reference["source_locator"], reference["published_at"]))
-                row = conn.execute("SELECT * FROM fact_checks WHERE source_item_id=? AND content_hash=? AND policy_version=?", (reference["source_item_id"], digest, POLICY_VERSION)).fetchone()
+                    VALUES(?,?,?,?,?,?,?,?)""", (reference["source_item_id"], digest, current_policy_version, reference["title"], reference["content"], reference["source_url"], reference["source_locator"], reference["published_at"]))
+                row = conn.execute("SELECT * FROM fact_checks WHERE source_item_id=? AND content_hash=? AND policy_version=?", (reference["source_item_id"], digest, current_policy_version)).fetchone()
             conn.execute("""UPDATE fact_checks SET status='pending',attempts=0,next_attempt_at=NULL,last_error=NULL,
                 locked_by=NULL,locked_until=NULL,result_json='{}',summary='已请求重新审查',updated_at=? WHERE id=?""",
                 (datetime.now(UTC).isoformat(), row["id"]))

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_items (
  analysis_prompt_version text, verdict text, confidence text, rationale text, evidence_json jsonb NOT NULL DEFAULT '[]'::jsonb,
  analysis_error text, attempt_count integer NOT NULL DEFAULT 0, human_decision text NOT NULL DEFAULT 'pending',
  decision_by text, decision_note text, decided_at timestamptz, human_resolution text,
+ analysis_completed_at timestamptz, prompt_proposal_run_key text,
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(), updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS idx_ai_text_upgrade_queue ON ai_text_self_upgrade_items(analysis_status,created_at,id);
@@ -61,6 +62,34 @@ ALTER TABLE ai_text_self_upgrade_manual_rejections ALTER COLUMN auditor_check_id
 CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_text_upgrade_manual_rejection_identity ON ai_text_self_upgrade_manual_rejections(source_type,review_id)
 """
 GENERALIZED_MANUAL_REJECTIONS_CHECKSUM = hashlib.sha256(GENERALIZED_MANUAL_REJECTIONS_SQL.encode()).hexdigest()
+PROMPT_UPGRADES_SQL = """
+ALTER TABLE ai_text_self_upgrade_items ADD COLUMN IF NOT EXISTS analysis_completed_at timestamptz;
+ALTER TABLE ai_text_self_upgrade_items ADD COLUMN IF NOT EXISTS prompt_proposal_run_key text;
+CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_proposal_runs(
+ run_key text PRIMARY KEY,status text NOT NULL CHECK(status IN ('running','completed','failed')),
+ started_at timestamptz NOT NULL,completed_at timestamptz,cases_found integer NOT NULL DEFAULT 0,
+ proposals_created integer NOT NULL DEFAULT 0,error text,retry_after timestamptz
+);
+CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_prompt_proposals(
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,proposal_key text NOT NULL UNIQUE,run_key text NOT NULL,
+ target_prompt text NOT NULL,title text NOT NULL,general_rule text NOT NULL,rationale text NOT NULL,
+ operation text NOT NULL CHECK(operation IN ('insert_after','replace','delete')),anchor text NOT NULL,
+ replacement text NOT NULL DEFAULT '',before_prompt text NOT NULL,after_prompt text NOT NULL,
+ base_version text NOT NULL,base_content_sha256 text NOT NULL,case_keys_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+ case_summaries_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+ status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','activated','rejected','stale','failed')),
+ reviewed_by text,reviewed_at timestamptz,review_note text,activated_version text,error text,
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp(),updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_text_upgrade_proposals ON ai_text_self_upgrade_prompt_proposals(status,created_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_prompt_versions(
+ target_key text NOT NULL,version_number integer NOT NULL,content text NOT NULL,active boolean NOT NULL DEFAULT false,
+ proposal_key text,activated_by text,created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(target_key,version_number)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_faust_active_prompt_target ON ai_text_self_upgrade_prompt_versions(target_key) WHERE active;
+"""
+PROMPT_UPGRADES_CHECKSUM = hashlib.sha256(PROMPT_UPGRADES_SQL.encode()).hexdigest()
 
 
 def _now() -> str:
@@ -95,6 +124,16 @@ def _item(row: Any) -> dict[str, Any]:
     return result
 
 
+def _proposal(row: Any) -> dict[str, Any]:
+    result = dict(row)
+    result["case_keys"] = _decode(result.pop("case_keys_json", []), [])
+    result["case_summaries"] = _decode(result.pop("case_summaries_json", []), [])
+    for key, value in tuple(result.items()):
+        if isinstance(value, datetime):
+            result[key] = value.isoformat()
+    return result
+
+
 class PostgresAITextSelfUpgradeRepository:
     def __init__(self, *, schema: str = "system_observability", recover_inflight: bool = False) -> None:
         self.schema = schema
@@ -116,6 +155,7 @@ class PostgresAITextSelfUpgradeRepository:
                 PostgresMigration(3, "AI text self-upgrade manual rejection queue", MANUAL_REJECTIONS_CHECKSUM, lambda connection: [connection.execute(statement) for statement in MANUAL_REJECTIONS_SQL.split(";") if statement.strip()]),
                 PostgresMigration(4, "AI text self-upgrade independent manual snapshots", NULLABLE_TASK_ID_CHECKSUM, lambda connection: connection.execute(NULLABLE_TASK_ID_SQL)),
                 PostgresMigration(5, "Generalized Faust manual rejection queue", GENERALIZED_MANUAL_REJECTIONS_CHECKSUM, lambda connection: [connection.execute(statement) for statement in GENERALIZED_MANUAL_REJECTIONS_SQL.split(";") if statement.strip()]),
+                PostgresMigration(6, "Faust generalized prompt proposals", PROMPT_UPGRADES_CHECKSUM, lambda connection: [connection.execute(statement) for statement in PROMPT_UPGRADES_SQL.split(";") if statement.strip()]),
             ))
 
     def initialize(self, *, recover_inflight: bool = True) -> None:
@@ -124,6 +164,11 @@ class PostgresAITextSelfUpgradeRepository:
             stamp = _now()
             conn.execute("INSERT INTO ai_text_self_upgrade_state(state_key,state_value,updated_at) VALUES('enabled_at',COALESCE((SELECT state_value FROM ai_text_self_upgrade_state WHERE state_key='fact_enabled_at'),%s),clock_timestamp()) ON CONFLICT(state_key) DO NOTHING", (stamp,))
             conn.execute("INSERT INTO ai_text_self_upgrade_state(state_key,state_value,updated_at) VALUES('fact_enabled_at',COALESCE((SELECT state_value FROM ai_text_self_upgrade_state WHERE state_key='enabled_at'),%s),clock_timestamp()) ON CONFLICT(state_key) DO NOTHING", (stamp,))
+            enabled = conn.execute("SELECT state_value FROM ai_text_self_upgrade_state WHERE state_key='prompt_proposal_enabled_at'").fetchone()
+            if enabled is None:
+                next_at = stamp
+                conn.execute("INSERT INTO ai_text_self_upgrade_state(state_key,state_value,updated_at) VALUES('prompt_proposal_enabled_at',%s,clock_timestamp())", (stamp,))
+                conn.execute("INSERT INTO ai_text_self_upgrade_state(state_key,state_value,updated_at) VALUES('prompt_proposal_next_at',%s,clock_timestamp())", (next_at,))
         if recover_inflight:
             self.recover_inflight()
 
@@ -413,8 +458,13 @@ class PostgresAITextSelfUpgradeRepository:
                         if tombstone:
                             return "__deleted__"
                         review_conn.execute(
-                            "UPDATE ai_text_self_upgrade_items SET audit_result_json=jsonb_set(audit_result_json,'{manual_rejection}',%s::jsonb,true),updated_at=clock_timestamp() WHERE case_key=%s",
+                            "UPDATE ai_text_self_upgrade_items SET audit_result_json=jsonb_set(audit_result_json,'{manual_rejection}',%s::jsonb,true),prompt_proposal_run_key=NULL,updated_at=clock_timestamp() WHERE case_key=%s",
                             (_json(audit_result["manual_rejection"]), key),
+                        )
+                        review_conn.execute(
+                            """UPDATE ai_text_self_upgrade_prompt_proposals SET status='stale',error='来源案例后续进入人工与审核者冲突范围',updated_at=clock_timestamp()
+                               WHERE status='pending' AND case_keys_json ? %s""",
+                            (key,),
                         )
                         exists = review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_items WHERE case_key=%s", (key,)).fetchone()
                     if not exists:
@@ -528,8 +578,13 @@ class PostgresAITextSelfUpgradeRepository:
                 if review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_deleted_cases WHERE case_key=%s", (case["case_key"],)).fetchone():
                     return "__deleted__"
                 review_conn.execute(
-                    "UPDATE ai_text_self_upgrade_items SET audit_result_json=jsonb_set(audit_result_json,'{manual_rejection}',%s::jsonb,true),updated_at=clock_timestamp() WHERE case_key=%s",
+                    "UPDATE ai_text_self_upgrade_items SET audit_result_json=jsonb_set(audit_result_json,'{manual_rejection}',%s::jsonb,true),prompt_proposal_run_key=NULL,updated_at=clock_timestamp() WHERE case_key=%s",
                     (_json(case["audit_result"]["manual_rejection"]), case["case_key"]),
+                )
+                review_conn.execute(
+                    """UPDATE ai_text_self_upgrade_prompt_proposals SET status='stale',error='来源案例后续进入人工与审核者冲突范围',updated_at=clock_timestamp()
+                       WHERE status='pending' AND case_keys_json ? %s""",
+                    (case["case_key"],),
                 )
                 exists = review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_items WHERE case_key=%s", (case["case_key"],)).fetchone()
             if not exists:
@@ -587,7 +642,7 @@ class PostgresAITextSelfUpgradeRepository:
 
     def complete_analysis(self, case_key: str, *, model: str, prompt_version: str, result: dict[str, Any]) -> None:
         verdict = None if result["verdict"] == "inconclusive" else result["verdict"]
-        with self.connect() as conn: conn.execute("UPDATE ai_text_self_upgrade_items SET analysis_status='completed',analysis_model=%s,analysis_prompt_version=%s,verdict=%s,confidence=%s,rationale=%s,evidence_json=%s::jsonb,analysis_error=NULL,updated_at=clock_timestamp() WHERE case_key=%s", (model,prompt_version,verdict,result["confidence"],result["rationale"],_json(result["evidence"]),case_key))
+        with self.connect() as conn: conn.execute("UPDATE ai_text_self_upgrade_items SET analysis_status='completed',analysis_model=%s,analysis_prompt_version=%s,verdict=%s,confidence=%s,rationale=%s,evidence_json=%s::jsonb,analysis_error=NULL,analysis_completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE case_key=%s", (model,prompt_version,verdict,result["confidence"],result["rationale"],_json(result["evidence"]),case_key))
     def fail_analysis(self, case_key: str, *, error: str) -> None:
         with self.connect() as conn: conn.execute("UPDATE ai_text_self_upgrade_items SET analysis_status='failed',analysis_error=%s,updated_at=clock_timestamp() WHERE case_key=%s", (error[:2000],case_key))
 
@@ -657,6 +712,137 @@ class PostgresAITextSelfUpgradeRepository:
                 if not conn.execute("SELECT 1 FROM ai_text_self_upgrade_items WHERE case_key=%s FOR UPDATE",(case_key,)).fetchone(): raise ValueError("自我审核案例不存在")
                 conn.execute("UPDATE ai_text_self_upgrade_items SET human_resolution=%s,decision_by=%s,decision_note=%s,decided_at=clock_timestamp(),updated_at=clock_timestamp() WHERE case_key=%s",(decision,actor[:200],note[:2000],case_key)); conn.execute("INSERT INTO ai_text_self_upgrade_resolutions(case_key,decision,actor,note,decided_at) VALUES(%s,%s,%s,%s,clock_timestamp())",(case_key,decision,actor[:200],note[:2000]))
         return self.detail(case_key)
+
+    def prompt_proposal_schedule(self) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT state_key,state_value FROM ai_text_self_upgrade_state WHERE state_key IN ('prompt_proposal_enabled_at','prompt_proposal_next_at')").fetchall()
+        values = {str(row["state_key"]): str(row["state_value"]) for row in rows}
+        return {"enabled_at": values["prompt_proposal_enabled_at"], "next_at": values["prompt_proposal_next_at"]}
+
+    def start_prompt_proposal_run(self, run_key: str, *, now: str) -> bool:
+        with self.connect() as conn:
+            with conn.transaction():
+                row = conn.execute("SELECT status,retry_after FROM ai_text_self_upgrade_proposal_runs WHERE run_key=%s FOR UPDATE", (run_key,)).fetchone()
+                if row and row["status"] == "completed":
+                    return False
+                if row and row["status"] == "failed" and row["retry_after"] and row["retry_after"].isoformat() > now:
+                    return False
+                conn.execute(
+                    """INSERT INTO ai_text_self_upgrade_proposal_runs(run_key,status,started_at) VALUES(%s,'running',%s)
+                       ON CONFLICT(run_key) DO UPDATE SET status='running',started_at=excluded.started_at,completed_at=NULL,error=NULL,retry_after=NULL""",
+                    (run_key, now),
+                )
+                return True
+
+    def prompt_proposal_cases(self, *, since: str, limit: int = 40) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM ai_text_self_upgrade_items WHERE analysis_status='completed'
+                   AND created_at>=%s::timestamptz
+                   AND prompt_proposal_run_key IS NULL
+                   ORDER BY analysis_completed_at,id LIMIT %s""",
+                (since, max(1, min(int(limit), 1000))),
+            ).fetchall()
+        return [_item(row) for row in rows]
+
+    def fail_prompt_proposal_run(self, run_key: str, *, error: str, retry_after: str) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE ai_text_self_upgrade_proposal_runs SET status='failed',completed_at=clock_timestamp(),error=%s,retry_after=%s::timestamptz WHERE run_key=%s", (error[:2000], retry_after, run_key))
+
+    def complete_prompt_proposal_run(self, run_key: str, *, case_keys: list[str], proposals: list[dict[str, Any]], next_at: str) -> None:
+        now = _now()
+        with self.connect() as conn:
+            with conn.transaction():
+                for proposal in proposals:
+                    conn.execute(
+                        """INSERT INTO ai_text_self_upgrade_prompt_proposals(
+                           proposal_key,run_key,target_prompt,title,general_rule,rationale,operation,anchor,replacement,
+                           before_prompt,after_prompt,base_version,base_content_sha256,case_keys_json,case_summaries_json,
+                           status,created_at,updated_at)
+                           VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,'pending',%s,%s)
+                           ON CONFLICT(proposal_key) DO NOTHING""",
+                        (proposal["proposal_key"], run_key, proposal["target_prompt"], proposal["title"], proposal["general_rule"],
+                         proposal["rationale"], proposal["operation"], proposal["anchor"], proposal["replacement"],
+                         proposal["before_prompt"], proposal["after_prompt"], proposal["base_version"], proposal["base_content_sha256"],
+                         _json(proposal["case_keys"]), _json(proposal["case_summaries"]), now, now),
+                    )
+                if case_keys:
+                    conn.execute("UPDATE ai_text_self_upgrade_items SET prompt_proposal_run_key=%s WHERE case_key=ANY(%s) AND prompt_proposal_run_key IS NULL", (run_key, case_keys))
+                conn.execute("UPDATE ai_text_self_upgrade_prompt_proposal_runs SET status='completed',completed_at=clock_timestamp(),cases_found=%s,proposals_created=%s,error=NULL,retry_after=NULL WHERE run_key=%s", (len(case_keys), len(proposals), run_key))
+                conn.execute("UPDATE ai_text_self_upgrade_state SET state_value=%s,updated_at=clock_timestamp() WHERE state_key='prompt_proposal_next_at'", (next_at,))
+
+    def list_prompt_proposals(self, payload: dict[str, Any]) -> dict[str, Any]:
+        status = str(payload.get("status") or "pending")
+        if status not in {"pending", "approved", "activated", "rejected", "stale", "failed", "all"}:
+            raise ValueError("不支持的 Prompt 提案状态")
+        limit=max(1,min(100,int(payload.get("limit") or 30))); offset=max(0,int(payload.get("offset") or 0))
+        where="" if status=="all" else " WHERE status=%s"; params=() if status=="all" else (status,)
+        with self.connect() as conn:
+            total=int(conn.execute("SELECT COUNT(*) AS count FROM ai_text_self_upgrade_prompt_proposals"+where,params).fetchone()["count"])
+            rows=conn.execute("SELECT id,proposal_key,run_key,target_prompt,title,general_rule,rationale,operation,case_keys_json,case_summaries_json,status,reviewed_by,reviewed_at,activated_version,error,created_at,updated_at FROM ai_text_self_upgrade_prompt_proposals"+where+" ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,created_at DESC,id DESC LIMIT %s OFFSET %s",(*params,limit,offset)).fetchall()
+        return {"items":[_proposal(row) for row in rows],"total":total,"offset":offset,"limit":limit,"schedule":self.prompt_proposal_schedule(),"latest_run":self.latest_prompt_proposal_run()}
+
+    def latest_prompt_proposal_run(self) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row=conn.execute("SELECT * FROM ai_text_self_upgrade_proposal_runs ORDER BY started_at DESC LIMIT 1").fetchone()
+        if not row: return None
+        result=dict(row)
+        for key,value in tuple(result.items()):
+            if isinstance(value,datetime): result[key]=value.isoformat()
+        return result
+
+    def prompt_proposal_detail(self, proposal_id: int) -> dict[str, Any]:
+        with self.connect() as conn: row=conn.execute("SELECT * FROM ai_text_self_upgrade_prompt_proposals WHERE id=%s",(proposal_id,)).fetchone()
+        if row is None: raise ValueError("Prompt 升级提案不存在")
+        return _proposal(row)
+
+    def approved_prompt_proposals(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM ai_text_self_upgrade_prompt_proposals WHERE status='approved' ORDER BY reviewed_at,id LIMIT %s",
+                (max(1, min(int(limit), 100)),),
+            ).fetchall()
+        return [self.prompt_proposal_detail(int(row["id"])) for row in rows]
+
+    def decide_prompt_proposal(self, proposal_id: int, *, decision: str, actor: str, note: str = "") -> dict[str, Any]:
+        if decision not in {"approve","reject"}: raise ValueError("不支持的 Prompt 提案决定")
+        status="approved" if decision=="approve" else "rejected"
+        with self.connect() as conn:
+            result=conn.execute("UPDATE ai_text_self_upgrade_prompt_proposals SET status=%s,reviewed_by=%s,reviewed_at=clock_timestamp(),review_note=%s,updated_at=clock_timestamp() WHERE id=%s AND status='pending'",(status,actor[:200],note[:2000],proposal_id))
+            if result.rowcount!=1: raise ValueError("提案已被处理或不存在")
+        return self.prompt_proposal_detail(proposal_id)
+
+    def set_prompt_proposal_status(self, proposal_id: int, *, status: str, error: str | None = None, activated_version: str | None = None) -> None:
+        if status not in {"activated","stale","failed"}: raise ValueError("不支持的提案状态")
+        with self.connect() as conn:
+            conn.execute("UPDATE ai_text_self_upgrade_prompt_proposals SET status=%s,error=%s,activated_version=%s,updated_at=clock_timestamp() WHERE id=%s AND status='approved'",(status,error[:2000] if error else None,activated_version,proposal_id))
+
+    def get_or_seed_prompt_override(self, target_key: str, default_content: str) -> tuple[str, str]:
+        if not target_key or not default_content.strip(): raise ValueError("Prompt 目标和默认内容不能为空")
+        with self.connect() as conn:
+            with conn.transaction():
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("faust-prompt:" + target_key,))
+                row=conn.execute("SELECT version_number,content FROM ai_text_self_upgrade_prompt_versions WHERE target_key=%s AND active FOR UPDATE",(target_key,)).fetchone()
+                if row is None:
+                    conn.execute("INSERT INTO ai_text_self_upgrade_prompt_versions(target_key,version_number,content,active) VALUES(%s,1,%s,true)",(target_key,default_content))
+                    version,content=1,default_content
+                else: version,content=int(row["version_number"]),str(row["content"])
+        return content,f"{target_key}:v{version}"
+
+    def activate_prompt_override(self,target_key:str,*,expected_version:str,expected_sha256:str,content:str,actor:str,proposal_key:str)->str:
+        import hashlib
+        with self.connect() as conn:
+            with conn.transaction():
+                active=conn.execute("SELECT version_number,content,proposal_key FROM ai_text_self_upgrade_prompt_versions WHERE target_key=%s AND active FOR UPDATE",(target_key,)).fetchone()
+                if active and active["proposal_key"]==proposal_key and active["content"]==content:
+                    return f"{target_key}:v{active['version_number']}"
+                if active is None: raise ValueError("目标 Prompt 当前版本不存在")
+                current_version=f"{target_key}:v{active['version_number']}"; current_hash=hashlib.sha256(str(active["content"]).encode("utf-8")).hexdigest()
+                if current_version!=expected_version or current_hash!=expected_sha256: raise RuntimeError("目标 Prompt 已变化，请重新生成提案")
+                next_version=int(active["version_number"])+1
+                conn.execute("UPDATE ai_text_self_upgrade_prompt_versions SET active=false WHERE target_key=%s AND active",(target_key,))
+                conn.execute("INSERT INTO ai_text_self_upgrade_prompt_versions(target_key,version_number,content,active,proposal_key,activated_by) VALUES(%s,%s,%s,true,%s,%s)",(target_key,next_version,content,proposal_key,actor[:200]))
+        return f"{target_key}:v{next_version}"
 
 
 __all__ = ["PostgresAITextSelfUpgradeRepository"]

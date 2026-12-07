@@ -98,7 +98,7 @@ class PostgresFactReviewRepository:
                 )),
             )
 
-    def claim(self, *, worker_id: str, lookback_minutes: int, max_attempts: int, start_after: str = "", lock_seconds: int = 600) -> dict[str, Any] | None:
+    def claim(self, *, worker_id: str, lookback_minutes: int, max_attempts: int, start_after: str = "", lock_seconds: int = 600, policy_version: str = POLICY_VERSION) -> dict[str, Any] | None:
         self.init_schema()
         now = datetime.now(UTC)
         cutoff = now - timedelta(minutes=lookback_minutes)
@@ -118,29 +118,29 @@ class PostgresFactReviewRepository:
                   AND NOT EXISTS (
                     SELECT 1 FROM fact_checks c WHERE c.source_item_id=r.source_item_id
                       AND c.title IS NOT DISTINCT FROM r.title AND c.content=r.content
-                      AND c.source_locator={_locator()}
+                      AND c.source_locator={_locator()} AND c.policy_version=%s
                   )
                 ORDER BY r.published_at DESC,r.source_item_id
                 FOR UPDATE OF r SKIP LOCKED LIMIT 1""",
-                (cutoff, now, start_boundary, start_boundary),
+                (cutoff, now, start_boundary, start_boundary, policy_version),
             ).fetchone()
             if source_rows:
                 digest = _digest(source_rows["title"], source_rows["content"], source_rows["source_locator"])
                 connection.execute(
                     """INSERT INTO fact_checks(source_item_id,content_hash,policy_version,title,content,source_url,source_locator,published_at)
                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(source_item_id,content_hash,policy_version) DO NOTHING""",
-                    (source_rows["source_item_id"], digest, POLICY_VERSION, source_rows["title"], source_rows["content"],
+                    (source_rows["source_item_id"], digest, policy_version, source_rows["title"], source_rows["content"],
                      source_rows["source_url"], source_rows["source_locator"], source_rows["published_at"]),
                 )
             candidate = connection.execute(
                 f"""SELECT fc.* FROM fact_checks fc JOIN odaily_reference_items r ON r.source_item_id=fc.source_item_id
-                WHERE fc.status IN ('pending','failed','processing') AND fc.attempts < %s
+                WHERE fc.status IN ('pending','failed','processing') AND fc.policy_version=%s AND fc.attempts < %s
                   AND fc.title IS NOT DISTINCT FROM r.title AND fc.content=r.content AND fc.source_locator={_locator()}
                   AND (fc.status='pending' OR (fc.status='failed' AND fc.next_attempt_at<=%s)
                     OR (fc.status='processing' AND fc.locked_until<%s))
                 ORDER BY CASE WHEN fc.status='pending' THEN 0 ELSE 1 END,fc.published_at DESC
                 FOR UPDATE OF fc SKIP LOCKED LIMIT 1""",
-                (max_attempts, now, now),
+                (policy_version, max_attempts, now, now),
             ).fetchone()
             if candidate is None:
                 return None
@@ -176,6 +176,9 @@ class PostgresFactReviewRepository:
 
     def retry(self, check_id: int) -> dict[str, Any]:
         self.init_schema()
+        from packages.ai_text_self_upgrade.prompt_runtime import fact_prompt_snapshot
+
+        _prompts, current_policy_version, _prompt_versions = fact_prompt_snapshot()
         current_id = f"""(SELECT c.id FROM fact_checks c WHERE c.source_item_id=r.source_item_id
             AND c.title IS NOT DISTINCT FROM r.title AND c.content=r.content AND c.source_locator={_locator()}
             ORDER BY c.id DESC LIMIT 1)"""
@@ -188,7 +191,7 @@ class PostgresFactReviewRepository:
                 raise ValueError("只能重新审查当前稿件版本")
             if row["status"] in {"pending", "processing"}:
                 raise ValueError("该稿件已在等待或执行审查")
-            if row["policy_version"] != POLICY_VERSION:
+            if row["policy_version"] != current_policy_version:
                 reference = connection.execute(
                     f"SELECT r.*, {_locator()} AS source_locator FROM odaily_reference_items r WHERE r.source_item_id=%s",
                     (row["source_item_id"],),
@@ -197,12 +200,12 @@ class PostgresFactReviewRepository:
                 connection.execute(
                     """INSERT INTO fact_checks(source_item_id,content_hash,policy_version,title,content,source_url,source_locator,published_at)
                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(source_item_id,content_hash,policy_version) DO NOTHING""",
-                    (reference["source_item_id"], digest, POLICY_VERSION, reference["title"], reference["content"],
+                    (reference["source_item_id"], digest, current_policy_version, reference["title"], reference["content"],
                      reference["source_url"], reference["source_locator"], reference["published_at"]),
                 )
                 row = connection.execute(
                     "SELECT * FROM fact_checks WHERE source_item_id=%s AND content_hash=%s AND policy_version=%s",
-                    (reference["source_item_id"], digest, POLICY_VERSION),
+                    (reference["source_item_id"], digest, current_policy_version),
                 ).fetchone()
             connection.execute(
                 """UPDATE fact_checks SET status='pending',attempts=0,next_attempt_at=NULL,last_error=NULL,

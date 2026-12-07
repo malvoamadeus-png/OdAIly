@@ -44,6 +44,7 @@ class AITextSelfUpgradeWorker:
             self._thread.join(timeout=3)
 
     def run_due(self, *, now: datetime | None = None) -> dict[str, int] | None:
+        effective_now = now or datetime.now(UTC)
         outbox_result = self._sync_manual_rejection_outbox()
         manual_result: dict[str, int] = {}
         process_manual = getattr(self.service.repository, "process_manual_rejection_queue", None)
@@ -53,20 +54,31 @@ class AITextSelfUpgradeWorker:
                 self._sync_manual_rejection_outbox()
             manual_result.update(self.service.analyze_pending_manual_rejections(limit=10))
         manual_result.update(outbox_result)
-        run_key = current_run_key(now or datetime.now(UTC))
+        recover_proposals = getattr(self.service, "recover_approved_prompt_proposals", None)
+        proposal_recovery = recover_proposals(limit=20) if recover_proposals is not None else {}
+        run_key = current_run_key(effective_now)
         repository = self.service.repository
         if repository.has_run(run_key) or not repository.start_run(run_key):
-            if not any(manual_result.values()):
-                return None
-            return {f"manual_rejections_{key}": value for key, value in manual_result.items()}
+            proposal_result = self.service.run_prompt_proposals_due(now=effective_now)
+            if not any(manual_result.values()) and not proposal_result:
+                if not any(proposal_recovery.values()):
+                    return None
+            return {
+                **{f"manual_rejections_{key}": value for key, value in manual_result.items()},
+                **proposal_recovery,
+                **(proposal_result or {}),
+            }
         try:
             result = self.service.run_batch(run_key=run_key)
-            if manual_result.get("processed"):
-                result.update({f"manual_rejections_{key}": value for key, value in manual_result.items()})
-            return result
         except Exception as exc:
             self.service.fail_run(run_key, f"{type(exc).__name__}: {exc}")
-            return {"cases_found": 0, "cases_completed": 0, "cases_failed": 0, "cases_unlinked": 0}
+            result = {"cases_found": 0, "cases_completed": 0, "cases_failed": 0, "cases_unlinked": 0}
+        proposal_result = self.service.run_prompt_proposals_due(now=effective_now)
+        result.update(proposal_recovery)
+        result.update(proposal_result or {})
+        if manual_result.get("processed"):
+            result.update({f"manual_rejections_{key}": value for key, value in manual_result.items()})
+        return result
 
     def _sync_manual_rejection_outbox(self) -> dict[str, int]:
         outbox = getattr(self.service, "manual_rejection_outbox", None)

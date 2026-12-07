@@ -4,7 +4,6 @@ import re
 from typing import Any, Callable
 from urllib.parse import urldefrag, urlparse
 
-from .feedback import load_recent_faust_feedback
 from .prompts import comparison_prompt, screening_prompt, search_prompt
 
 
@@ -47,17 +46,19 @@ class FactReviewEngine:
         content: str,
         original_loader: Callable[[], dict[str, str]],
         source_item_id: str = "",
+        prompt_snapshot: dict[str, str] | None = None,
+        prompt_versions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        result: dict[str, Any] = {"model": "gpt-6-luna", "stages": {}}
+        if prompt_snapshot is None:
+            from packages.ai_text_self_upgrade.prompt_runtime import fact_prompt_snapshot
+
+            prompt_snapshot, _policy_version, loaded_versions = fact_prompt_snapshot()
+            prompt_versions = prompt_versions or loaded_versions
+        result: dict[str, Any] = {"model": "gpt-6-luna", "stages": {}, "prompt_versions": prompt_versions or {}}
         published = title + "\n" + content
         try:
-            calibration_examples = load_recent_faust_feedback(source_item_id=source_item_id)
-            result["faust_calibration"] = {
-                "source": "human_confirmed_fact_audits",
-                "examples_used": len(calibration_examples),
-            }
             screening = self.ai.review(screening_prompt(
-                title, content, calibration_examples=calibration_examples,
+                title, content, active_instructions=prompt_snapshot["fact_auditor.screening"],
             ))
             result["stages"]["screening"] = screening
             gate = screening["result"]
@@ -78,7 +79,7 @@ class FactReviewEngine:
             if original.get("status") == "available" and original.get("text"):
                 comparison = self.ai.review(comparison_prompt(
                     title, content, original["text"], original.get("url", ""),
-                    calibration_examples=calibration_examples,
+                    active_instructions=prompt_snapshot["fact_auditor.comparison"],
                 ))
                 result["stages"]["comparison"] = comparison
                 compared = comparison["result"]
@@ -128,7 +129,10 @@ class FactReviewEngine:
             contradicted = False
             if unique:
                 try:
-                    external = self.ai.search(search_prompt(title, content, unique[:self.max_questions], original.get("text", "")))
+                    external = self.ai.search(search_prompt(
+                        title, content, unique[:self.max_questions], original.get("text", ""),
+                        active_instructions=prompt_snapshot["fact_auditor.search"],
+                    ))
                     findings = external["result"].get("findings")
                     if not isinstance(findings, list):
                         raise ValueError("External findings must be an array")

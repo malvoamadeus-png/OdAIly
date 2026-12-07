@@ -1,4 +1,7 @@
 .aiTextUpgrade { display: grid; gap: 12px; max-width: 1600px; }
+.aiTextUpgradeTabs { display: flex; gap: 6px; border-bottom: 1px solid #e5e9ed; }
+.aiTextUpgradeTabs button { display: inline-flex; align-items: center; gap: 6px; border: 0; border-bottom: 2px solid transparent; padding: 9px 11px; background: transparent; color: #64717a; cursor: pointer; font: inherit; font-size: 12px; }
+.aiTextUpgradeTabs button.selected { border-bottom-color: #438369; color: #2f694f; font-weight: 600; }
 .aiTextUpgradeToolbar { display: flex; align-items: end; flex-wrap: wrap; gap: 9px 14px; color: #66717c; font-size: 12px; }
 .aiTextUpgradeToolbar label { display: grid; gap: 5px; color: #59636e; }
 .aiTextUpgradeToolbar select { min-height: 34px; border: 1px solid #d7dde3; border-radius: 6px; background: #fff; padding: 0 9px; color: #293640; }
@@ -42,6 +45,24 @@
 .aiTextUpgradeIssue > p { display: grid; grid-template-columns: 40px minmax(0,1fr); gap: 6px; margin: 0; color: #4f5d66; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .aiTextUpgradeIssue > p strong { color: #71808a; font-weight: 500; }
 .aiTextUpgradeSection pre { max-height: 270px; overflow: auto; margin: 0; color: #4f5d66; font: inherit; font-size: 11px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.aiTextUpgradeDiff { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.aiTextUpgradeDiff > div { display: grid; gap: 6px; min-width: 0; }
+.aiTextUpgradeDiff strong { color: #68747f; font-size: 11px; }
+.aiTextUpgradeDiff pre { max-height: 360px; padding: 9px; border: 1px solid #e5e9ed; border-radius: 5px; background: #fafbfb; }
+.aiTextUpgradePatch { display: grid; gap: 6px; min-width: 0; }
+.aiTextUpgradePatch strong { color: #68747f; font-size: 11px; }
+.aiTextUpgradePatch pre { max-height: 180px; padding: 9px; border: 1px solid #e5e9ed; border-radius: 5px; background: #fafbfb; }
+.aiTextUpgradePatch p { margin: 0; color: #68747f; font-size: 11px; }
+.aiTextUpgradeProposalSource { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid #edf0f2; }
+.aiTextUpgradeProposalSource > div { display: grid; gap: 4px; min-width: 0; }
+.aiTextUpgradeProposalSource strong { color: #46545d; font-size: 11px; overflow-wrap: anywhere; }
+.aiTextUpgradeProposalSource span { color: #74808a; font-size: 10px; }
+.aiTextUpgradeProposalSource p { margin: 2px 0 0; color: #4f5d66; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.aiTextUpgradeProposalSource blockquote { display: grid; gap: 3px; margin: 3px 0 0; padding-left: 7px; border-left: 2px solid #dce3e7; }
+.aiTextUpgradeProposalSource q { color: #46545d; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
+.aiTextUpgradeProposalSource blockquote p { margin: 0; color: #74808a; font-size: 10px; }
+.aiTextUpgradeCaseLink { width: fit-content; padding: 0; border: 0; background: transparent; color: #35775c; cursor: pointer; font: inherit; font-size: 10px; text-align: left; }
+.aiTextUpgradeProposalSource a { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border: 1px solid #d7dde3; border-radius: 4px; color: #51616b; }
 .aiTextUpgradeTextTitle,.aiTextUpgradeSourceTitle { color: #36454e; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .aiTextUpgradeSource summary { color: #45545d; cursor: pointer; font-size: 12px; }
 .aiTextUpgradeSource > div { display: grid; gap: 7px; padding-top: 8px; }
@@ -69,4 +90,5 @@
   .aiTextUpgradeRowTitle,.aiTextUpgradeRowMeta { align-items: start; }
   .aiTextUpgradePagination { flex-wrap: wrap; }
   .aiTextUpgradeHistory article { grid-template-columns: minmax(0,1fr); }
+  .aiTextUpgradeDiff { grid-template-columns: minmax(0,1fr); }
 }

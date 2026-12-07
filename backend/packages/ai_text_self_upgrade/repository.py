@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_items (
     evidence_json TEXT NOT NULL DEFAULT '[]',
     analysis_error TEXT,
     attempt_count INTEGER NOT NULL DEFAULT 0,
+    analysis_completed_at TEXT,
+    prompt_proposal_run_key TEXT,
     human_decision TEXT NOT NULL DEFAULT 'pending' CHECK(human_decision IN ('pending','accepted','rejected','ignored')),
     decision_by TEXT,
     decision_note TEXT,
@@ -117,6 +119,55 @@ CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_manual_rejections (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_text_upgrade_manual_rejections_due
 ON ai_text_self_upgrade_manual_rejections(status,next_attempt_at,id);
+CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_proposal_runs (
+    run_key TEXT PRIMARY KEY,
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed')),
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    cases_found INTEGER NOT NULL DEFAULT 0,
+    proposals_created INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    retry_after TEXT
+);
+CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_prompt_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    proposal_key TEXT NOT NULL UNIQUE,
+    run_key TEXT NOT NULL,
+    target_prompt TEXT NOT NULL,
+    title TEXT NOT NULL,
+    general_rule TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK(operation IN ('insert_after','replace','delete')),
+    anchor TEXT NOT NULL,
+    replacement TEXT NOT NULL DEFAULT '',
+    before_prompt TEXT NOT NULL,
+    after_prompt TEXT NOT NULL,
+    base_version TEXT NOT NULL,
+    base_content_sha256 TEXT NOT NULL,
+    case_keys_json TEXT NOT NULL DEFAULT '[]',
+    case_summaries_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','activated','rejected','stale','failed')),
+    reviewed_by TEXT,
+    reviewed_at TEXT,
+    review_note TEXT,
+    activated_version TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_text_upgrade_proposals ON ai_text_self_upgrade_prompt_proposals(status,created_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_prompt_versions (
+    target_key TEXT NOT NULL,
+    version_number INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 0,
+    proposal_key TEXT,
+    activated_by TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(target_key,version_number)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_faust_active_prompt_target
+ON ai_text_self_upgrade_prompt_versions(target_key) WHERE active=1;
 """
 
 
@@ -147,6 +198,13 @@ def _item(row: sqlite3.Row) -> dict[str, Any]:
         result["verdict"] = "fact_auditor_error"
     if result.get("verdict") is None and result.get("analysis_status") == "completed":
         result["verdict"] = "inconclusive"
+    return result
+
+
+def _proposal(row: sqlite3.Row) -> dict[str, Any]:
+    result = dict(row)
+    result["case_keys"] = _decode(result.pop("case_keys_json", "[]"), [])
+    result["case_summaries"] = _decode(result.pop("case_summaries_json", "[]"), [])
     return result
 
 
@@ -203,6 +261,8 @@ class AITextSelfUpgradeRepository:
                 "fact_original_url": "TEXT NOT NULL DEFAULT ''",
                 "fact_completed_at": "TEXT",
                 "analysis_prompt_version": "TEXT",
+                "analysis_completed_at": "TEXT",
+                "prompt_proposal_run_key": "TEXT",
             }
             for name, definition in migrations.items():
                 if name not in columns:
@@ -211,6 +271,12 @@ class AITextSelfUpgradeRepository:
                 "CREATE INDEX IF NOT EXISTS idx_ai_text_self_upgrade_source_queue "
                 "ON ai_text_self_upgrade_items(source_type,analysis_status,created_at,id)"
             )
+            enabled_at = conn.execute("SELECT state_value FROM ai_text_self_upgrade_state WHERE state_key='prompt_proposal_enabled_at'").fetchone()
+            if enabled_at is None:
+                stamp = _now()
+                next_at = stamp
+                conn.execute("INSERT INTO ai_text_self_upgrade_state(state_key,state_value,updated_at) VALUES('prompt_proposal_enabled_at',?,?)", (stamp, stamp))
+                conn.execute("INSERT INTO ai_text_self_upgrade_state(state_key,state_value,updated_at) VALUES('prompt_proposal_next_at',?,?)", (next_at, stamp))
             conn.execute(
                 "INSERT OR IGNORE INTO ai_text_self_upgrade_state(state_key,state_value,updated_at) "
                 "VALUES('enabled_at',COALESCE((SELECT state_value FROM ai_text_self_upgrade_state WHERE state_key='fact_enabled_at'),?),?)",
@@ -597,8 +663,130 @@ class AITextSelfUpgradeRepository:
                 if tombstone:
                     return "__deleted__"
                 review_conn.execute(
-                    "UPDATE ai_text_self_upgrade_items SET audit_result_json=json_set(audit_result_json,'$.manual_rejection',json(?)),updated_at=? WHERE case_key=?",
+                    "UPDATE ai_text_self_upgrade_items SET audit_result_json=json_set(audit_result_json,'$.manual_rejection',json(?)),prompt_proposal_run_key=NULL,updated_at=? WHERE case_key=?",
                     (_json(audit_result["manual_rejection"]), _now(), case["case_key"]),
+                )
+                review_conn.execute(
+                    """UPDATE ai_text_self_upgrade_prompt_proposals SET status='stale',error='来源案例后续进入人工与审核者冲突范围',updated_at=?
+                       WHERE status='pending' AND EXISTS(SELECT 1 FROM json_each(case_keys_json) WHERE value=?)""",
+                    (_now(), case["case_key"]),
+                )
+                exists = review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_items WHERE case_key=?", (case["case_key"],)).fetchone()
+            if not exists:
+                return None
+        return case["case_key"]
+
+    def _create_fact_manual_rejection_case(self, fact_check_id: int, *, actor: str) -> str | None:
+        from packages.auditor.repository import calculate_content_hash
+        from packages.common.storage import connect_sqlite_readonly, load_storage_settings
+        from .service import build_fact_manual_rejection_case
+
+        source_path = self.source_database_path or load_storage_settings().sqlite_path
+        with connect_sqlite_readonly(source_path, timeout_seconds=10) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"fact_checks", "fact_check_runs"} <= tables:
+                return "__deleted__"
+            row = conn.execute(
+                """SELECT f.*,r.status AS latest_run_status,r.completed_at AS fact_completed_at
+                   FROM fact_checks f LEFT JOIN fact_check_runs r ON r.id=(
+                       SELECT latest.id FROM fact_check_runs latest WHERE latest.check_id=f.id ORDER BY latest.id DESC LIMIT 1
+                   ) WHERE f.id=?""",
+                (fact_check_id,),
+            ).fetchone()
+            if row is None or row["status"] != "flagged" or row["latest_run_status"] != "flagged":
+                return "__deleted__"
+            row_data = dict(row)
+            source_item_id = str(row["source_item_id"] or f"fact-check:{fact_check_id}")
+            content_digest = calculate_content_hash(row["title"], str(row["content"] or ""))
+            task = None
+            metadata_rows = []
+            if {"newsflash_production_metadata", "x_task_pipeline", "tasks"} <= tables:
+                metadata_columns = {str(item[1]) for item in conn.execute("PRAGMA table_info(newsflash_production_metadata)")}
+                if {"odaily_id", "delivery_key", "id_match_status"} <= metadata_columns:
+                    metadata_rows = conn.execute(
+                        "SELECT * FROM newsflash_production_metadata WHERE odaily_id=?",
+                        (source_item_id,),
+                    ).fetchall()
+                    candidates = conn.execute(
+                        """SELECT p.task_id,p.writer_model,p.prompt_template_key,p.prompt_version_id,
+                                  p.draft_title,p.draft_content,p.final_title,p.final_content,
+                                  t.source_url,t.title AS source_title,t.content AS source_content
+                           FROM newsflash_production_metadata m
+                           JOIN x_task_pipeline p ON m.delivery_key='odaily-task-' || CAST(p.task_id AS TEXT)
+                           JOIN tasks t ON t.id=p.task_id
+                           WHERE m.odaily_id=? AND m.id_match_status='matched'
+                             AND p.writer_model IS NOT NULL AND p.write_completed_at IS NOT NULL
+                             AND p.publish_completed_at IS NOT NULL""",
+                        (source_item_id,),
+                    ).fetchall()
+                    exact = [candidate for candidate in candidates
+                             if (candidate["draft_title"] or candidate["draft_content"])
+                             and calculate_content_hash(candidate["final_title"], str(candidate["final_content"] or "")) == content_digest]
+                    if len(exact) == 1:
+                        task = dict(exact[0])
+            if task is None and row["published_at"] and {"x_task_pipeline", "tasks"} <= tables:
+                pipeline_columns = {str(item[1]) for item in conn.execute("PRAGMA table_info(x_task_pipeline)")}
+                task_columns = {str(item[1]) for item in conn.execute("PRAGMA table_info(tasks)")}
+                if (
+                    {"task_id", "writer_model", "prompt_template_key", "prompt_version_id", "draft_title", "draft_content",
+                     "final_title", "final_content", "write_completed_at", "publish_completed_at"} <= pipeline_columns
+                    and {"id", "source_url", "title", "content"} <= task_columns
+                ):
+                    nearby_tasks = conn.execute(
+                        """SELECT p.task_id,p.writer_model,p.prompt_template_key,p.prompt_version_id,
+                                  p.draft_title,p.draft_content,p.final_title,p.final_content,
+                                  t.source_url,t.title AS source_title,t.content AS source_content
+                           FROM x_task_pipeline p JOIN tasks t ON t.id=p.task_id
+                           WHERE p.writer_model IS NOT NULL AND p.write_completed_at IS NOT NULL
+                             AND p.publish_completed_at IS NOT NULL
+                             AND julianday(p.publish_completed_at) BETWEEN julianday(?) - 2 AND julianday(?) + 2""",
+                        (str(row["published_at"]), str(row["published_at"])),
+                    ).fetchall()
+                    exact = [candidate for candidate in nearby_tasks
+                             if (candidate["draft_title"] or candidate["draft_content"])
+                             and calculate_content_hash(candidate["final_title"], str(candidate["final_content"] or "")) == content_digest]
+                    if len(exact) == 1:
+                        task = dict(exact[0])
+            publisher_kind = None
+            if "newsflash_operation_facts" in tables:
+                fact_columns = {str(item[1]) for item in conn.execute("PRAGMA table_info(newsflash_operation_facts)")}
+                if {"source_item_id", "publisher_kind"} <= fact_columns:
+                    publisher = conn.execute(
+                        "SELECT publisher_kind FROM newsflash_operation_facts WHERE source_item_id=?",
+                        (source_item_id,),
+                    ).fetchone()
+                    publisher_kind = str(publisher["publisher_kind"] or "") if publisher else None
+            with self.connect() as review_conn:
+                row_data["id"] = fact_check_id
+                from .service import case_key
+                key = case_key("fact_auditor", source_item_id, str(row["content_hash"] or content_digest))
+                if review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_deleted_cases WHERE case_key=?", (key,)).fetchone():
+                    return "__deleted__"
+            metadata_columns = {str(item[1]) for item in conn.execute("PRAGMA table_info(newsflash_production_metadata)")} if "newsflash_production_metadata" in tables else set()
+            manual_publication = any(
+                ("outlet_category" in item.keys() and item["outlet_category"] == "manual")
+                or ("origin_key" in item.keys() and item["origin_key"] == "manual")
+                for item in metadata_rows
+            ) or publisher_kind in {"human", "human_unmapped"}
+            if manual_publication:
+                task = None
+            authoring_path = "writer1" if task else "manual_publication" if manual_publication else "unknown_publication"
+            row_data["fact_completed_at"] = row["fact_completed_at"]
+            case = build_fact_manual_rejection_case(row_data, task, actor=actor, authoring_path=authoring_path)
+        inserted = self.insert_case(case)
+        if not inserted:
+            with self.connect() as review_conn:
+                if review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_deleted_cases WHERE case_key=?", (case["case_key"],)).fetchone():
+                    return "__deleted__"
+                review_conn.execute(
+                    "UPDATE ai_text_self_upgrade_items SET audit_result_json=json_set(audit_result_json,'$.manual_rejection',json(?)),prompt_proposal_run_key=NULL,updated_at=? WHERE case_key=?",
+                    (_json(case["audit_result"]["manual_rejection"]), _now(), case["case_key"]),
+                )
+                review_conn.execute(
+                    """UPDATE ai_text_self_upgrade_prompt_proposals SET status='stale',error='来源案例后续进入人工与审核者冲突范围',updated_at=?
+                       WHERE status='pending' AND EXISTS(SELECT 1 FROM json_each(case_keys_json) WHERE value=?)""",
+                    (_now(), case["case_key"]),
                 )
                 exists = review_conn.execute("SELECT 1 FROM ai_text_self_upgrade_items WHERE case_key=?", (case["case_key"],)).fetchone()
             if not exists:
@@ -835,9 +1023,9 @@ class AITextSelfUpgradeRepository:
         with self.connect() as conn:
             conn.execute(
                 """UPDATE ai_text_self_upgrade_items SET analysis_status='completed',analysis_model=?,analysis_prompt_version=?,verdict=?,
-                    confidence=?,rationale=?,evidence_json=?,analysis_error=NULL,updated_at=? WHERE case_key=?""",
+                    confidence=?,rationale=?,evidence_json=?,analysis_error=NULL,analysis_completed_at=?,updated_at=? WHERE case_key=?""",
                 (model, prompt_version, stored_verdict, result["confidence"], result["rationale"], _json(result["evidence"]),
-                 _now(), case_key),
+                 _now(), _now(), case_key),
             )
 
     def fail_analysis(self, case_key: str, *, error: str) -> None:
@@ -959,3 +1147,198 @@ class AITextSelfUpgradeRepository:
             deleted = conn.execute("DELETE FROM ai_text_self_upgrade_items WHERE case_key=?", (case_key,)).rowcount
             conn.commit()
             return bool(deleted)
+
+    def prompt_proposal_schedule(self) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT state_key,state_value FROM ai_text_self_upgrade_state WHERE state_key IN ('prompt_proposal_enabled_at','prompt_proposal_next_at')"
+            ).fetchall()
+        values = {str(row["state_key"]): str(row["state_value"]) for row in rows}
+        return {"enabled_at": values["prompt_proposal_enabled_at"], "next_at": values["prompt_proposal_next_at"]}
+
+    def start_prompt_proposal_run(self, run_key: str, *, now: str) -> bool:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status,retry_after FROM ai_text_self_upgrade_proposal_runs WHERE run_key=?", (run_key,)).fetchone()
+            if row and row["status"] == "completed":
+                conn.rollback()
+                return False
+            if row and row["status"] == "failed" and row["retry_after"] and row["retry_after"] > now:
+                conn.rollback()
+                return False
+            conn.execute(
+                """INSERT INTO ai_text_self_upgrade_proposal_runs(run_key,status,started_at) VALUES(?,'running',?)
+                   ON CONFLICT(run_key) DO UPDATE SET status='running',started_at=excluded.started_at,completed_at=NULL,error=NULL,retry_after=NULL""",
+                (run_key, now),
+            )
+            conn.commit()
+            return True
+
+    def prompt_proposal_cases(self, *, since: str, limit: int = 40) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM ai_text_self_upgrade_items WHERE analysis_status='completed'
+                   AND created_at>=?
+                   AND prompt_proposal_run_key IS NULL
+                   ORDER BY analysis_completed_at,id LIMIT ?""",
+                (since, max(1, min(int(limit), 1000))),
+            ).fetchall()
+        return [_item(row) for row in rows]
+
+    def fail_prompt_proposal_run(self, run_key: str, *, error: str, retry_after: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE ai_text_self_upgrade_proposal_runs SET status='failed',completed_at=?,error=?,retry_after=? WHERE run_key=?",
+                (_now(), error[:2000], retry_after, run_key),
+            )
+
+    def complete_prompt_proposal_run(
+        self,
+        run_key: str,
+        *,
+        case_keys: list[str],
+        proposals: list[dict[str, Any]],
+        next_at: str,
+    ) -> None:
+        now = _now()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            case_summaries = {str(case["case_key"]): case for proposal in proposals for case in proposal["case_summaries"]}
+            for proposal in proposals:
+                conn.execute(
+                    """INSERT OR IGNORE INTO ai_text_self_upgrade_prompt_proposals(
+                       proposal_key,run_key,target_prompt,title,general_rule,rationale,operation,anchor,replacement,
+                       before_prompt,after_prompt,base_version,base_content_sha256,case_keys_json,case_summaries_json,
+                       status,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)""",
+                    (proposal["proposal_key"], run_key, proposal["target_prompt"], proposal["title"], proposal["general_rule"],
+                     proposal["rationale"], proposal["operation"], proposal["anchor"], proposal["replacement"],
+                     proposal["before_prompt"], proposal["after_prompt"], proposal["base_version"], proposal["base_content_sha256"],
+                     _json(proposal["case_keys"]), _json(proposal["case_summaries"]), now, now),
+                )
+            if case_keys:
+                placeholders = ",".join("?" for _ in case_keys)
+                conn.execute(
+                    f"UPDATE ai_text_self_upgrade_items SET prompt_proposal_run_key=? WHERE case_key IN ({placeholders}) AND prompt_proposal_run_key IS NULL",
+                    [run_key, *case_keys],
+                )
+            conn.execute(
+                "UPDATE ai_text_self_upgrade_prompt_proposal_runs SET status='completed',completed_at=?,cases_found=?,proposals_created=?,error=NULL,retry_after=NULL WHERE run_key=?",
+                (now, len(case_keys), len(proposals), run_key),
+            )
+            conn.execute(
+                "UPDATE ai_text_self_upgrade_state SET state_value=?,updated_at=? WHERE state_key='prompt_proposal_next_at'",
+                (next_at, now),
+            )
+            conn.commit()
+
+    def list_prompt_proposals(self, payload: dict[str, Any]) -> dict[str, Any]:
+        status = str(payload.get("status") or "pending")
+        if status not in {"pending", "approved", "activated", "rejected", "stale", "failed", "all"}:
+            raise ValueError("不支持的 Prompt 提案状态")
+        limit = max(1, min(100, int(payload.get("limit") or 30)))
+        offset = max(0, int(payload.get("offset") or 0))
+        where = "" if status == "all" else " WHERE status=?"
+        params: list[Any] = [] if status == "all" else [status]
+        with self.connect() as conn:
+            total = int(conn.execute("SELECT COUNT(*) FROM ai_text_self_upgrade_prompt_proposals" + where, params).fetchone()[0])
+            rows = conn.execute(
+                "SELECT id,proposal_key,run_key,target_prompt,title,general_rule,rationale,operation,case_keys_json,case_summaries_json,status,reviewed_by,reviewed_at,activated_version,error,created_at,updated_at FROM ai_text_self_upgrade_prompt_proposals"
+                + where + " ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,created_at DESC,id DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+        return {"items": [_proposal(row) for row in rows], "total": total, "offset": offset, "limit": limit,
+                "schedule": self.prompt_proposal_schedule(), "latest_run": self.latest_prompt_proposal_run()}
+
+    def latest_prompt_proposal_run(self) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM ai_text_self_upgrade_prompt_proposal_runs ORDER BY started_at DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def prompt_proposal_detail(self, proposal_id: int) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM ai_text_self_upgrade_prompt_proposals WHERE id=?", (proposal_id,)).fetchone()
+        if row is None:
+            raise ValueError("Prompt 升级提案不存在")
+        return _proposal(row)
+
+    def approved_prompt_proposals(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM ai_text_self_upgrade_prompt_proposals WHERE status='approved' ORDER BY reviewed_at,id LIMIT ?",
+                (max(1, min(int(limit), 100)),),
+            ).fetchall()
+        return [self.prompt_proposal_detail(int(row["id"])) for row in rows]
+
+    def decide_prompt_proposal(self, proposal_id: int, *, decision: str, actor: str, note: str = "") -> dict[str, Any]:
+        if decision not in {"approve", "reject"}:
+            raise ValueError("不支持的 Prompt 提案决定")
+        status = "approved" if decision == "approve" else "rejected"
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "UPDATE ai_text_self_upgrade_prompt_proposals SET status=?,reviewed_by=?,reviewed_at=?,review_note=?,updated_at=? WHERE id=? AND status='pending'",
+                (status, actor[:200], _now(), note[:2000], _now(), proposal_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("提案已被处理或不存在")
+        return self.prompt_proposal_detail(proposal_id)
+
+    def set_prompt_proposal_status(self, proposal_id: int, *, status: str, error: str | None = None, activated_version: str | None = None) -> None:
+        if status not in {"activated", "stale", "failed"}:
+            raise ValueError("不支持的提案状态")
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE ai_text_self_upgrade_prompt_proposals SET status=?,error=?,activated_version=?,updated_at=? WHERE id=? AND status='approved'",
+                (status, error[:2000] if error else None, activated_version, _now(), proposal_id),
+            )
+
+    def get_or_seed_prompt_override(self, target_key: str, default_content: str) -> tuple[str, str]:
+        if not target_key or not default_content.strip():
+            raise ValueError("Prompt 目标和默认内容不能为空")
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT version_number,content FROM ai_text_self_upgrade_prompt_versions WHERE target_key=? AND active=1",
+                (target_key,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO ai_text_self_upgrade_prompt_versions(target_key,version_number,content,active,created_at) VALUES(?,1,?,1,?)",
+                    (target_key, default_content, _now()),
+                )
+                version, content = 1, default_content
+            else:
+                version, content = int(row["version_number"]), str(row["content"])
+            conn.commit()
+        return content, f"{target_key}:v{version}"
+
+    def activate_prompt_override(
+        self, target_key: str, *, expected_version: str, expected_sha256: str,
+        content: str, actor: str, proposal_key: str,
+    ) -> str:
+        import hashlib
+
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            active = conn.execute(
+                "SELECT version_number,content,proposal_key FROM ai_text_self_upgrade_prompt_versions WHERE target_key=? AND active=1",
+                (target_key,),
+            ).fetchone()
+            if active and active["proposal_key"] == proposal_key and active["content"] == content:
+                conn.commit()
+                return f"{target_key}:v{active['version_number']}"
+            if active is None:
+                raise ValueError("目标 Prompt 当前版本不存在")
+            current_version = f"{target_key}:v{active['version_number']}"
+            current_hash = hashlib.sha256(str(active["content"]).encode("utf-8")).hexdigest()
+            if current_version != expected_version or current_hash != expected_sha256:
+                raise RuntimeError("目标 Prompt 已变化，请重新生成提案")
+            next_version = int(active["version_number"]) + 1
+            stamp = _now()
+            conn.execute("UPDATE ai_text_self_upgrade_prompt_versions SET active=0 WHERE target_key=? AND active=1", (target_key,))
+            conn.execute(
+                "INSERT INTO ai_text_self_upgrade_prompt_versions(target_key,version_number,content,active,proposal_key,activated_by,created_at) VALUES(?,?,?,1,?,?,?)",
+                (target_key, next_version, content, proposal_key, actor[:200], stamp),
+            )
+            conn.commit()
+        return f"{target_key}:v{next_version}"
