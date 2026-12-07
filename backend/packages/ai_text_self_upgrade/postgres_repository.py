@@ -23,7 +23,6 @@ CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_items (
  analysis_prompt_version text, verdict text, confidence text, rationale text, evidence_json jsonb NOT NULL DEFAULT '[]'::jsonb,
  analysis_error text, attempt_count integer NOT NULL DEFAULT 0, human_decision text NOT NULL DEFAULT 'pending',
  decision_by text, decision_note text, decided_at timestamptz, human_resolution text,
- analysis_completed_at timestamptz, prompt_proposal_run_key text,
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(), updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS idx_ai_text_upgrade_queue ON ai_text_self_upgrade_items(analysis_status,created_at,id);
