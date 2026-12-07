@@ -767,7 +767,7 @@ class PostgresAITextSelfUpgradeRepository:
                     )
                 if case_keys:
                     conn.execute("UPDATE ai_text_self_upgrade_items SET prompt_proposal_run_key=%s WHERE case_key=ANY(%s) AND prompt_proposal_run_key IS NULL", (run_key, case_keys))
-                conn.execute("UPDATE ai_text_self_upgrade_prompt_proposal_runs SET status='completed',completed_at=clock_timestamp(),cases_found=%s,proposals_created=%s,error=NULL,retry_after=NULL WHERE run_key=%s", (len(case_keys), len(proposals), run_key))
+                conn.execute("UPDATE ai_text_self_upgrade_proposal_runs SET status='completed',completed_at=clock_timestamp(),cases_found=%s,proposals_created=%s,error=NULL,retry_after=NULL WHERE run_key=%s", (len(case_keys), len(proposals), run_key))
                 conn.execute("UPDATE ai_text_self_upgrade_state SET state_value=%s,updated_at=clock_timestamp() WHERE state_key='prompt_proposal_next_at'", (next_at,))
 
     def list_prompt_proposals(self, payload: dict[str, Any]) -> dict[str, Any]:

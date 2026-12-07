@@ -1223,7 +1223,7 @@ class AITextSelfUpgradeRepository:
                     [run_key, *case_keys],
                 )
             conn.execute(
-                "UPDATE ai_text_self_upgrade_prompt_proposal_runs SET status='completed',completed_at=?,cases_found=?,proposals_created=?,error=NULL,retry_after=NULL WHERE run_key=?",
+                "UPDATE ai_text_self_upgrade_proposal_runs SET status='completed',completed_at=?,cases_found=?,proposals_created=?,error=NULL,retry_after=NULL WHERE run_key=?",
                 (now, len(case_keys), len(proposals), run_key),
             )
             conn.execute(
@@ -1252,7 +1252,7 @@ class AITextSelfUpgradeRepository:
 
     def latest_prompt_proposal_run(self) -> dict[str, Any] | None:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM ai_text_self_upgrade_prompt_proposal_runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            row = conn.execute("SELECT * FROM ai_text_self_upgrade_proposal_runs ORDER BY started_at DESC LIMIT 1").fetchone()
         return dict(row) if row else None
 
     def prompt_proposal_detail(self, proposal_id: int) -> dict[str, Any]:
