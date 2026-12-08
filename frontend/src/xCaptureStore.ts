@@ -1348,6 +1348,18 @@ export async function decideAIReviewItem(
   return result.item;
 }
 
+export type EmergencyPublishResult = {
+  title: string;
+  content: string;
+  dry_run: boolean;
+  status_code: number | null;
+  response_text: string | null;
+};
+
+export async function publishEmergencyBrief(title: string, content: string): Promise<EmergencyPublishResult> {
+  return consoleApiPost<EmergencyPublishResult>('/console/emergency-publish', { title, content });
+}
+
 export type SystemInformationItem = {
   item_id: string;
   business_key: string;

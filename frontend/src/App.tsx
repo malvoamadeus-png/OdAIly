@@ -36,6 +36,7 @@ import SystemReviewPanel from './SystemReviewPanel';
 import SystemHealthPanel from './SystemHealthPanel';
 import DuplicateSearchPanel from './DuplicateSearchPanel';
 import { XAgentPanel } from './XAgentPanel';
+const EmergencyPublishPanel = lazy(() => import('./EmergencyPublishPanel'));
 const AIReviewPanel = lazy(() => import('./AIReviewPanel'));
 const AITextSelfUpgradePanel = lazy(() => import('./AITextSelfUpgradePanel'));
 import {
@@ -182,6 +183,7 @@ type ConsoleView =
   | 'jin10'
   | 'x_agent'
   | 'ai_review'
+  | 'emergency_publish'
   | 'system_review'
   | 'ai_text_self_upgrade';
 
@@ -190,7 +192,7 @@ function resolveInitialView(value: string | null): ConsoleView {
   const views: ConsoleView[] = [
     'x', 'telegram', 'binance_square', 'non_mainstream', 'ai_source', 'mixed_source', 'blockbeats_key', 'system_information', 'system_health', 'scheduled_brief', 'macro_newsflash', 'jin10_scheduled',
     'tasks', 'dedupe', 'timing', 'gate_market', 'stock_market', 'meme', 'predict_market', 'publisher', 'workflow', 'whale',
-    'hyperliquid_news', 'prompts', 'competitor', 'newsflash', 'business_news', 'jin10', 'x_agent', 'ai_review', 'system_review', 'ai_text_self_upgrade',
+    'hyperliquid_news', 'prompts', 'competitor', 'newsflash', 'business_news', 'jin10', 'x_agent', 'ai_review', 'emergency_publish', 'system_review', 'ai_text_self_upgrade',
   ];
   return views.includes(value as ConsoleView) ? value as ConsoleView : 'x';
 }
@@ -1352,6 +1354,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
           return;
         case 'x_agent':
         case 'ai_review':
+        case 'emergency_publish':
         case 'workflow':
         default:
           return;
@@ -1788,6 +1791,8 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
         ? 'Business News'
       : view === 'ai_review'
         ? 'AI Review'
+      : view === 'emergency_publish'
+        ? '紧急发布台'
       : view === 'ai_text_self_upgrade'
         ? '浮士德'
       : view === 'dedupe'
@@ -1836,6 +1841,8 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
         ? '商务快讯'
       : view === 'ai_review'
         ? 'AI 审阅'
+      : view === 'emergency_publish'
+        ? '紧急发布台'
       : view === 'system_review'
         ? '系统巡检问题'
       : view === 'ai_text_self_upgrade'
@@ -1886,6 +1893,8 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
         ? '商务群消息、AI 分类、脱水和挂后台结果'
       : view === 'ai_review'
         ? '竞品先发及未覆盖事件的原始信源审阅'
+      : view === 'emergency_publish'
+        ? '人工提交快讯，执行编写者2格式整理后直接发布'
       : view === 'system_review'
         ? '渠道覆盖、产出质量、规则和故障恢复的异步证据审阅'
       : view === 'ai_text_self_upgrade'
@@ -1926,6 +1935,8 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
         ? (setBusinessNewsRefreshToken((value) => value + 1), Promise.resolve())
       : view === 'ai_review'
         ? (setAIReviewRefreshToken((value) => value + 1), Promise.resolve())
+      : view === 'emergency_publish'
+        ? Promise.resolve()
       : view === 'system_review'
         ? (setSystemInformationRefreshToken((value) => value + 1), Promise.resolve())
       : view === 'ai_text_self_upgrade'
@@ -2033,6 +2044,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
             <NavButton active={view === 'ai_review'} onClick={() => switchView('ai_review')} icon={<ClipboardCheck size={18} />}>信源扩展建议</NavButton>
             <NavButton active={view === 'system_review'} onClick={() => switchView('system_review')} icon={<ClipboardCheck size={18} />}>系统巡检问题</NavButton>
             <NavButton active={view === 'ai_text_self_upgrade'} onClick={() => switchView('ai_text_self_upgrade')} icon={<ClipboardCheck size={18} />}>浮士德</NavButton>
+            <NavButton active={view === 'emergency_publish'} onClick={() => switchView('emergency_publish')} icon={<Send size={18} />}>紧急发布台</NavButton>
           </div>
         </nav>
       </aside>
@@ -2118,6 +2130,10 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
 
         {view === 'x_agent' ? (
           <XAgentPanel refreshToken={xAgentRefreshToken} />
+        ) : view === 'emergency_publish' ? (
+          <Suspense fallback={<div className="aiReviewEmpty">加载紧急发布台…</div>}>
+            <EmergencyPublishPanel />
+          </Suspense>
         ) : view === 'ai_review' ? (
           <Suspense fallback={<div className="aiReviewEmpty">加载审阅台…</div>}>
             <AIReviewPanel refreshToken={aiReviewRefreshToken} />

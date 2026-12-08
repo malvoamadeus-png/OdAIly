@@ -66,7 +66,8 @@ from packages.x_capture.repository import create_x_capture_repository
 from packages.x_capture.client import FXTwitterClient
 from packages.x_processing.ai_client import OpenAIResponsesClient, TextGenerationClient
 from packages.x_processing.formatter import format_brief, parse_draft_output
-from packages.x_processing.models import PromptTemplateVersion, TaskRecord
+from packages.x_processing.models import DraftBrief, PromptTemplateVersion, TaskRecord
+from packages.publisher import PushClient
 from packages.x_processing.known_title_subjects_config import (
     load_known_title_subject_names,
     save_known_title_subject_names,
@@ -306,6 +307,27 @@ class EditorPluginRequestModel(BaseModel):
             return None
         text = value.strip()
         return text or None
+
+
+class EmergencyPublishRequestModel(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    content: str = Field(min_length=1, max_length=20000)
+
+    @field_validator("title")
+    @classmethod
+    def normalize_title(cls, value: str) -> str:
+        text = re.sub(r"\s+", " ", value).strip()
+        if not text:
+            raise ValueError("title is required")
+        return text
+
+    @field_validator("content")
+    @classmethod
+    def normalize_content(cls, value: str) -> str:
+        text = normalize_multiline_text(value)
+        if not text:
+            raise ValueError("content is required")
+        return text
 
 
 class EditorPluginLoginRequestModel(BaseModel):
@@ -1191,6 +1213,50 @@ class EditorPluginNewsGenService:
             print(f"[odaily] publisher rules snapshot save skipped error={exc}")
         return snapshot
 
+    def publish_emergency_brief(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> dict[str, Any]:
+        request = EmergencyPublishRequestModel.model_validate(payload)
+        try:
+            formatted = format_brief(DraftBrief(title=request.title, content=request.content))
+        except ValueError as exc:
+            raise EditorPluginApiError(f"编写者2格式整理失败：{exc}") from exc
+        client = PushClient(
+            endpoint=str(self.x_settings.push_endpoint),
+            timeout_seconds=self.x_settings.request_timeout_seconds,
+            max_attempts=1,
+            backoff_seconds=self.x_settings.retry.backoff_seconds,
+        )
+        result = client.push(
+            title=formatted.title,
+            content=formatted.content,
+            dry_run=self.x_settings.dry_run,
+            is_publish=True,
+            is_push=False,
+            idempotency_key=f"odaily-emergency-{secrets.token_hex(16)}",
+        )
+        if not result.ok:
+            print(
+                "[odaily] emergency_publish_failed "
+                f"actor={actor.email} "
+                f"title_length={len(formatted.title)} content_length={len(formatted.content)}",
+                flush=True,
+            )
+            raise EditorPluginUpstreamError(
+                "Push Data API 未返回成功响应。请求未自动重试；如果错误涉及超时或连接中断，请先核对发布结果后再决定是否重试。"
+            )
+        print(
+            "[odaily] emergency_publish "
+            f"actor={actor.email} dry_run={result.dry_run} status_code={result.status_code} "
+            f"title_length={len(formatted.title)} content_length={len(formatted.content)}",
+            flush=True,
+        )
+        return {
+            "title": formatted.title,
+            "content": formatted.content,
+            "dry_run": result.dry_run,
+            "status_code": result.status_code,
+            "response_text": result.response_text,
+        }
+
     def get_blockbeats_key(self, actor: AuthenticatedEditor) -> dict[str, Any]:
         del actor
         return load_blockbeats_key_config().model_dump(mode="json")
@@ -1904,6 +1970,7 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
         "/console/system-information",
         "/console/system-review",
         "/console/ai-text-self-upgrade",
+        "/console/emergency-publish",
         "/console/business-news/get",
         "/console/business-news/groups/save",
         "/console/hottopic/dashboard",
@@ -2201,6 +2268,9 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
                     return
                 if self.path == "/console/ai-text-self-upgrade":
                     self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.execute_ai_text_self_upgrade(actor, self._read_json())})
+                    return
+                if self.path == "/console/emergency-publish":
+                    self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.publish_emergency_brief(actor, self._read_json())})
                     return
                 if self.path == "/console/business-news/get":
                     self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.get_business_news(actor, self._read_json())})

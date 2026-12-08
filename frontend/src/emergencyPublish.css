@@ -1,0 +1,237 @@
+.emergencyPublishPanel {
+  width: min(100%, 960px);
+  margin: 18px auto 0;
+}
+
+.emergencyPublishCard {
+  display: grid;
+  gap: 18px;
+  padding: 22px;
+  border: 1px solid #d8e0e4;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 8px 24px rgb(31 41 51 / 5%);
+}
+
+.emergencyPublishHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.emergencyPublishHeader > div {
+  display: grid;
+  gap: 7px;
+}
+
+.emergencyPublishEyebrow {
+  color: #a54216;
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.1em;
+}
+
+.emergencyPublishHeader h2 {
+  color: #1f2933;
+  font-size: 21px;
+}
+
+.emergencyPublishHeader p {
+  color: #64717b;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.emergencyPublishWarning {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid #f3c99c;
+  border-radius: 8px;
+  background: #fff8ef;
+  color: #85420f;
+}
+
+.emergencyPublishWarning svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.emergencyPublishWarning p {
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.emergencyPublishWarning code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgb(165 66 22 / 8%);
+  font-size: 12px;
+}
+
+.emergencyPublishForm {
+  display: grid;
+  gap: 17px;
+}
+
+.emergencyPublishForm label {
+  display: grid;
+  gap: 7px;
+  color: #34414a;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.emergencyPublishForm input,
+.emergencyPublishForm textarea {
+  width: 100%;
+  border: 1px solid #d3dce1;
+  border-radius: 7px;
+  background: #fff;
+  color: #1f2933;
+  font: inherit;
+  font-weight: 400;
+}
+
+.emergencyPublishForm input {
+  min-height: 42px;
+  padding: 9px 11px;
+}
+
+.emergencyPublishForm textarea {
+  min-height: 320px;
+  padding: 11px;
+  line-height: 1.65;
+  resize: vertical;
+}
+
+.emergencyPublishForm label small {
+  justify-self: end;
+  color: #7a858d;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.emergencyPublishActions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.emergencyPublishActions > span {
+  color: #6b7680;
+  font-size: 12px;
+}
+
+.emergencyPublishButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 118px;
+  min-height: 40px;
+  padding: 0 18px;
+  border: 1px solid #ad3d19;
+  border-radius: 7px;
+  background: #ba461d;
+  color: #fff;
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.emergencyPublishButton:hover:not(:disabled) {
+  background: #a63c18;
+}
+
+.emergencyPublishButton:disabled {
+  cursor: wait;
+  opacity: 0.62;
+}
+
+.emergencyPublishFeedback {
+  display: grid;
+  gap: 12px;
+  padding: 13px 14px;
+  border: 1px solid;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.emergencyPublishFeedback.error {
+  border-color: #efb6ad;
+  background: #fff1ef;
+  color: #9f2f20;
+}
+
+.emergencyPublishFeedback.success {
+  border-color: #b7dec8;
+  background: #f0faf4;
+  color: #166543;
+}
+
+.emergencyPublishFeedback.dryRun {
+  border-color: #f3c99c;
+  background: #fff8ef;
+  color: #85420f;
+}
+
+.emergencyPublishResultHeading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.emergencyPublishResultHeading span {
+  margin-left: auto;
+  font-size: 11px;
+}
+
+.emergencyPublishFeedback details {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid currentColor;
+  color: #36444b;
+}
+
+.emergencyPublishFeedback summary {
+  margin-bottom: 8px;
+  color: #4d5b62;
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.emergencyPublishFeedback details p {
+  white-space: pre-wrap;
+  line-height: 1.7;
+}
+
+.emergencyPublishFeedback details pre {
+  max-height: 220px;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+@media (max-width: 640px) {
+  .emergencyPublishCard {
+    padding: 16px;
+  }
+
+  .emergencyPublishActions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .emergencyPublishButton {
+    width: 100%;
+  }
+}
