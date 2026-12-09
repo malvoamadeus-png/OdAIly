@@ -35,6 +35,7 @@ from packages.x_capture.repository import XCaptureRepository
 
 from .ai_client import OpenAIResponsesClient, TextGenerationClient, create_judge_ai_client
 from .formatter import format_brief, parse_draft_output
+from .hyperliquid_trade_recall import TRADE_FACT_KEY, add_trade_alias, build_trade_fact, trade_recall_candidates
 from .known_title_subjects_config import load_known_title_subject_names
 from .models import (
     ACTIVE_CANDIDATE_TTL,
@@ -92,6 +93,7 @@ from .searcher import (
     SearchDocument,
     SearchMatch,
     build_ai_batch_review_prompt,
+    cosine_similarity,
     parse_ai_review_output,
     top_matches,
 )
@@ -693,12 +695,18 @@ class XProcessingWorker:
     def _hyperliquid_blocked(self, task: TaskRecord) -> bool:
         if task.source != HYPERLIQUID_SOURCE:
             return False
-        from packages.common.storage import load_hyperliquid_storage_path
-        from packages.hyperliquid_news.store import create_news_store
-        blocked = create_news_store(load_hyperliquid_storage_path()).event_blocked(task.raw_payload)
+        blocked = self._hyperliquid_news_store().event_blocked(task.raw_payload)
         if blocked:
             self.repository.fail_task(task.id, stage=self.stage, error='hyperliquid_address_blocked', status='discarded')
         return blocked
+
+    def _hyperliquid_news_store(self):
+        if getattr(self, "_search_hyperliquid_store", None) is None:
+            from packages.common.storage import load_hyperliquid_storage_path
+            from packages.hyperliquid_news.store import create_news_store
+
+            self._search_hyperliquid_store = create_news_store(load_hyperliquid_storage_path())
+        return self._search_hyperliquid_store
 
     def _hyperliquid_writable_event(self, task: TaskRecord, store):
         from packages.hyperliquid_news.production import production_allowed, without_ineligible_win_rate
@@ -966,11 +974,23 @@ class XProcessingWorker:
                 self.search_embedding_service.embed_documents(odaily_documents),
                 limit=self.settings.search_odaily_review_limit,
             )
+            candidate_vectors = self.search_embedding_service.embed_documents(candidate_documents)
             candidate_matches = top_matches(
                 query_vector,
-                self.search_embedding_service.embed_documents(candidate_documents),
+                candidate_vectors,
                 limit=self.settings.search_candidate_review_limit,
             )
+            if self.search_ai_client is not None:
+                fact_hits = trade_recall_candidates(query, candidate_documents, now_ms=time.time_ns() // 1_000_000)
+                if fact_hits:
+                    hit_ids = {document.doc_id for document in fact_hits}
+                    ranked_ids = {match.document.doc_id for match in candidate_matches}
+                    candidate_matches = [replace(match, trade_recalled=True)
+                                         if match.document.doc_id in hit_ids else match for match in candidate_matches]
+                    vectors = {document.doc_id: vector for document, vector in candidate_vectors if document.doc_id in hit_ids}
+                    candidate_matches.extend(SearchMatch(document, cosine_similarity(query_vector, vectors.get(document.doc_id, [])),
+                                                          trade_recalled=True)
+                                             for document in fact_hits if document.doc_id not in ranked_ids)
             review_matches = [
                 *((match, "odaily_published") for match in odaily_matches),
                 *((match, self._target_type_for_match(match)) for match in candidate_matches),
@@ -1114,13 +1134,16 @@ class XProcessingWorker:
             self.settings.search_batch_ai_review_threshold,
             self.settings.search_duplicate_threshold,
         )
-        if best_match.similarity < review_threshold or self.search_ai_client is None:
+        trade_recall = any(match.trade_recalled for match, _ in matches)
+        if self.search_ai_client is None or (best_match.similarity < review_threshold and not trade_recall):
             return None
         review_prompt = build_ai_batch_review_prompt(query=query, matches=matches)
+        audit_prompt = (build_ai_batch_review_prompt(query=query, matches=matches, include_trade_facts=False)
+                        if trade_recall else review_prompt)
         self._record_attempt_context(
             input_evidence={"source": query.source, "source_item_id": query.doc_id, "candidate_count": len(matches)},
             rule_evidence={"rule": "search_ai_batch_review", "duplicate_threshold": self.settings.search_duplicate_threshold,
-                           "review_threshold": self.settings.search_batch_ai_review_threshold, "prompt": review_prompt,
+                           "review_threshold": self.settings.search_batch_ai_review_threshold, "prompt": audit_prompt,
                            "model": self.settings.search_ai_review_model, "schema": AI_BATCH_REVIEW_SCHEMA},
         )
         raw_output = self.search_ai_client.generate_text(
@@ -1195,6 +1218,7 @@ class XProcessingWorker:
             "title": match.document.title,
             "source_url": match.document.source_url,
             "similarity": round(match.similarity, 6),
+            **({"trade_recalled": True} if match.trade_recalled else {}),
         }
 
     @staticmethod
@@ -1856,6 +1880,16 @@ class XProcessingWorker:
         cache = self._search_cache()
         if cache is None:
             return
+        metadata = {key: value for key, value in task.metadata.items() if key != TRADE_FACT_KEY}
+        if task.source == HYPERLIQUID_SOURCE:
+            fact = build_trade_fact(task.raw_payload, now_ms=time.time_ns() // 1_000_000)
+            if fact:
+                try:
+                    note = self._hyperliquid_news_store().metadata("address_note:" + fact["address"], {})
+                    fact = add_trade_alias(fact, note)
+                except Exception as exc:
+                    print(f"[odaily] Hyperliquid search alias unavailable task_id={task.id} error={type(exc).__name__}")
+                metadata[TRADE_FACT_KEY] = fact
         cache.upsert_active_candidate(
             candidate_id=candidate_id,
             task_id=task.id,
@@ -1864,7 +1898,7 @@ class XProcessingWorker:
             source=task.source,
             source_item_id=task.source_item_id,
             source_url=task.source_url,
-            metadata=task.metadata,
+            metadata=metadata,
         )
 
     def _release_local_candidate_for_task(self, task_id: int, *, release_reason: str) -> None:
@@ -1900,11 +1934,7 @@ class XProcessingWorker:
         return self._search_cache_store
 
     def _get_prompt(self, template_key: str):
-        prompt = self._prompt_cache.get(template_key)
-        if prompt is None:
-            prompt = self.repository.get_active_prompt(template_key)
-            self._prompt_cache[template_key] = prompt
-        return prompt
+        return self.repository.get_active_prompt(template_key)
 
     def _start_notify_listener(self) -> threading.Thread | None:
         return None

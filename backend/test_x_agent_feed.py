@@ -14,6 +14,8 @@ import pytest
 from psycopg import sql
 
 from packages.common.pg_runtime import close_postgres_pools
+from packages.editor_plugin_feed_writer import LocalEditorPluginFeedWriter
+from packages.editor_plugin_postgres_local_store import PostgresEditorPluginLocalStore
 from packages.hottopic.postgres_schema import initialize_hottopic_schema
 from packages.investment_leads.postgres_schema import initialize_investment_leads_schema
 from packages.x_agent_feed.service import FeedServer, FeedStore
@@ -32,6 +34,7 @@ def database(monkeypatch):
     try:
         initialize_hottopic_schema()
         initialize_investment_leads_schema()
+        PostgresEditorPluginLocalStore.initialize_schema()
         yield dsn
     finally:
         close_postgres_pools()
@@ -168,6 +171,61 @@ def test_investment_cutover_resets_feed_and_publishes_v6(database):
     assert [item["id"] for item in store.poll(int(after["cursor"]))["items"]] == ["lead:new"]
 
 
+def test_telegram_aggregate_forwards_to_x_agent_feed(database):
+    writer = LocalEditorPluginFeedWriter(PostgresEditorPluginLocalStore())
+    writer.upsert_telegram_aggregate(
+        channel="apewirenewsCN",
+        message_id=619,
+        content="*特斯拉终止收购SpaceX的谈判\n\n$TSLA $SPCX\n\n@apewirenews",
+        source_url="https://t.me/apewirenewsCN/619",
+    )
+    writer.upsert_newsflash(
+        task_id=42,
+        source="x",
+        source_url="https://x.com/fixture/status/42",
+        title="普通快讯不进入",
+        content="正文",
+        status="published",
+    )
+    store = FeedStore()
+    store.initialize()
+    initial = store.poll(None)
+    assert [(item["kind"], item["id"], item["channel"], item["sourceUrl"], item["title"]) for item in initial["items"]] == [
+        (
+            "aggregate",
+            "aggregate:apewirenewscn:619",
+            "apewirenewsCN",
+            "https://t.me/apewirenewsCN/619",
+            "*特斯拉终止收购SpaceX的谈判\n$TSLA $SPCX",
+        )
+    ]
+
+    cursor = int(initial["cursor"])
+    # Repeat upsert for the same message is idempotent.
+    writer.upsert_telegram_aggregate(
+        channel="apewirenewsCN",
+        message_id=619,
+        content="*特斯拉终止收购SpaceX的谈判\n\n$TSLA $SPCX\n\n@apewirenews",
+        source_url="https://t.me/apewirenewsCN/619",
+    )
+    assert store.poll(cursor)["items"] == []
+
+    # New aggregate message arrives incrementally.
+    writer.upsert_telegram_aggregate(
+        channel="trad_fin_cn",
+        message_id=88,
+        content="美联储利率决议前瞻",
+        source_url="https://t.me/trad_fin_cn/88",
+    )
+    incremental = store.poll(cursor)
+    assert [(item["kind"], item["id"], item["channel"], item["messageId"]) for item in incremental["items"]] == [
+        ("aggregate", "aggregate:trad_fin_cn:88", "trad_fin_cn", "88")
+    ]
+    # Pruning editor plugin cache does not remove or re-emit x_agent_feed items.
+    writer.store.prune_old(feed_retention_hours=0)
+    assert store.poll(int(incremental["cursor"]))["items"] == []
+
+
 def test_feed_http_requires_private_token():
     class Store:
         def poll(self, after):
@@ -192,3 +250,70 @@ def test_feed_http_requires_private_token():
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_feed_store_registers_aggregate_migration_and_bootstrap(monkeypatch):
+    import packages.editor_plugin_postgres_local_store as editor_store_mod
+    import packages.x_agent_feed.service as feed_service
+
+    executed_sql: list[str] = []
+    editor_init_calls = 0
+
+    class FakeResult:
+        def __init__(self, row):
+            self._row = row
+
+        def fetchone(self):
+            return self._row
+
+    class FakeTx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def transaction(self):
+            return FakeTx()
+
+        def execute(self, statement):
+            executed_sql.append(statement)
+            if "to_regclass" in statement:
+                return FakeResult({"table_oid": None})
+            if "INSERT INTO x_agent_feed.bootstrap" in statement:
+                return FakeResult({"singleton": True})
+            return FakeResult(None)
+
+    captured_migrations = []
+
+    def fake_apply(conn, *, schema, migrations):
+        assert schema == "x_agent_feed"
+        captured_migrations.extend(migrations)
+        for migration in migrations:
+            migration.apply(conn)
+
+    def fake_editor_init():
+        nonlocal editor_init_calls
+        editor_init_calls += 1
+
+    monkeypatch.setattr(feed_service, "connect_postgres", lambda **_kw: FakeConn())
+    monkeypatch.setattr(feed_service, "apply_schema_migrations", fake_apply)
+    monkeypatch.setattr(editor_store_mod.PostgresEditorPluginLocalStore, "initialize_schema", staticmethod(fake_editor_init))
+
+    FeedStore().initialize()
+    assert editor_init_calls == 1
+    assert [(m.version, m.name) for m in captured_migrations] == [
+        (1, "private_x_agent_feed"),
+        (2, "investment_lead_derive_v6"),
+        (3, "x_agent_feed_playbook_v2"),
+        (4, "x_agent_feed_telegram_aggregate"),
+    ]
+    assert any("x_agent_feed_telegram_aggregate" in sql and "telegram_aggregate" in sql for sql in executed_sql)
+    assert any("SELECT x_agent_feed.record_aggregate(item)" in sql for sql in executed_sql)

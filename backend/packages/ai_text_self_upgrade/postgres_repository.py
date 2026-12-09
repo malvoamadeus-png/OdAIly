@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS ai_text_self_upgrade_items (
  analysis_prompt_version text, verdict text, confidence text, rationale text, evidence_json jsonb NOT NULL DEFAULT '[]'::jsonb,
  analysis_error text, attempt_count integer NOT NULL DEFAULT 0, human_decision text NOT NULL DEFAULT 'pending',
  decision_by text, decision_note text, decided_at timestamptz, human_resolution text,
+ analysis_completed_at timestamptz, prompt_proposal_run_key text,
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(), updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS idx_ai_text_upgrade_queue ON ai_text_self_upgrade_items(analysis_status,created_at,id);
@@ -737,7 +738,9 @@ class PostgresAITextSelfUpgradeRepository:
         with self.connect() as conn:
             rows = conn.execute(
                 """SELECT * FROM ai_text_self_upgrade_items WHERE analysis_status='completed'
-                   AND created_at>=%s::timestamptz
+                   AND (created_at>=%s::timestamptz OR human_resolution IN ('reviewer_correct','writer_correct')
+                        OR (human_resolution IS NULL AND human_decision IN ('accepted','rejected')))
+                   AND human_resolution IS DISTINCT FROM 'ignored' AND human_decision!='ignored'
                    AND prompt_proposal_run_key IS NULL
                    ORDER BY analysis_completed_at,id LIMIT %s""",
                 (since, max(1, min(int(limit), 1000))),

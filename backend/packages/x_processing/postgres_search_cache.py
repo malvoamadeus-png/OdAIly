@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Sequence
 
 from packages.common.pg_native import PostgresMigration, apply_schema_migrations, connect_postgres
+from .hyperliquid_trade_recall import TRADE_FACT_TTL_MS
 from .models import ACTIVE_CANDIDATE_TTL
 from .searcher import (SearchCacheMaintenanceResult, SearchDocument, _row_to_search_document,
                        content_hash, decode_embedding_row, document_cache_key, encode_embedding_blob)
@@ -269,6 +270,11 @@ class PostgresSearchCache:
             if dry_run:return SearchCacheMaintenanceResult(True,int(docs),int(embeds),int(converted),False)
             with conn.transaction():
                 d=conn.execute(f"DELETE FROM x_search_documents WHERE {stale}",params).rowcount or 0
+                conn.execute("""UPDATE x_search_documents SET metadata_json=metadata_json - 'hyperliquid_trade'
+                    WHERE doc_type IN ('candidate','recent_processed')
+                    AND jsonb_typeof(metadata_json->'hyperliquid_trade'->'last_ms')='number'
+                    AND (metadata_json->'hyperliquid_trade'->'last_ms') <= to_jsonb(%s::bigint)""",
+                    (int(now.timestamp() * 1000) - TRADE_FACT_TTL_MS,))
                 e=conn.execute("DELETE FROM x_search_embeddings WHERE updated_at<%s",(ref,)).rowcount or 0
                 rows=conn.execute("SELECT cache_key,vector_json FROM x_search_embeddings WHERE vector_blob IS NULL AND vector_json<>'' FOR UPDATE").fetchall() if convert_legacy else []
                 for row in rows:

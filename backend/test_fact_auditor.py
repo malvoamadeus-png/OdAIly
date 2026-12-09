@@ -64,24 +64,16 @@ def test_partial_context_does_not_produce_a_pass():
     assert result["incomplete"] is True
 
 
-def test_fact_auditor_uses_human_confirmed_faust_calibration(monkeypatch):
-    sample = {"human_result": "confirmed_over_review", "reviewer_reason": "原文没有提及不代表主张为假"}
-    loaded = []
-
-    def load_samples(*, source_item_id):
-        loaded.append(source_item_id)
-        return [sample]
-
-    monkeypatch.setattr("packages.fact_auditor.engine.load_recent_faust_feedback", load_samples)
+def test_fact_auditor_does_not_inject_faust_case_calibration():
     ai = FakeAI()
     result = FactReviewEngine(ai).review(
         title="标题", content="事实主张", source_item_id="news-9",
         original_loader=lambda: {"status": "available", "text": "原文内容", "url": "https://source.test/9"},
     )
 
-    assert loaded == ["news-9"]
-    assert result["faust_calibration"]["examples_used"] == 1
-    assert all("confirmed_over_review" in prompt for prompt in ai.prompts)
+    assert result["status"] == "passed"
+    assert "faust_calibration" not in result
+    assert all("人审校准样本" not in prompt for prompt in ai.prompts)
 
 
 def review(ai, *, original=ORIGINAL, content=CONTENT):

@@ -509,7 +509,7 @@ class AITextSelfUpgradeService:
                 proposals = self._validate_proposals(
                     parse_proposals(raw), case_targets=case_targets, prompts=prompts, source_cases=cases,
                 )
-            next_at = local_now.astimezone(UTC) + timedelta(hours=48)
+            next_at = scheduled_at + timedelta(hours=48)
             case_keys = [str(case["case_key"]) for case in cases]
             self.repository.complete_prompt_proposal_run(
                 run_key, case_keys=case_keys, proposals=proposals, next_at=next_at.isoformat(),

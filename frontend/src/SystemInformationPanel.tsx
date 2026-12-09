@@ -127,7 +127,7 @@ export default function SystemInformationPanel({ refreshToken = 0, onOpenBusines
   }
 
   async function resetHistory() {
-    if (resetting || !window.confirm('重置当前信息流展示历史？主业务、巡检和 AI 自我升级案例不会删除。')) return;
+    if (resetting || !window.confirm('重置当前信息流展示历史？主业务、巡检和浮士德案例不会删除。')) return;
     setResetting(true);
     setError('');
     try {

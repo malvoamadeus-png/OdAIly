@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "X Agent 投资信息流",
   "version": "0.1.0",
-  "description": "实时查看 X Agent 投资线索与按头操作。",
+  "description": "实时查看 X Agent 投资线索、按头操作与聚合新闻。",
   "permissions": ["storage", "unlimitedStorage", "sidePanel"],
   "host_permissions": ["https://api.odaily.uk/*"],
   "background": {"service_worker": "src/background.js"},

@@ -53,5 +53,6 @@ export function visibleItems(state, open, now = Date.now()) {
 export function unreadCounts(state, now = Date.now()) {
   const recent = state.items.filter(item => item.unread && Date.parse(item.occurredAt) >= now - DAY_MS);
   return { all: recent.length, lead: recent.filter(item => item.kind === "lead").length,
-    call: recent.filter(item => item.kind === "call").length };
+    call: recent.filter(item => item.kind === "call").length,
+    aggregate: recent.filter(item => item.kind === "aggregate").length };
 }

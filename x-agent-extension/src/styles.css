@@ -99,10 +99,11 @@ a:hover {
   align-items:stretch;
   background:var(--panel);
   border-bottom:1px solid var(--line);
-  padding:0 8px;
+  padding:0 4px;
 }
 .tabs button {
   flex:1;
+  font-size:12px;
   padding:10px 2px;
   white-space:nowrap;
   color:var(--muted);
@@ -189,11 +190,20 @@ a:hover {
 .category.call {
   color:var(--orange);
 }
+.category.aggregate {
+  color:var(--green);
+}
 .entry h2 {
   font-size:14px;
   line-height:1.4;
   margin:5px 0;
   font-weight:600;
+}
+.entry .aggregate-title {
+  white-space:pre-line;
+}
+.entry .aggregate-title a {
+  color:inherit;
 }
 .assets {
   display:flex;

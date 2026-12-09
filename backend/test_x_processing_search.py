@@ -5,10 +5,17 @@ import math
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from packages.common.config import XProcessingSettings
-from packages.x_processing.models import PromptTemplateVersion, TaskRecord
-from packages.x_processing.searcher import SearchDocument, SearchMatch, build_ai_review_prompt
+from packages.x_processing.hyperliquid_trade_recall import (
+    TRADE_FACT_KEY, TRADE_FACT_MAX_BYTES, TRADE_FACT_TTL_MS, add_trade_alias, build_trade_fact,
+    trade_recall_candidates,
+)
+from packages.x_processing.models import HYPERLIQUID_SOURCE, PromptTemplateVersion, TaskRecord
+from packages.x_processing.searcher import SearchCache, SearchDocument, SearchMatch, build_ai_review_prompt
 from packages.x_processing.sqlite_repository import SQLiteXProcessingRepository
 from packages.x_processing.worker import XProcessingWorker, build_structured_writer_prompt
 
@@ -103,6 +110,134 @@ def _seed_candidate(database_path: Path, *, candidate_id: int, title: str, conte
             ),
         )
         conn.commit()
+
+
+_TRADE_ADDRESS = "0x" + "a" * 36 + "b234"
+
+
+def _trade_event(last_ms: int, *, size: str = "-500") -> dict:
+    return {
+        "addresses": [_TRADE_ADDRESS], "coin": "BTC",
+        "evidence": {"previous_position": None, "position": {"size": size},
+                     "actions": {"first_fill_ms": last_ms - 3000, "last_fill_ms": last_ms}},
+    }
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_hyperliquid_trade_recall_enters_single_ai_review_below_vector_cutoff(tmp_path, monkeypatch, reopened):
+    now = datetime.now(UTC)
+    db = tmp_path / "main.sqlite"
+    repo = SQLiteXProcessingRepository(db)
+    monkeypatch.setattr("packages.x_processing.worker._search_cache_path_for_repository",
+                        lambda _: tmp_path / "search.sqlite")
+    previous = TaskRecord(
+        id=100, source=HYPERLIQUID_SOURCE, source_item_id="earlier-monitor", source_url=None,
+        title="BTC 有历史亮点地址的重要操作", content=f"地址：{_TRADE_ADDRESS}，持有500枚BTC空单。",
+        raw_payload=_trade_event(int((now - timedelta(minutes=54)).timestamp() * 1000)),
+    )
+    _seed_candidate(db, candidate_id=10, title=previous.title, content=previous.content)
+    text = "River Pilot (@RiverPilot) opened a 40x short on 500 $BTC."
+    if reopened:
+        text += " He closed the earlier short in full and opened this separate position just now."
+    query = TaskRecord(id=200, source="x", source_item_id="later-x", source_url=None,
+                       title=None, content=text, published_at=now, status="judged")
+    _seed_task(db, query)
+
+    class Review:
+        prompts: list[str] = []
+
+        def generate_text(self, **kwargs):
+            prompt = kwargs["prompt"]
+            self.prompts.append(prompt)
+            assert "类型：recent_processed\nID：10" in prompt
+            assert "RiverPilot" in prompt and '"before":"0","after":"-500"' in prompt
+            assert "相似度：0.3000" in prompt and prompt.count("【候选") == 6
+            if reopened:
+                assert "closed the earlier short in full" in prompt
+                return json.dumps({"decision": "new_event", "target_type": "none", "target_id": "",
+                                   "new_facts": [], "reason": "different_event"})
+            return json.dumps({"decision": "duplicate", "target_type": "recent_processed", "target_id": "10",
+                               "new_facts": [], "reason": "same_event_no_new_facts"})
+
+    ai = Review()
+    vectors = {("recent_processed", "10"): _vector(.30)}
+    vectors.update({("recent_processed", str(index)): _vector(.40 + index / 1000) for index in range(11, 16)})
+    worker = XProcessingWorker(stage="search", repository=repo, settings=XProcessingSettings(),
+                              search_embedding_service=FakeEmbeddingService(vectors), search_ai_client=ai)
+    monkeypatch.setattr(worker, "_hyperliquid_news_store", lambda: SimpleNamespace(
+        metadata=lambda key, default: {"origin": "manual", "note": "RiverPilot"}))
+    worker._mirror_active_candidate(task=previous, candidate_id=10)
+    cache = worker._search_cache()
+    assert cache is not None
+    active = cache.list_active_candidate_documents()[0]
+    assert active.metadata[TRADE_FACT_KEY]["alias"] == "RiverPilot"
+    assert len(json.dumps(active.metadata[TRADE_FACT_KEY], ensure_ascii=False).encode()) <= TRADE_FACT_MAX_BYTES
+    cache.promote_candidate_for_task(task_id=100, retention_seconds=86_400, release_reason="ready_review")
+    for index in range(11, 16):
+        cache.upsert_document(SearchDocument(
+            doc_type="recent_processed", doc_id=str(index), title="近期比特币仓位",
+            content="另一笔比特币交易。", source="candidate", task_id=1000 + index, candidate_id=index,
+            status="active", expires_at=now + timedelta(hours=1)))
+
+    result = worker.run_once()
+    assert result.failed == 0 and len(ai.prompts) == 1
+    assert repo.get_task(query.id).status == ("deduped" if reopened else "duplicate")
+    search = repo.get_pipeline(query.id).search_result
+    assert search["decision"] == ("new_event" if reopened else "duplicate")
+    assert [match["target_id"] for match in search["observed_matches"] if match.get("trade_recalled")] == ["10"]
+    with sqlite3.connect(db) as conn:
+        audit = json.loads(conn.execute(
+            "SELECT rule_json FROM x_processing_attempts WHERE task_id=? AND stage='search'", (query.id,)
+        ).fetchone()[0])
+    assert "短期缓存，归档省略" in audit["prompt"]
+    assert '"before":"0","after":"-500"' not in audit["prompt"]
+
+
+def test_trade_recall_expires_and_cleanup_keeps_the_existing_document(tmp_path):
+    now = datetime.now(UTC)
+    now_ms = int(now.timestamp() * 1000)
+    old_ms = now_ms - TRADE_FACT_TTL_MS - 1000
+    cache = SearchCache(tmp_path / "search.sqlite")
+    for doc_id, last_ms in (("old", old_ms), ("recent", now_ms - 60_000)):
+        built = build_trade_fact(_trade_event(last_ms), now_ms=last_ms)
+        assert built is not None
+        cached = add_trade_alias(built, {"origin": "manual", "note": "RiverPilot"})
+        cache.upsert_document(SearchDocument(
+            doc_type="recent_processed", doc_id=doc_id, title="BTC 仓位",
+            content="监控摘要", source="candidate", status="active",
+            expires_at=now + timedelta(hours=12), metadata={TRADE_FACT_KEY: cached, "source": HYPERLIQUID_SOURCE},
+        ))
+    query = SearchDocument(doc_type="task", doc_id="x", title=None,
+                           content="River Pilot again shorted 500 BTC.", source="x", published_at=now)
+    docs = cache.list_recent_processed_documents()
+    assert {doc.doc_id for doc in docs} == {"old", "recent"}
+    assert [doc.doc_id for doc in trade_recall_candidates(query, docs, now_ms=now_ms)] == ["recent"]
+    cache.maintain(dry_run=True, convert_legacy=False)
+    assert all(TRADE_FACT_KEY in doc.metadata for doc in cache.list_recent_processed_documents())
+    cache.maintain(dry_run=False, convert_legacy=False)
+    by_id = {doc.doc_id: doc for doc in cache.list_recent_processed_documents()}
+    assert TRADE_FACT_KEY not in by_id["old"].metadata and by_id["old"].content == "监控摘要"
+    assert TRADE_FACT_KEY in by_id["recent"].metadata
+
+
+def test_trade_recall_caps_matches_and_requires_one_wallet_for_an_alias():
+    now = datetime.now(UTC)
+    now_ms = int(now.timestamp() * 1000)
+    query = SearchDocument(doc_type="task", doc_id="x", title=None,
+                           content="River Pilot shorted 500 BTC.", source="x", published_at=now)
+    documents = []
+    for index, size in enumerate(("-500", "-500", "-700", "-900"), start=1):
+        last = now_ms - (5 - index) * 60_000
+        facts = add_trade_alias(build_trade_fact(_trade_event(last, size=size), now_ms=now_ms),
+                                {"origin": "manual", "note": "RiverPilot"})
+        documents.append(SearchDocument(doc_type="recent_processed", doc_id=str(index), title=None,
+                                        content="", source="candidate", metadata={TRADE_FACT_KEY: facts}))
+
+    assert [hit.doc_id for hit in trade_recall_candidates(query, documents, now_ms=now_ms)] == ["2", "1"]
+    other_wallet = dict(documents[0].metadata[TRADE_FACT_KEY], address="0x" + "b" * 40)
+    documents.append(SearchDocument(doc_type="recent_processed", doc_id="other", title=None,
+                                    content="", source="candidate", metadata={TRADE_FACT_KEY: other_wallet}))
+    assert trade_recall_candidates(query, documents, now_ms=now_ms) == []
 
 
 def test_search_blocks_strategy_purchase_when_duplicate_is_not_top_one(

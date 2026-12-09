@@ -480,19 +480,21 @@ function samePlaybookTarget(target: string, name?: string, ticker?: string): boo
   return values.includes(label) || values.includes(base) || Boolean(code && values.includes(code));
 }
 
-function playbookEventSummary(item: {
-  playbook?: { event_summary?: string } | null;
+function playbookTrigger(item: {
+  playbook?: { event_title?: string; event_summary?: string } | null;
   sourceClaims?: XAgentInvestmentLeadDetail['sourceClaims'];
-}): string {
-  const explicit = item.playbook?.event_summary?.trim();
-  if (explicit) return explicit;
-  const postClaim = item.sourceClaims?.find((claim) => claim.kind === 'post' && claim.text?.trim());
-  return postClaim?.text?.trim() || '';
+}): { title: string; summary: string } {
+  const summary = item.playbook?.event_summary?.trim()
+    || item.sourceClaims?.find((claim) => claim.kind === 'post' && claim.text?.trim())?.text.trim()
+    || '';
+  const title = item.playbook?.event_title?.trim();
+  if (title) return { title, summary: summary === title ? '' : summary };
+  return { title: summary.split(/[。！？；;\n]/, 1)[0].trim() || '', summary: '' };
 }
 
 function PlaybookDetailSection({ item, playbook }: { item: XAgentInvestmentLeadDetail; playbook: XAgentInvestmentLeadPlaybook }) {
   const triggerLabel = playbook.trigger_type === 'anomaly_behavior' ? '反常博弈' : '多阶段催化';
-  const eventSummary = playbookEventSummary(item);
+  const trigger = playbookTrigger(item);
   const primary = playbook.primary_bet;
   const stages = playbook.staged_playbook.filter((row) => {
     const samePrimary = primary?.target
@@ -510,15 +512,15 @@ function PlaybookDetailSection({ item, playbook }: { item: XAgentInvestmentLeadD
 
   return (
     <div className="playbookDetail">
-      {(item.subject || eventSummary) && (
+      {(item.subject || trigger.title || trigger.summary) && (
         <section className="playbookSection playbookSection--fact">
           <div className="playbookSectionHead">
             <h3>触发消息（原始事件事实）</h3>
             <span className={`playbookBadge playbookBadge--${playbook.trigger_type === 'anomaly_behavior' ? 'anomaly' : 'catalyst'}`}>深度剧本 · {triggerLabel}</span>
           </div>
           <p className="playbookDetailFact">
-            <strong>{item.subject}</strong>
-            {eventSummary && <span>{eventSummary}</span>}
+            <strong>{trigger.title || item.subject}</strong>
+            {trigger.summary && <span>{trigger.summary}</span>}
           </p>
         </section>
       )}
@@ -1399,7 +1401,12 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
           {investmentItems.map((item) => {
             const selected = investmentSelectedId === item.id;
             const playbook = item.playbook?.mode === 'deep_playbook' ? item.playbook : null;
-            const eventSummary = playbook ? playbookEventSummary(item) : '';
+            const trigger = playbook ? playbookTrigger(item) : null;
+            const primaryTarget = playbook?.primary_bet?.target;
+            const primaryTicker = playbook?.primary_bet?.ticker;
+            const previewStages = playbook?.staged_playbook.filter((stage) =>
+              !primaryTarget || !stage.targets.every((target) => samePlaybookTarget(target, primaryTarget, primaryTicker)),
+            ).slice(0, 2) || [];
             return <article className={`${selected ? 'xAgentInvestmentCard active' : 'xAgentInvestmentCard'}${playbook ? ' xAgentInvestmentCard--playbook' : ''}`} key={item.id}>
               <button className="xAgentInvestmentCardButton" type="button" aria-expanded={selected} onClick={() => setInvestmentSelectedId((current) => current === item.id ? null : item.id)}>
                 {playbook ? (
@@ -1415,8 +1422,8 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
                     <span className="playbookTriggerFact">
                       <span className="playbookFactTag">触发消息</span>
                       <span className="playbookFactBody">
-                        <strong>{item.subject}</strong>
-                        {eventSummary && <span className="playbookFactText">{eventSummary}</span>}
+                        <strong>{trigger?.title || item.subject}</strong>
+                        {trigger?.summary && <span className="playbookFactText">{trigger.summary}</span>}
                       </span>
                     </span>
                     <span className="playbookHeadline">{playbook.headline_call}</span>
@@ -1429,6 +1436,16 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
                           </em>
                         </span>
                       </span>
+                    </span>}
+                    {previewStages.length > 0 && <span className="playbookStageStrip">
+                      {previewStages.map((stage, index) => (
+                        <span className={`playbookStagePill playbookStagePill--${playbookDirectionTone(stage.direction)}`} key={`${stage.stage}:${index}`}>
+                          <span className="playbookStageCode">{playbookStageShort(stage.stage)}</span>
+                          <strong>{stage.targets.filter((target) => !samePlaybookTarget(target, primaryTarget, primaryTicker)).slice(0, 2).join(' / ')}</strong>
+                          <span className={`playbookDir playbookDir--${playbookDirectionTone(stage.direction)}`}>{stage.direction}</span>
+                          <span className={`playbookStatus playbookStatus--${playbookStatusTone(stage.current_status)}`}>{stage.current_status}</span>
+                        </span>
+                      ))}
                     </span>}
                   </>
                 ) : (

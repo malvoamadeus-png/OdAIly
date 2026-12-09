@@ -1178,7 +1178,9 @@ class AITextSelfUpgradeRepository:
         with self.connect() as conn:
             rows = conn.execute(
                 """SELECT * FROM ai_text_self_upgrade_items WHERE analysis_status='completed'
-                   AND created_at>=?
+                   AND (created_at>=? OR human_resolution IN ('reviewer_correct','writer_correct')
+                        OR (human_resolution IS NULL AND human_decision IN ('accepted','rejected')))
+                   AND human_resolution IS NOT 'ignored' AND human_decision!='ignored'
                    AND prompt_proposal_run_key IS NULL
                    ORDER BY analysis_completed_at,id LIMIT ?""",
                 (since, max(1, min(int(limit), 1000))),

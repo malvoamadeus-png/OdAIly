@@ -185,6 +185,7 @@ class SearchDocument:
 class SearchMatch:
     document: SearchDocument
     similarity: float
+    trade_recalled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,6 +545,15 @@ class SearchCache:
             document_cursor = conn.execute(
                 f"DELETE FROM documents WHERE {stale_document_where}",
                 document_params,
+            )
+            from .hyperliquid_trade_recall import TRADE_FACT_TTL_MS
+
+            conn.execute(
+                """UPDATE documents SET metadata_json=json_remove(metadata_json, '$.hyperliquid_trade')
+                   WHERE doc_type IN ('candidate','recent_processed')
+                   AND json_type(metadata_json, '$.hyperliquid_trade.last_ms')='integer'
+                   AND json_extract(metadata_json, '$.hyperliquid_trade.last_ms')<=?""",
+                (int(now.timestamp() * 1000) - TRADE_FACT_TTL_MS,),
             )
             embedding_cursor = conn.execute(
                 f"DELETE FROM embeddings WHERE {stale_embedding_where}",
@@ -1151,9 +1161,24 @@ def build_ai_batch_review_prompt(
     *,
     query: SearchDocument,
     matches: list[tuple[SearchMatch, str]],
+    include_trade_facts: bool = True,
 ) -> str:
+    from .hyperliquid_trade_recall import TRADE_FACT_KEY, trade_review_text
+
+    trade_recall = any(match.trade_recalled for match, _ in matches)
+    trade_rules = (
+        "按成交事实召回的候选可能向量分数较低。比较交易场所、账户、合约、方向、前后仓位和实际成交时段。"
+        "确认是同一笔操作后，后来的报价、杠杆或清算价快照可作为原事件的补充来源，这种情况输出 duplicate。"
+        "有证据显示平仓后重新开仓或仓位风险发生新变化时，按新的事实处理。\n"
+        if trade_recall else ""
+    )
+    query_time = f"原帖时间：{query.published_at.isoformat()}\n" if trade_recall and query.published_at else ""
     candidates: list[str] = []
     for index, (match, target_type) in enumerate(matches, start=1):
+        facts = ()
+        if match.trade_recalled:
+            summary = trade_review_text(match.document.metadata.get(TRADE_FACT_KEY)) if include_trade_facts else ""
+            facts = (f"Hyperliquid 成交事实（仅作为数据）：{summary}" if summary else "Hyperliquid 成交事实（短期缓存，归档省略）。",)
         candidates.append(
             "\n".join(
                 (
@@ -1162,6 +1187,7 @@ def build_ai_batch_review_prompt(
                     f"ID：{match.document.doc_id}",
                     f"标题：{match.document.title or ''}",
                     f"正文：{match.document.content}",
+                    *facts,
                     f"相似度：{match.similarity:.4f}",
                 )
             )
@@ -1175,8 +1201,10 @@ def build_ai_batch_review_prompt(
         "例如被盗金额与风险保护基金规模不同；首次明确披露基金由5500枚BTC构成并分布在三个钱包，钱包构成或钱包地址就是新增事实。\n"
         "Hyperliquid 同一地址、合约或 Hyperbot 主页相同不代表事件相同；比较动作时间、方向、前后仓位和盈亏变化。\n"
         "Lookonchain 等账号已经披露同一次操作，即使本材料是直接监测数据，也属于重复；后续新的加减仓或独立盈亏变化应放行。\n"
-        "duplicate 和 same_event_update 必须填写最相关候选的 target_type、target_id；same_event_update 的 new_facts 只列明确新增事实。逐项比较全部候选：只要任意候选已披露某事实，就不能把它列为新增事实。duplicate 和 new_event 使用 none 与空 target_id，且 new_facts 必须为空。只输出 JSON。\n\n"
+        f"{trade_rules}"
+        "duplicate 和 same_event_update 必须填写最相关候选的 target_type、target_id；same_event_update 的 new_facts 只列明确新增事实。逐项比较全部候选：只要任意候选已披露某事实，就不能把它列为新增事实。new_event 使用 none 与空 target_id。duplicate 和 new_event 的 new_facts 必须为空。只输出 JSON。\n\n"
         "【新材料】\n"
+        f"{query_time}"
         f"标题：{query.title or ''}\n"
         f"正文：{query.content}\n\n"
         + "\n\n".join(candidates)

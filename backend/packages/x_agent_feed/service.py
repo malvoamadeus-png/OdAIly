@@ -27,6 +27,18 @@ class FeedStore:
         sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         lead_v6_sql = Path(__file__).with_name("lead_v6.sql").read_text(encoding="utf-8")
         playbook_v2_sql = Path(__file__).with_name("playbook-v2.sql").read_text(encoding="utf-8")
+        aggregate_sql = Path(__file__).with_name("aggregate.sql").read_text(encoding="utf-8")
+        with connect_postgres(schema=SCHEMA, application_name=APP_NAME) as connection:
+            has_editor_feed = (
+                connection.execute(
+                    "SELECT to_regclass('main.editor_plugin_local_feed_items') AS table_oid"
+                ).fetchone()["table_oid"]
+                is not None
+            )
+        if not has_editor_feed:
+            from packages.editor_plugin_postgres_local_store import PostgresEditorPluginLocalStore
+
+            PostgresEditorPluginLocalStore.initialize_schema()
         with connect_postgres(schema=SCHEMA, application_name=APP_NAME) as connection:
             apply_schema_migrations(
                 connection, schema=SCHEMA, migrations=(
@@ -36,6 +48,8 @@ class FeedStore:
                                       lambda conn: conn.execute(lead_v6_sql)),
                     PostgresMigration(3, "x_agent_feed_playbook_v2", sha256(playbook_v2_sql.encode()).hexdigest(),
                                       lambda conn: conn.execute(playbook_v2_sql)),
+                    PostgresMigration(4, "x_agent_feed_telegram_aggregate", sha256(aggregate_sql.encode()).hexdigest(),
+                                      lambda conn: conn.execute(aggregate_sql)),
                 ),
             )
             # Idempotent after an interruption between migration and initial history import.
@@ -50,6 +64,12 @@ class FeedStore:
                     connection.execute("""
                         SELECT x_agent_feed.record_call(p) FROM hottopic.x_agent_project_observations p
                         WHERE p.last_mentioned_at >= now() - interval '24 hours'
+                    """)
+                    connection.execute("""
+                        SELECT x_agent_feed.record_aggregate(item)
+                        FROM main.editor_plugin_local_feed_items item
+                        WHERE item.feed_kind = 'telegram_aggregate'
+                          AND item.occurred_at >= now() - interval '24 hours'
                     """)
 
     def poll(self, after: int | None) -> dict:

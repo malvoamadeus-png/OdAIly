@@ -135,6 +135,23 @@ def test_manual_rejection_outbox_is_written_with_feedback_and_survives_feedback_
     assert store.pending_manual_rejections() == []
 
 
+def test_fact_auditor_rejection_enters_manual_rejection_outbox(tmp_path: Path) -> None:
+    store = LocalEditorPluginStore(tmp_path / "feedback.sqlite")
+    result = store.record_feedback(
+        feed_item_id="fact_auditor:42", feed_kind="auditor_alert", feedback="reject",
+        actor_user_id="editor", actor_email="editor@example.com", actor_display_name="Editor",
+        session_id=None, extra_json={},
+    )
+
+    pending = store.pending_manual_rejections()
+
+    assert len(pending) == 1
+    assert pending[0].id == result["feedback_id"]
+    assert pending[0].source_type == "fact_auditor"
+    assert pending[0].review_id == 42
+    assert pending[0].actor_email == "editor@example.com"
+
+
 def test_hyperliquid_completed_draft_uses_existing_plugin_alert_and_console_link(tmp_path, monkeypatch):
     monkeypatch.setenv('EDITOR_PLUGIN_CONSOLE_URL','https://console.example.test/#tasks')
     store=LocalEditorPluginStore(tmp_path/'feed.sqlite');writer=LocalEditorPluginFeedWriter(store)

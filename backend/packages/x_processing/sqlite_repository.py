@@ -381,6 +381,45 @@ class SQLiteXProcessingRepository:
             raise ValueError(f"active prompt not found after migration: {template_key}")
         return _row_to_prompt(_record(new_row)), True
 
+    def replace_prompt_version(
+        self, *, template_key: str, expected_version_id: int, expected_content_sha256: str,
+        content: str, note: str,
+    ) -> PromptTemplateVersion:
+        import hashlib
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT v.*,t.feature_mode_enabled,t.feature_mode_text FROM prompt_templates t "
+                "JOIN prompt_template_versions v ON v.id=t.active_version_id "
+                "WHERE t.template_key=? AND v.deleted_at IS NULL",
+                (template_key,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"active prompt not found: {template_key}")
+            active = _row_to_prompt(_record(row))
+            if active.id != expected_version_id or hashlib.sha256(active.content.encode("utf-8")).hexdigest() != expected_content_sha256:
+                raise RuntimeError("目标 Prompt 已变化，请重新生成提案")
+            latest = conn.execute(
+                "SELECT COALESCE(MAX(version_number),0)+1 AS version_number FROM prompt_template_versions WHERE template_key=?",
+                (template_key,),
+            ).fetchone()
+            stamp = _iso()
+            cursor = conn.execute(
+                "INSERT INTO prompt_template_versions(template_key,version_number,content,note,created_at,published_at) VALUES(?,?,?,?,?,?)",
+                (template_key, int(latest["version_number"]), content, note, stamp, stamp),
+            )
+            conn.execute("UPDATE prompt_templates SET active_version_id=?,updated_at=? WHERE template_key=?", (cursor.lastrowid, stamp, template_key))
+            updated = conn.execute(
+                "SELECT v.*,t.feature_mode_enabled,t.feature_mode_text FROM prompt_templates t "
+                "JOIN prompt_template_versions v ON v.id=t.active_version_id WHERE t.template_key=?",
+                (template_key,),
+            ).fetchone()
+            conn.commit()
+        if updated is None:
+            raise ValueError(f"active prompt not found after replacement: {template_key}")
+        return _row_to_prompt(_record(updated))
+
     def publish_prompt_policy(
         self,
         *,

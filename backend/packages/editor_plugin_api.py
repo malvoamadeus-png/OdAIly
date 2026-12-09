@@ -1599,6 +1599,14 @@ class EditorPluginNewsGenService:
                 context_chain_discussion_flow=route != "external_media",
                 additional_context=_build_plugin_author_bios_context(author_profiles),
             )
+            if route != "external_media" and task.metadata.get("context_chain"):
+                writer_prompt += (
+                    "\n\n【插件快讯的前情要求】\n"
+                    "已自动带入这条 X 帖文的引用或回复前序内容。只要前序内容解释了当前帖回应的问题、对象、判断或结论，"
+                    "标题或正文就必须简要交代这段前情，不能只把当前短句改写一遍。先准确概括最相关的前序观点，再写当前作者的回应；"
+                    "分别归属每句话的作者，明确区分被引用者与当前发帖者，不得把前序观点写成当前作者所说。"
+                    "只使用带入的原文能支持的信息，不补写推测。\n"
+                )
             raw_output = self._build_writer_ai_client(model=writer_model).generate_text(
                 model=writer_model,
                 prompt=writer_prompt,
