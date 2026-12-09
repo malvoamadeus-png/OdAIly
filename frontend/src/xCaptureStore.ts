@@ -449,6 +449,10 @@ export type XAgentPage<T> = {
   total: number;
 };
 
+export type XAgentAccountPage = XAgentPage<XAgentAccount> & {
+  hotTopicRatioReviewCohortCount?: number;
+};
+
 export type XAgentAccountModule = 'hot_topic' | 'market_sentiment' | 'project_promotion' | 'investment_leads';
 
 export type XAgentSubscriptionPatch = Partial<Pick<XAgentAccount,
@@ -2625,6 +2629,7 @@ export async function listXAgentAccounts({
   module,
   enabled,
   availability = 'all',
+  hotTopicRatioReview = false,
   offset = 0,
   limit = 50,
 }: {
@@ -2632,14 +2637,16 @@ export async function listXAgentAccounts({
   module?: XAgentAccountModule;
   enabled?: boolean;
   availability?: 'all' | 'suspected_invalid';
+  hotTopicRatioReview?: boolean;
   offset?: number;
   limit?: number;
-} = {}): Promise<XAgentPage<XAgentAccount>> {
-  return consoleApiPost<XAgentPage<XAgentAccount>>('/console/x-agent/accounts', {
+} = {}): Promise<XAgentAccountPage> {
+  return consoleApiPost<XAgentAccountPage>('/console/x-agent/accounts', {
     query,
     module,
     enabled,
     availability,
+    hot_topic_ratio_review: hotTopicRatioReview,
     offset,
     limit,
   });

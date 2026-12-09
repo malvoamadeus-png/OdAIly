@@ -707,12 +707,14 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
 
   const [accounts, setAccounts] = useState<XAgentAccount[]>([]);
   const [accountsTotal, setAccountsTotal] = useState(0);
+  const [accountRatioReviewCohortCount, setAccountRatioReviewCohortCount] = useState(0);
   const [accountsLoading, setAccountsLoading] = useState(false);
   const [accountsError, setAccountsError] = useState('');
   const [accountQuery, setAccountQuery] = useState('');
   const [accountModule, setAccountModule] = useState<'all' | XAgentAccountModule>('all');
   const [accountEnabled, setAccountEnabled] = useState<EnabledFilter>('all');
   const [accountAvailability, setAccountAvailability] = useState<AccountAvailabilityFilter>('all');
+  const [accountHotTopicRatioReview, setAccountHotTopicRatioReview] = useState(false);
   const [accountOffset, setAccountOffset] = useState(0);
   const [accountReload, setAccountReload] = useState(0);
   const [batchSaving, setBatchSaving] = useState<SubscriptionField | null>(null);
@@ -804,6 +806,17 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
   }
 
   function refreshFilteredAccountPageSoon(field: SubscriptionField) {
+    if (accountHotTopicRatioReview && field === 'hotTopicEnabled') {
+      invalidateAccountPage();
+      if (accountRefreshTimer.current !== null) window.clearTimeout(accountRefreshTimer.current);
+      accountRefreshTimer.current = window.setTimeout(() => {
+        accountRefreshTimer.current = null;
+        if (mounted.current && pendingSubscriptionKeysRef.current.size === 0) {
+          setAccountReload((value) => value + 1);
+        }
+      }, 120);
+      return;
+    }
     if (accountEnabled === 'all' || accountModule === 'all' || MODULE_FIELD[accountModule] !== field) return;
     invalidateAccountPage();
     if (!mounted.current) return;
@@ -863,16 +876,18 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
         module: accountModule === 'all' ? undefined : accountModule,
         enabled: accountEnabled === 'all' ? undefined : accountEnabled === 'enabled',
         availability: accountAvailability,
+        hotTopicRatioReview: accountHotTopicRatioReview,
         offset: accountOffset,
         limit: PAGE_SIZE,
       }).then((page) => {
         if (!active || accountRequestVersion.current !== requestVersion) return;
-        if (page.total > 0 && accountOffset >= page.total) {
-          setAccountOffset(Math.floor((page.total - 1) / PAGE_SIZE) * PAGE_SIZE);
+        if (accountOffset > 0 && accountOffset >= page.total) {
+          setAccountOffset(page.total > 0 ? Math.floor((page.total - 1) / PAGE_SIZE) * PAGE_SIZE : 0);
           return;
         }
         setAccounts(page.items);
         setAccountsTotal(page.total);
+        setAccountRatioReviewCohortCount(page.hotTopicRatioReviewCohortCount ?? 0);
         setAccountsError('');
       }).catch((cause) => {
         if (active && accountRequestVersion.current === requestVersion) {
@@ -883,7 +898,7 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
       });
     }, 250);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [tab, accountQuery, accountModule, accountEnabled, accountAvailability, accountOffset, accountReload]);
+  }, [tab, accountQuery, accountModule, accountEnabled, accountAvailability, accountHotTopicRatioReview, accountOffset, accountReload]);
 
   useEffect(() => {
     if (tab !== 'market_sentiment') return;
@@ -1264,7 +1279,7 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
       {tab === 'accounts' && <section className="xAgentTableSection">
         <div className="sectionHeader">
           <div><h2>账号目录</h2><span>每次采集供已订阅模块共享使用</span></div>
-          <span>{accountsLoading ? '加载中' : `${accountsTotal.toLocaleString()} 个账号`}</span>
+          <span>{accountsLoading ? '加载中' : accountHotTopicRatioReview ? `后 10% · ${accountsTotal.toLocaleString()} 个账号` : `${accountsTotal.toLocaleString()} 个账号`}</span>
         </div>
         <form className="xAgentAddAccount" onSubmit={addAccount}>
           <input value={newScreenName} onChange={(event) => setNewScreenName(event.target.value)} placeholder="@username 或 username" aria-label="X 用户名" />
@@ -1273,47 +1288,66 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
         </form>
         <div className="xAgentFilters">
           <label><Search size={16} /><input value={accountQuery} onChange={(event) => { setAccountQuery(event.target.value); setAccountOffset(0); }} placeholder="搜索账号" /></label>
-          <div className="segmentedControl" aria-label="模块筛选">
-            {([
-              ['all', '全部'],
-              ['hot_topic', '热点话题'],
-              ['market_sentiment', '市场情绪'],
-              ['project_promotion', '按头操作'],
-              ['investment_leads', '投资线索'],
-            ] as Array<['all' | XAgentAccountModule, string]>).map(([value, label]) => <button key={value} className={accountModule === value ? 'active' : ''} type="button" onClick={() => { setAccountModule(value); setAccountOffset(0); }}>{label}</button>)}
-          </div>
-          <div className="segmentedControl" aria-label="订阅状态筛选">
-            {([
-              ['all', '全部'],
-              ['enabled', '已打开'],
-              ['disabled', '未打开'],
-            ] as Array<[EnabledFilter, string]>).map(([value, label]) => <button key={value} className={accountEnabled === value ? 'active' : ''} type="button" onClick={() => { setAccountEnabled(value); setAccountOffset(0); }}>{label}</button>)}
-          </div>
-          <div className="segmentedControl" aria-label="账号状态筛选">
-            {([
-              ['all', '全部账号'],
-              ['suspected_invalid', '疑似无效'],
-            ] as Array<[AccountAvailabilityFilter, string]>).map(([value, label]) => <button key={value} className={accountAvailability === value ? 'active' : ''} type="button" onClick={() => { setAccountAvailability(value); setAccountOffset(0); }}>{label}</button>)}
-          </div>
+          <button
+            className={`secondaryButton compact xAgentRatioReviewButton${accountHotTopicRatioReview ? ' active' : ''}`}
+            type="button"
+            aria-pressed={accountHotTopicRatioReview}
+            onClick={() => {
+              setAccountHotTopicRatioReview((current) => !current);
+              setAccountQuery('');
+              setAccountOffset(0);
+            }}
+          ><Flame size={15} />{accountHotTopicRatioReview ? '退出后 10% 筛选' : '筛出命中率后 10%'}</button>
+          {!accountHotTopicRatioReview && <>
+            <div className="segmentedControl" aria-label="模块筛选">
+              {([
+                ['all', '全部'],
+                ['hot_topic', '热点话题'],
+                ['market_sentiment', '市场情绪'],
+                ['project_promotion', '按头操作'],
+                ['investment_leads', '投资线索'],
+              ] as Array<['all' | XAgentAccountModule, string]>).map(([value, label]) => <button key={value} className={accountModule === value ? 'active' : ''} type="button" onClick={() => { setAccountModule(value); setAccountOffset(0); }}>{label}</button>)}
+            </div>
+            <div className="segmentedControl" aria-label="订阅状态筛选">
+              {([
+                ['all', '全部'],
+                ['enabled', '已打开'],
+                ['disabled', '未打开'],
+              ] as Array<[EnabledFilter, string]>).map(([value, label]) => <button key={value} className={accountEnabled === value ? 'active' : ''} type="button" onClick={() => { setAccountEnabled(value); setAccountOffset(0); }}>{label}</button>)}
+            </div>
+            <div className="segmentedControl" aria-label="账号状态筛选">
+              {([
+                ['all', '全部账号'],
+                ['suspected_invalid', '疑似无效'],
+              ] as Array<[AccountAvailabilityFilter, string]>).map(([value, label]) => <button key={value} className={accountAvailability === value ? 'active' : ''} type="button" onClick={() => { setAccountAvailability(value); setAccountOffset(0); }}>{label}</button>)}
+            </div>
+          </>}
         </div>
-        <div className="xAgentBatchActions">
+        {accountHotTopicRatioReview && <div className="xAgentRatioReviewNote">
+          按已关注、已开启热点订阅且累计收录发言大于 0 的账号计算；从 {accountRatioReviewCohortCount.toLocaleString()} 个账号中筛出命中率最低的 10%。命中率 = 热点包含数 ÷ 收录发言。仅供人工复核，不会自动修改订阅。
+        </div>}
+        {!accountHotTopicRatioReview && <div className="xAgentBatchActions">
           <span>当前页 {accounts.length.toLocaleString()} 个账号</span>
           <button className="secondaryButton compact" type="button" disabled={batchDisabled} onClick={() => void applyBatchSubscription('hotTopicEnabled', true)}><Flame size={15} /> 开启热点</button>
           <button className="secondaryButton compact" type="button" disabled={batchDisabled} onClick={() => void applyBatchSubscription('marketSentimentEnabled', true)}><TrendingUp size={15} /> 开启情绪</button>
           <button className="secondaryButton compact" type="button" disabled={batchDisabled} onClick={() => void applyBatchSubscription('projectPromotionEnabled', true)}><Rocket size={15} /> 开启按头操作</button>
           <button className="secondaryButton compact" type="button" disabled={batchDisabled} onClick={() => void applyBatchSubscription('investmentLeadsEnabled', true)}><ChartLine size={15} /> 开启投资线索</button>
           {accountModule !== 'all' && <button className="secondaryButton compact danger" type="button" disabled={batchDisabled} onClick={() => void applyBatchSubscription(MODULE_FIELD[accountModule], false)}><Power size={15} /> 关闭本页{accountModule === 'hot_topic' ? '热点' : accountModule === 'market_sentiment' ? '情绪' : accountModule === 'project_promotion' ? '按头操作' : '投资线索'}订阅</button>}
-        </div>
+        </div>}
         {accountsError && <div className="notice error xAgentInlineNotice"><CircleAlert size={17} /> {accountsError}</div>}
         <div className="xAgentTableWrap" role="table">
-          <div className="xAgentAccountHead" role="row"><span>账号</span><span title="累计去重收录的发言条数，不随短期原帖清理减少">收录发言</span><span title="包含该账号的不同永久热点话题数">热点包含数</span><span>热点话题</span><span>市场情绪</span><span>按头操作</span><span>投资线索</span><span>最近采集</span><span>最近分析</span></div>
+          <div className={`xAgentAccountHead${accountHotTopicRatioReview ? ' xAgentAccountRatioReview' : ''}`} role="row"><span>账号</span><span title="累计去重收录的发言条数，不随短期原帖清理减少">收录发言</span><span title="包含该账号的不同永久热点话题数">热点包含数</span>{accountHotTopicRatioReview && <span title="热点包含数除以收录发言数">热点命中率</span>}<span>热点话题</span><span>市场情绪</span><span>按头操作</span><span>投资线索</span><span>最近采集</span><span>最近分析</span></div>
           {!accountsLoading && accounts.length === 0 && <div className="emptyState">没有匹配的账号。</div>}
           {accounts.map((account) => {
             const accountError = account.lastAnalysisError || (account.suspectedInvalid ? null : account.lastError);
-            return <div className="xAgentAccountRow" key={account.screenName} role="row">
+            const hotTopicRatio = account.cumulativeContentCount > 0
+              ? `${(account.cumulativeHotTopicCount / account.cumulativeContentCount * 100).toFixed(2)}%`
+              : '-';
+            return <div className={`xAgentAccountRow${accountHotTopicRatioReview ? ' xAgentAccountRatioReview' : ''}`} key={account.screenName} role="row">
               <div className="xAgentAccountIdentity"><a href={accountUrl(account)} target="_blank" rel="noreferrer">@{account.screenName}</a>{account.displayName && <span>{account.displayName}</span>}{account.suspectedInvalid && <small className="xAgentInvalidAccount" title={`连续 ${account.consecutiveNotFoundCount} 次收到 HTTP 404，请人工检查账号是否改名或注销。`}><CircleAlert size={13} /> 疑似无效 · 连续 404 {account.consecutiveNotFoundCount} 次</small>}{accountError && <small title={accountError}><CircleAlert size={13} /> {accountError}</small>}</div>
               <span>{account.cumulativeContentCount?.toLocaleString() ?? '-'}</span>
               <span>{account.cumulativeHotTopicCount?.toLocaleString() ?? '-'}</span>
+              {accountHotTopicRatioReview && <span>{hotTopicRatio}</span>}
               <AccountSubscriptionToggle account={account} field="hotTopicEnabled" label="热点话题" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'hotTopicEnabled'))} onChange={saveSubscriptionChange} />
               <AccountSubscriptionToggle account={account} field="marketSentimentEnabled" label="市场情绪" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'marketSentimentEnabled'))} onChange={saveSubscriptionChange} />
               <AccountSubscriptionToggle account={account} field="projectPromotionEnabled" label="按头操作" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'projectPromotionEnabled'))} onChange={saveSubscriptionChange} />

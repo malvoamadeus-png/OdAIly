@@ -1004,6 +1004,9 @@ class EditorPluginNewsGenService:
     def get_x_agent_accounts(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> dict[str, Any]:
         del actor
         try:
+            hot_topic_ratio_review = payload.get("hot_topic_ratio_review", False)
+            if not isinstance(hot_topic_ratio_review, bool):
+                raise ValueError("hot_topic_ratio_review 必须是布尔值")
             return self.hottopic.list_x_agent_accounts(
                 query=str(payload.get("query") or ""),
                 module=str(payload.get("module") or "all"),
@@ -1011,6 +1014,7 @@ class EditorPluginNewsGenService:
                 availability=str(payload.get("availability") or "all"),
                 offset=int(payload.get("offset") or 0),
                 limit=int(payload.get("limit") or 50),
+                hot_topic_ratio_review=hot_topic_ratio_review,
             )
         except (TypeError, ValueError) as exc:
             raise EditorPluginApiError(str(exc)) from exc

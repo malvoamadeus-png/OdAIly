@@ -962,6 +962,7 @@ class HotTopicPostgresRepository:
     def list_x_agent_accounts(
         self, *, query: str = "", module: str = "all", enabled: str | bool = "all",
         availability: str = "all", offset: int = 0, limit: int = 50,
+        hot_topic_ratio_review: bool = False,
     ) -> dict[str, Any]:
         column_by_module = {
             "hot_topic": "hot_topic_enabled", "market_sentiment": "market_sentiment_enabled",
@@ -987,6 +988,39 @@ class HotTopicPostgresRepository:
         safe_limit = min(100, max(1, int(limit)))
         safe_offset = max(0, int(offset))
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            if hot_topic_ratio_review:
+                review_clauses: list[str] = []
+                review_params: list[Any] = []
+                if query.strip():
+                    review_clauses.append("(screen_name_lower LIKE %s OR LOWER(display_name) LIKE %s)")
+                    term = f"%{query.strip().lower()}%"
+                    review_params.extend((term, term))
+                review_where = " WHERE " + " AND ".join(review_clauses) if review_clauses else ""
+                ranked_accounts = (
+                    "WITH ranked AS ("
+                    "SELECT *,COUNT(*) OVER() AS cohort_count,"
+                    "ROW_NUMBER() OVER(ORDER BY cumulative_hot_topic_count::numeric / cumulative_content_count,screen_name_lower) AS ratio_rank "
+                    "FROM hottopic_accounts WHERE status='followed' AND hot_topic_enabled=true AND cumulative_content_count>0"
+                    "), bottom_decile AS ("
+                    "SELECT * FROM ranked WHERE ratio_rank<=GREATEST(1,(cohort_count+9)/10)"
+                    ") "
+                )
+                total = int(connection.execute(
+                    f"{ranked_accounts} SELECT COUNT(*) AS total FROM bottom_decile{review_where}", review_params,
+                ).fetchone()["total"])
+                cohort_count = int(connection.execute(
+                    "SELECT COUNT(*) AS total FROM hottopic_accounts WHERE status='followed' AND hot_topic_enabled=true "
+                    "AND cumulative_content_count>0"
+                ).fetchone()["total"])
+                rows = connection.execute(
+                    f"{ranked_accounts} SELECT * FROM bottom_decile{review_where} ORDER BY ratio_rank LIMIT %s OFFSET %s",
+                    [*review_params, safe_limit, safe_offset],
+                ).fetchall()
+                return {
+                    "items": [dict(row) for row in rows],
+                    "total": total,
+                    "hotTopicRatioReviewCohortCount": cohort_count,
+                }
             total = int(connection.execute(f"SELECT COUNT(*) AS total FROM hottopic_accounts{where}", params).fetchone()["total"])
             rows = connection.execute(
                 "SELECT * FROM hottopic_accounts" + where +

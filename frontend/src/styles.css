@@ -259,6 +259,27 @@ button.xAgentMetric {
   min-width: 1160px;
 }
 
+.xAgentAccountHead.xAgentAccountRatioReview,
+.xAgentAccountRow.xAgentAccountRatioReview {
+  grid-template-columns: minmax(210px, 2fr) 80px 90px 100px 104px 104px 104px 104px minmax(122px, 1fr) minmax(122px, 1fr);
+  min-width: 1270px;
+}
+
+.xAgentRatioReviewButton.active {
+  border-color: #9bc9b3;
+  background: #e8f5f0;
+  color: #08775a;
+}
+
+.xAgentRatioReviewNote {
+  padding: 9px 16px;
+  border-top: 1px solid #e8edef;
+  background: #f4faf7;
+  color: #536a60;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .xAgentMarketHead,
 .xAgentMarketRow {
   grid-template-columns: 200px 210px minmax(0, 1fr) 124px;

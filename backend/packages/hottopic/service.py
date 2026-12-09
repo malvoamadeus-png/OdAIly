@@ -820,10 +820,14 @@ class HotTopicService:
         availability: str = "all",
         offset: int = 0,
         limit: int = 50,
+        hot_topic_ratio_review: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(hot_topic_ratio_review, bool):
+            raise ValueError("热点命中率筛选必须是布尔值")
         if self.postgres_repository is not None:
             result = self.postgres_repository.list_x_agent_accounts(
                 query=query, module=module, enabled=enabled, availability=availability, offset=offset, limit=limit,
+                hot_topic_ratio_review=hot_topic_ratio_review,
             )
             result["items"] = [self._x_agent_account_payload(row) for row in result["items"]]
             return result
@@ -853,6 +857,40 @@ class HotTopicService:
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         safe_limit = min(100, max(1, int(limit)))
         safe_offset = max(0, int(offset))
+        if hot_topic_ratio_review:
+            review_clauses: list[str] = []
+            review_params: list[Any] = []
+            if query.strip():
+                value = f"%{query.strip().lower()}%"
+                review_clauses.append("(screen_name_lower LIKE ? OR lower(display_name) LIKE ?)")
+                review_params.extend([value, value])
+            review_where = f" WHERE {' AND '.join(review_clauses)}" if review_clauses else ""
+            ranked_accounts = (
+                "WITH ranked AS ("
+                "SELECT *,COUNT(*) OVER() AS cohort_count,"
+                "ROW_NUMBER() OVER(ORDER BY cumulative_hot_topic_count * 1.0 / cumulative_content_count,screen_name_lower) AS ratio_rank "
+                "FROM hottopic_accounts WHERE status='followed' AND hot_topic_enabled=1 AND cumulative_content_count>0"
+                "), bottom_decile AS ("
+                "SELECT * FROM ranked WHERE ratio_rank<=MAX(1,(cohort_count+9)/10)"
+                ") "
+            )
+            total = int(self.db.execute(
+                f"{ranked_accounts} SELECT COUNT(*) FROM bottom_decile{review_where}", review_params,
+            ).fetchone()[0])
+            cohort_count = int(self.db.execute(
+                "SELECT COUNT(*) FROM hottopic_accounts WHERE status='followed' AND hot_topic_enabled=1 "
+                "AND cumulative_content_count>0"
+            ).fetchone()[0])
+            rows = self.db.execute(
+                f"{ranked_accounts} SELECT * FROM bottom_decile{review_where} "
+                "ORDER BY ratio_rank LIMIT ? OFFSET ?",
+                [*review_params, safe_limit, safe_offset],
+            ).fetchall()
+            return {
+                "items": [self._x_agent_account_payload(dict(row)) for row in rows],
+                "total": total,
+                "hotTopicRatioReviewCohortCount": cohort_count,
+            }
         total = int(self.db.execute(f"SELECT COUNT(*) FROM hottopic_accounts{where}", params).fetchone()[0])
         rows = self.db.execute(
             "SELECT screen_name,screen_name_lower,display_name,status,hot_topic_enabled,market_sentiment_enabled,"
