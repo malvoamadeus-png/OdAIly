@@ -519,7 +519,7 @@ class InvestmentLeadPostgresRepository:
             oldest = [str(row["oldest"]) for row in [*tasks, *searches]
                       if row["status"] in {"pending", "processing"} and row["oldest"]]
             usage_by_kind = {str(row["kind"]): row for row in usage}
-            visible = "EXISTS(SELECT 1 FROM investment_lead_revisions q WHERE q.lead_id=l.id AND q.prompt_version IN ('investment_leads_derive_v4','investment_leads_derive_v5',%s,%s))"
+            visible = "EXISTS(SELECT 1 FROM investment_lead_revisions q WHERE q.lead_id=l.id AND q.prompt_version IN ('investment_leads_derive_v4','investment_leads_derive_v5','investment_leads_playbook_v1',%s,%s))"
             active = connection.execute(
                 f"SELECT COUNT(*) AS n FROM investment_leads l WHERE l.status='active' AND {visible}",
                 (derive_prompt_version, playbook_prompt_version),
@@ -545,7 +545,7 @@ class InvestmentLeadPostgresRepository:
         mode: str = "", playbook_prompt_version: str = "investment_leads_playbook_v2",
     ) -> tuple[int, list[dict[str, Any]]]:
         clauses = ["l.last_substantive_at>=%s", "EXISTS(SELECT 1 FROM investment_lead_revisions q "
-                   "WHERE q.lead_id=l.id AND q.prompt_version IN ('investment_leads_derive_v4','investment_leads_derive_v5',%s,%s))"]
+                   "WHERE q.lead_id=l.id AND q.prompt_version IN ('investment_leads_derive_v4','investment_leads_derive_v5','investment_leads_playbook_v1',%s,%s))"]
         params: list[Any] = [cutoff, derive_prompt_version, playbook_prompt_version]
         if unlocated_only:
             clauses.append("l.status='unlocated'")

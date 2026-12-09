@@ -49,7 +49,7 @@ LIVE_POST_SQL = (
 # Legacy results stay in storage but are not presented as passing the new gate.
 VISIBLE_LEAD_SQL = (
     "EXISTS(SELECT 1 FROM investment_lead_revisions quality_revision "
-    f"WHERE quality_revision.lead_id=l.id AND quality_revision.prompt_version IN ('investment_leads_derive_v4','{DERIVE_PROMPT_VERSION}','{PLAYBOOK_PROMPT_VERSION}'))"
+    f"WHERE quality_revision.lead_id=l.id AND quality_revision.prompt_version IN ('investment_leads_derive_v4','{DERIVE_PROMPT_VERSION}','investment_leads_playbook_v1','{PLAYBOOK_PROMPT_VERSION}'))"
 )
 
 
@@ -2386,6 +2386,7 @@ class InvestmentLeadService:
             playbook = {
                 "mode": "deep_playbook",
                 "trigger_type": raw_playbook.get("trigger_type") or "",
+                "event_title": str(raw_playbook.get("event_title") or "")[:100],
                 "event_summary": event_summary[:500],
                 "headline_call": raw_playbook.get("headline_call") or "",
                 "primary_bet": {

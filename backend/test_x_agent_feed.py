@@ -314,6 +314,8 @@ def test_feed_store_registers_aggregate_migration_and_bootstrap(monkeypatch):
         (2, "investment_lead_derive_v6"),
         (3, "x_agent_feed_playbook_v2"),
         (4, "x_agent_feed_telegram_aggregate"),
+        (5, "x_agent_feed_playbook_event_title"),
     ]
     assert any("x_agent_feed_telegram_aggregate" in sql and "telegram_aggregate" in sql for sql in executed_sql)
     assert any("SELECT x_agent_feed.record_aggregate(item)" in sql for sql in executed_sql)
+    assert any("event_title" in sql and "record_lead" in sql for sql in executed_sql)

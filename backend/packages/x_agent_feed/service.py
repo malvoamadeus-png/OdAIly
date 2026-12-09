@@ -28,6 +28,7 @@ class FeedStore:
         lead_v6_sql = Path(__file__).with_name("lead_v6.sql").read_text(encoding="utf-8")
         playbook_v2_sql = Path(__file__).with_name("playbook-v2.sql").read_text(encoding="utf-8")
         aggregate_sql = Path(__file__).with_name("aggregate.sql").read_text(encoding="utf-8")
+        playbook_title_sql = Path(__file__).with_name("playbook-title-v3.sql").read_text(encoding="utf-8")
         with connect_postgres(schema=SCHEMA, application_name=APP_NAME) as connection:
             has_editor_feed = (
                 connection.execute(
@@ -50,6 +51,8 @@ class FeedStore:
                                       lambda conn: conn.execute(playbook_v2_sql)),
                     PostgresMigration(4, "x_agent_feed_telegram_aggregate", sha256(aggregate_sql.encode()).hexdigest(),
                                       lambda conn: conn.execute(aggregate_sql)),
+                    PostgresMigration(5, "x_agent_feed_playbook_event_title", sha256(playbook_title_sql.encode()).hexdigest(),
+                                      lambda conn: conn.execute(playbook_title_sql)),
                 ),
             )
             # Idempotent after an interruption between migration and initial history import.
