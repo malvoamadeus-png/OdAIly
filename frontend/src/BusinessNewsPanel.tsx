@@ -13,6 +13,7 @@ type Section = 'messages' | 'groups';
 const classificationLabels: Record<string, string> = {
   newsflash: '快讯',
   activity: '活动',
+  article: '稿件',
   long_content: '长内容',
   other: '其他',
   uncertain: '不确定',
@@ -24,6 +25,7 @@ const statusLabels: Record<string, string> = {
   skipped_link: '纯链接跳过',
   filtered_short: '字数过滤',
   activity_pending_api: '活动待接 API',
+  article_pending_forward: '稿件待接转发',
   skipped_long_content: '长内容跳过',
   skipped_other: '其他跳过',
   skipped_uncertain: '不确定跳过',

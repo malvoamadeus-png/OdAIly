@@ -201,7 +201,7 @@ def test_newsflash_uses_writer2_pushes_as_background_and_notifies_once(tmp_path:
     row = repository.list_dashboard({})["items"][0]
     assert row["status"] == "backgrounded"
     assert row["classification"] == "newsflash"
-    assert row["writer2_title"] == "Gate将上线Ritual现货交易并推出CandyDrop"
+    assert row["writer2_title"] == "Gate 将上线 Ritual 现货交易并推出 CandyDrop"
     assert row["source_url"] == "https://gate.com/news"
     assert ai.calls == 1
     assert len(push.calls) == 1
@@ -244,5 +244,48 @@ def test_activity_is_retained_without_push_or_plugin_notice(tmp_path: Path) -> N
     row = repository.list_dashboard({})["items"][0]
     assert row["status"] == "activity_pending_api"
     assert row["raw_text"] == "活动期间完成交易任务可参与抽奖并领取指定奖励"
+    assert push.calls == []
+    assert feed.notices == []
+
+
+def test_article_is_retained_without_push_or_plugin_notice(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+    article_text = (
+        "媒体老师，我司研究员团队出了一篇解析谷歌论证比特币目前不受安全威胁的投教文章，"
+        "想投稿一篇专栏，辛苦编辑老师帮忙审核～"
+    )
+    repository.ingest_update(
+        _message_update(2, 2, text=article_text),
+        source_urls=[],
+        own_bot_id="999",
+    )
+    item = repository.claim_pending(1)[0]
+    push = _FakePush()
+    feed = _FakeFeed()
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=_FakeAI(
+            {
+                "classification": "article",
+                "reason": "客户提交投教文章并请求专栏审核。",
+                "writing_style": "none",
+                "title": "",
+                "content": "",
+            }
+        ),
+        model="odaily-gpt-writer",
+        push_client=push,  # type: ignore[arg-type]
+        feed_writer=feed,  # type: ignore[arg-type]
+    )
+
+    processor.process(item)
+
+    row = repository.list_dashboard({})["items"][0]
+    assert row["classification"] == "article"
+    assert row["status"] == "article_pending_forward"
+    assert row["raw_text"] == article_text
+    assert row["writer4_title"] is None
+    assert row["writer2_title"] is None
     assert push.calls == []
     assert feed.notices == []

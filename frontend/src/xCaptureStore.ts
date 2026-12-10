@@ -158,7 +158,7 @@ export type BusinessNewsItem = {
   message_date: string | null;
   is_text: number;
   raw_text: string | null;
-  classification: 'newsflash' | 'activity' | 'long_content' | 'other' | 'uncertain' | null;
+  classification: 'newsflash' | 'activity' | 'article' | 'long_content' | 'other' | 'uncertain' | null;
   classification_reason: string | null;
   writing_style: 'plain' | 'promotional' | null;
   writer4_title: string | null;
