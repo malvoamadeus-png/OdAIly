@@ -89,7 +89,7 @@ def title_similarity(candidate_title: str, published_title: str) -> float:
         return 1.0
     if len(b) >= 12 and a.startswith(b):
         return 1.0
-    if len(a) >= 12 and b.startswith(a) and len(a) / len(b) >= 0.80:
+    if len(a) >= 15 and b.startswith(a):
         return 1.0
     return SequenceMatcher(None, a, b).ratio()
 

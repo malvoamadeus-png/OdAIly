@@ -8,7 +8,7 @@ import psycopg
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
-from .matching import normalize_sender_name, title_similarity
+from .matching import title_similarity
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS wechat_contribution_candidates (
@@ -93,7 +93,6 @@ class PostgresWeChatContributionRepository:
             raise ValueError("group_name and title are required")
 
         cutoff = now - timedelta(hours=2)
-        norm_sender = normalize_sender_name(clean_sender)
         with self._connect() as conn:
             with conn.transaction():
                 recent = conn.execute(
@@ -101,25 +100,13 @@ class PostgresWeChatContributionRepository:
                     SELECT *
                     FROM wechat_contribution_candidates
                     WHERE group_name = %s AND received_at >= %s
-                    ORDER BY id DESC
-                    LIMIT 50
+                    ORDER BY id ASC
+                    LIMIT 200
                     """,
                     (clean_group, cutoff),
                 ).fetchall()
                 for row in recent:
-                    same_person = bool(
-                        sender_person_key
-                        and row["sender_person_key"]
-                        and sender_person_key == row["sender_person_key"]
-                    )
-                    same_raw = bool(
-                        norm_sender
-                        and normalize_sender_name(str(row["sender_raw"] or "")) == norm_sender
-                    )
-                    same_self = bool(is_self and row["is_self"])
-                    if (same_person or same_raw or same_self) and title_similarity(
-                        clean_title, str(row["title"] or "")
-                    ) >= 0.85:
+                    if title_similarity(clean_title, str(row["title"] or "")) >= 0.80:
                         result = dict(row)
                         result["deduplicated"] = True
                         return result

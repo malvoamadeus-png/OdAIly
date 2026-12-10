@@ -62,6 +62,13 @@ def test_title_similarity_and_matching_threshold() -> None:
     no_blank_line_candidate = published + "在PGLMajorSingapore2026预测事件中亏损530万美元"
     assert title_similarity(no_blank_line_candidate, published) == 1.0
 
+    shark_share_card_title = (
+        '某账户购入61.2万美元CS2PGLMajor新加坡淘汰赛NAVI战胜FUT'
+        'PPP预测市场工具监测显示，在"PGL Major Singapore 2026"'
+    )
+    assert title_similarity(shark_share_card_title, candidate) == 1.0
+    assert title_similarity(candidate, shark_share_card_title) == 1.0
+
     refs = [
         {"source_item_id": "545276", "title": "21Shares过去4小时接收价值1015万美元的BTC和ETH"},
         {"source_item_id": "545275", "title": published},
@@ -72,6 +79,63 @@ def test_title_similarity_and_matching_threshold() -> None:
     assert matched[1] == 1.0
 
     assert find_best_newsflash_match("完全不相关的一条宏观消息标题", refs, threshold=0.80) is None
+
+
+def test_cross_sender_deduplication_keeps_earliest_contributor(monkeypatch) -> None:
+    from packages.wechat_contributions.repository import PostgresWeChatContributionRepository
+
+    existing_leo = {
+        "id": 1,
+        "group_name": "快讯新群0613",
+        "sender_raw": "OCC名誉署长",
+        "is_self": False,
+        "sender_person_key": "leo",
+        "title": "某账户购入61.2万美元CS2PGLMajor新加坡淘汰赛NAVI战胜FUT",
+    }
+
+    class _FakeCursor:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return self._rows
+
+    class _FakeTx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def transaction(self):
+            return _FakeTx()
+
+        def execute(self, query: str, params: tuple[Any, ...]):
+            if "INSERT INTO" in query:
+                raise AssertionError("Duplicate cross-sender share must not insert a new candidate")
+            return _FakeCursor([existing_leo])
+
+    repo = PostgresWeChatContributionRepository("dbname=test", initialize=False)
+    monkeypatch.setattr(repo, "_connect", lambda: _FakeConn())
+
+    res = repo.ingest_candidate(
+        group_name="快讯新群0613",
+        sender_raw="shark",
+        is_self=False,
+        sender_person_key="shark",
+        title='某账户购入61.2万美元CS2PGLMajor新加坡淘汰赛NAVI战胜FUTPPP预测市场工具监测显示，在"PGL Major Singapore 2026"',
+        line_count=7,
+    )
+    assert res["id"] == 1
+    assert res["sender_person_key"] == "leo"
+    assert res["deduplicated"] is True
 
 
 class _FakeContributionRepo:
