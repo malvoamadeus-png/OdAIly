@@ -360,6 +360,7 @@ class EditorPluginApiSettings(BaseModel):
     local_feed_max_age_hours: int = Field(default=2, ge=1, le=168)
     pipeline_timing_refresh_interval_seconds: float = Field(default=3600.0, ge=60.0, le=86400.0)
     newsflash_export_api_token: str = ""
+    wechat_contribution_api_token: str = ""
 
 
 @dataclass(frozen=True)
@@ -440,6 +441,7 @@ def load_editor_plugin_api_settings(*, host: str | None = None, port: int | None
         "local_feed_max_age_hours": int(os.getenv("EDITOR_PLUGIN_LOCAL_FEED_MAX_AGE_HOURS") or 2),
         "pipeline_timing_refresh_interval_seconds": float(os.getenv("PIPELINE_TIMING_REFRESH_INTERVAL_SECONDS") or 3600.0),
         "newsflash_export_api_token": (os.getenv("NEWSFLASH_EXPORT_API_TOKEN") or "").strip(),
+        "wechat_contribution_api_token": (os.getenv("WECHAT_CONTRIBUTION_API_TOKEN") or "").strip(),
     }
     try:
         return EditorPluginApiSettings.model_validate(payload)
@@ -659,6 +661,29 @@ class EditorPluginNewsGenService:
         else:
             print("[odaily] system review worker disabled")
         self.ai_text_self_upgrade_worker.start()
+        self.wechat_contributions_repository = None
+        self.wechat_contribution_matcher = None
+        self.wechat_contribution_worker = None
+        if storage_settings.backend == "postgres" and self.api_settings.wechat_contribution_api_token:
+            try:
+                from packages.wechat_contributions import (
+                    PostgresWeChatContributionRepository,
+                    WeChatContributionMatcher,
+                    WeChatContributionWorker,
+                )
+
+                self.wechat_contributions_repository = PostgresWeChatContributionRepository()
+                self.wechat_contribution_matcher = WeChatContributionMatcher(
+                    self.wechat_contributions_repository,
+                    self.newsflash_operations,
+                )
+                self.wechat_contribution_worker = WeChatContributionWorker(
+                    self.wechat_contribution_matcher,
+                    interval_seconds=30.0,
+                )
+                self.wechat_contribution_worker.start()
+            except Exception as exc:
+                print(f"[odaily] wechat contribution worker disabled: {exc}")
 
     def _build_search_ai_client(self) -> TextGenerationClient:
         api_key = self.x_settings.search_ai_review_openai_api_key or self.x_settings.openai_api_key
@@ -706,6 +731,8 @@ class EditorPluginNewsGenService:
         )
 
     def close(self) -> None:
+        if getattr(self, "wechat_contribution_worker", None) is not None:
+            self.wechat_contribution_worker.stop()
         self.system_information_projector.stop()
         self.system_review_worker.stop()
         self.ai_text_self_upgrade_worker.stop()
@@ -959,6 +986,58 @@ class EditorPluginNewsGenService:
             )
         except ValueError as exc:
             raise EditorPluginApiError(str(exc)) from exc
+
+    def ingest_wechat_contribution(self, payload: dict[str, Any]) -> dict[str, Any]:
+        repo = getattr(self, "wechat_contributions_repository", None)
+        if repo is None:
+            raise EditorPluginApiError("微信贡献快讯库未就绪", status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+        group_name = str(payload.get("group_name") or "").strip()
+        title = str(payload.get("title") or "").strip()
+        sender_raw = str(payload.get("sender_raw") or "").strip()
+        is_self = bool(payload.get("is_self"))
+        self_person_key = str(payload.get("self_person_key") or "").strip().lower() or None
+        raw_line_count = payload.get("line_count")
+        try:
+            line_count = int(raw_line_count)
+        except (TypeError, ValueError) as exc:
+            raise EditorPluginApiError("line_count 必须是整数") from exc
+        if not group_name or not title or line_count < 1:
+            raise EditorPluginApiError("group_name、title 和 line_count 不能为空")
+        if not sender_raw and not (is_self and self_person_key):
+            raise EditorPluginApiError("sender_raw 不能为空")
+        captured_at_raw = payload.get("captured_at")
+        captured_at: datetime | None = None
+        if captured_at_raw:
+            try:
+                parsed = datetime.fromisoformat(str(captured_at_raw).replace("Z", "+00:00"))
+                captured_at = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+            except ValueError as exc:
+                raise EditorPluginApiError("captured_at 时间格式不合法") from exc
+        from packages.wechat_contributions.matching import resolve_contributor_person_key
+
+        matcher = getattr(self, "wechat_contribution_matcher", None)
+        alias_map = matcher.load_alias_map() if matcher is not None else None
+        sender_person_key = resolve_contributor_person_key(
+            sender_raw,
+            is_self=is_self,
+            self_person_key=self_person_key,
+            alias_map=alias_map,
+        )
+        return repo.ingest_candidate(
+            group_name=group_name,
+            sender_raw=sender_raw or (self_person_key or ""),
+            is_self=is_self,
+            sender_person_key=sender_person_key,
+            title=title,
+            line_count=line_count,
+            captured_at=captured_at,
+        )
+
+    def list_wechat_contributions(self, *, limit: int = 50) -> dict[str, Any]:
+        repo = getattr(self, "wechat_contributions_repository", None)
+        if repo is None:
+            raise EditorPluginApiError("微信贡献快讯库未就绪", status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+        return {"items": repo.list_recent(limit=limit)}
 
     def get_hottopic_dashboard(self, actor: AuthenticatedEditor) -> dict[str, Any]:
         del actor
@@ -2015,8 +2094,46 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
             self.send_header('Access-Control-Max-Age', '600')
         self.end_headers()
 
+    def _authorize_wechat_contribution(self) -> bool:
+        expected_token = self.server.service.api_settings.wechat_contribution_api_token
+        if not expected_token:
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "message": "WeChat contribution API is not configured"},
+                no_store=True,
+            )
+            return False
+        authorization = (self.headers.get("Authorization") or "").strip()
+        supplied_token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        if not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "message": "Unauthorized"}, no_store=True)
+            return False
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
         parsed_path = urlparse(self.path)
+        if parsed_path.path == "/internal/wechat-contributions/recent":
+            if not self._authorize_wechat_contribution():
+                return
+            query = parse_qs(parsed_path.query)
+            try:
+                limit = int((query.get("limit") or ["50"])[0])
+                if limit < 1:
+                    raise ValueError
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "Invalid limit"}, no_store=True)
+                return
+            try:
+                data = self.server.service.list_wechat_contributions(limit=limit)
+            except EditorPluginApiError as exc:
+                self._send_json(exc.status_code, {"ok": False, "message": str(exc)}, no_store=True)
+                return
+            except Exception:
+                self.log_error("wechat contribution list failed")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": "List failed"}, no_store=True)
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, no_store=True)
+            return
         if parsed_path.path == "/integration/newsflashes":
             expected_token = self.server.service.api_settings.newsflash_export_api_token
             if not expected_token:
@@ -2245,6 +2362,19 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
                 })
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, "received": True})
+            return
+        if parsed_path.path == "/internal/wechat-contributions/ingest":
+            if not self._authorize_wechat_contribution():
+                return
+            try:
+                data = self.server.service.ingest_wechat_contribution(self._read_json())
+                self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, no_store=True)
+            except EditorPluginApiError as exc:
+                self._send_json(exc.status_code, {"ok": False, "message": str(exc)}, no_store=True)
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "请求体不是有效 JSON"}, no_store=True)
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": str(exc)}, no_store=True)
             return
         if self.path not in self.AUTH_PATHS | self.FEED_PATHS | self.NEWS_GEN_PATHS | self.CONSOLE_PATHS:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "Not found"})
