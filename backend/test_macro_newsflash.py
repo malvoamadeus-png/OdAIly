@@ -189,11 +189,11 @@ def test_worker_quiet_skips_jin10_and_stops_immediately_after_publish(tmp_path, 
         ]
 
     monkeypatch.setattr("packages.macro_newsflash.worker.fetch_jin10_items", fake_fetch_jin10)
-    pushed: list[str] = []
+    pushed: list[dict[str, object]] = []
 
     class FakePush:
         def push(self, **kwargs):
-            pushed.append(kwargs["idempotency_key"])
+            pushed.append(kwargs)
             return SimpleNamespace(ok=True, error=None)
 
     worker = MacroNewsflashWorker(settings=_settings(tmp_path / "macro.sqlite"), store=store, push_client=FakePush())
@@ -228,6 +228,10 @@ def test_worker_quiet_skips_jin10_and_stops_immediately_after_publish(tmp_path, 
     assert win_result["mode"] == "window"
     assert win_result["published"] == 2
     assert len(pushed) == 2
+    assert all(
+        call["dry_run"] is False and call["is_publish"] is True and call["is_push"] is False
+        for call in pushed
+    )
 
     # Immediately after both metrics publish, worker returns to quiet sleep (~900s) and skips Jin10
     assert worker._active_jin10_releases(store.upcoming_releases(), datetime.now(UTC)) == []

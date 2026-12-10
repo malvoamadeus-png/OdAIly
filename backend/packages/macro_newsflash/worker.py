@@ -108,7 +108,7 @@ class MacroNewsflashWorker:
                 content=event["content"],
                 source_url=event["source_url"],
                 dry_run=False,
-                is_publish=False,
+                is_publish=True,
                 is_push=False,
                 idempotency_key=event["event_key"],
             )

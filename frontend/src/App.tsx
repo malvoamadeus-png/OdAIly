@@ -1880,7 +1880,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
       : view === 'scheduled_brief'
         ? '现有调度、最近执行结果与稿件'
       : view === 'macro_newsflash'
-        ? '美国宏观指标发布时间、数据采集和挂后台状态'
+        ? '美国宏观指标发布时间、数据采集和直发状态'
       : view === 'jin10_scheduled'
         ? '按排程追踪金十快讯'
       : view === 'system_health'

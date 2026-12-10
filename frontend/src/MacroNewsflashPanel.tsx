@@ -21,9 +21,9 @@ const METRIC_LABELS: Record<string, string> = {
 };
 
 const DELIVERY_LABELS: Record<string, string> = {
-  pending: '待挂后台',
-  publishing: '挂后台中',
-  published: '已挂后台',
+  pending: '待直发',
+  publishing: '直发中',
+  published: '已直发',
   uncertain: '结果待确认',
 };
 
