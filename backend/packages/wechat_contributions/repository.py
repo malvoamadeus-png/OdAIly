@@ -150,14 +150,21 @@ class PostgresWeChatContributionRepository:
                 """
                 SELECT *
                 FROM wechat_contribution_candidates
-                WHERE (status = 'pending' AND eligible_at <= now())
-                   OR (status = 'retrying' AND second_check_at <= now())
+                WHERE status = 'pending' AND eligible_at <= now()
                 ORDER BY id
                 LIMIT %s
                 """,
                 (capped,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def delete_candidate(self, candidate_id: int) -> None:
+        with self._connect() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "DELETE FROM wechat_contribution_candidates WHERE id = %s",
+                    (int(candidate_id),),
+                )
 
     def update_match_result(
         self,

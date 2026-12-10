@@ -142,6 +142,7 @@ class _FakeContributionRepo:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
         self.updates: list[tuple[int, dict[str, Any]]] = []
+        self.deleted: list[int] = []
 
     def claim_due_candidates(self, limit: int = 20) -> list[dict[str, Any]]:
         return list(self.rows[:limit])
@@ -151,6 +152,10 @@ class _FakeContributionRepo:
         for row in self.rows:
             if row["id"] == candidate_id:
                 row.update({k: v for k, v in kwargs.items() if v is not None})
+
+    def delete_candidate(self, candidate_id: int) -> None:
+        self.deleted.append(candidate_id)
+        self.rows = [row for row in self.rows if row["id"] != candidate_id]
 
 
 class _FakeNewsflashOps:
@@ -226,7 +231,7 @@ def test_matcher_attributes_contribution_without_touching_operator_or_overwritin
     )
 
     stats = matcher.process_due(limit=10)
-    assert stats == {"checked": 4, "matched": 1, "retrying": 1, "unmatched": 0, "unmapped": 1, "skipped": 1}
+    assert stats == {"checked": 4, "matched": 1, "discarded": 1, "unmapped": 1, "skipped": 1}
 
     assert len(ops.calls) == 1
     payload, actor = ops.calls[0]
@@ -241,21 +246,8 @@ def test_matcher_attributes_contribution_without_touching_operator_or_overwritin
     }
     assert rows[0]["status"] == "matched"
     assert rows[1]["status"] == "skipped_already_marked"
-    assert rows[2]["status"] == "retrying"
+    assert repo.deleted == [3]
     assert rows[3]["status"] == "unmapped"
-
-    # Second pass on row 3 (now in retrying) marks it unmatched.
-    repo2 = _FakeContributionRepo([rows[2]])
-    matcher2 = WeChatContributionMatcher(
-        repo2,
-        ops,
-        reference_loader=lambda _s, _e: [],
-        fact_loader=lambda _sid: None,
-        alias_loader=build_default_alias_map,
-    )
-    stats2 = matcher2.process_due(limit=10)
-    assert stats2["unmatched"] == 1
-    assert rows[2]["status"] == "unmatched"
 
 
 class _FakeWeChatIngestService:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import threading
 from typing import Any, Callable
 
@@ -92,11 +92,12 @@ class WeChatContributionMatcher:
 
     def process_due(self, limit: int = 20) -> dict[str, int]:
         due = self.repository.claim_due_candidates(limit=limit)
-        stats = {"checked": 0, "matched": 0, "retrying": 0, "unmatched": 0, "unmapped": 0, "skipped": 0}
+        stats = {"checked": 0, "matched": 0, "discarded": 0, "unmapped": 0, "skipped": 0}
         if not due:
             return stats
 
         alias_map = self._alias_loader()
+        now_utc = datetime.now(UTC)
         for cand in due:
             stats["checked"] += 1
             cand_id = int(cand["id"])
@@ -114,13 +115,9 @@ class WeChatContributionMatcher:
                 stats["unmapped"] += 1
                 continue
 
-            captured_at = cand["captured_at"]
-            received_at = cand["received_at"]
-            anchor_min = min(captured_at, received_at)
-            anchor_max = max(captured_at, received_at)
             refs = self._reference_loader(
-                anchor_min - timedelta(minutes=2),
-                anchor_max + timedelta(minutes=10),
+                now_utc - timedelta(minutes=10),
+                now_utc + timedelta(minutes=1),
             )
             matched = find_best_newsflash_match(
                 str(cand.get("title") or ""),
@@ -128,22 +125,8 @@ class WeChatContributionMatcher:
                 threshold=self.threshold,
             )
             if matched is None:
-                if cand.get("status") == "pending":
-                    self.repository.update_match_result(
-                        cand_id,
-                        status="retrying",
-                        sender_person_key=person_key,
-                        match_note="5分钟首查未命中，待10分钟复查",
-                    )
-                    stats["retrying"] += 1
-                else:
-                    self.repository.update_match_result(
-                        cand_id,
-                        status="unmatched",
-                        sender_person_key=person_key,
-                        match_note="10分钟窗口内未找到相似度>=80%的已发快讯",
-                    )
-                    stats["unmatched"] += 1
+                self.repository.delete_candidate(cand_id)
+                stats["discarded"] += 1
                 continue
 
             best_item, score = matched
@@ -213,12 +196,12 @@ class WeChatContributionWorker:
         while not self._stop_event.is_set():
             try:
                 stats = self.matcher.process_due(limit=20)
-                if stats["matched"] or stats["unmapped"]:
+                if stats["matched"] or stats["discarded"] or stats["unmapped"]:
                     print(
                         "[odaily] wechat contribution tick "
                         f"checked={stats['checked']} matched={stats['matched']} "
-                        f"retrying={stats['retrying']} unmatched={stats['unmatched']} "
-                        f"unmapped={stats['unmapped']} skipped={stats['skipped']}"
+                        f"discarded={stats['discarded']} unmapped={stats['unmapped']} "
+                        f"skipped={stats['skipped']}"
                     )
             except Exception as exc:
                 print(f"[odaily] wechat contribution tick failed: {exc}")
