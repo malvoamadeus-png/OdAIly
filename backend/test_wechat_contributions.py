@@ -69,6 +69,14 @@ def test_title_similarity_and_matching_threshold() -> None:
     assert title_similarity(shark_share_card_title, candidate) == 1.0
     assert title_similarity(candidate, shark_share_card_title) == 1.0
 
+    harbour_title = "憨巴龙王：已清仓BTC现货及期权，或在BTC跌至4.3万美元下方时考虑重新买入"
+    shark_truncated_card = (
+        "憨巴龙王：已清仓BTC现货及期权，或在BTC跌至4.3万美元下方时考虑.."
+        "Odaily星球日报讯交易员憨巴龙王（@dotyyds1234）在X"
+    )
+    assert title_similarity(harbour_title, shark_truncated_card) == 1.0
+    assert title_similarity(shark_truncated_card, harbour_title) == 1.0
+
     refs = [
         {"source_item_id": "545276", "title": "21Shares过去4小时接收价值1015万美元的BTC和ETH"},
         {"source_item_id": "545275", "title": published},

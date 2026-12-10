@@ -79,8 +79,16 @@ def resolve_contributor_person_key(
     return None
 
 
+def _common_prefix_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    return idx
+
+
 def title_similarity(candidate_title: str, published_title: str) -> float:
-    """Compute normalized title similarity (handles no-blank-line prefix overflow)."""
+    """Compute normalized title similarity (handles no-blank-line and truncated share cards)."""
     a = normalize_match_text(candidate_title)
     b = normalize_match_text(published_title)
     if not a or not b:
@@ -90,6 +98,9 @@ def title_similarity(candidate_title: str, published_title: str) -> float:
     if len(b) >= 12 and a.startswith(b):
         return 1.0
     if len(a) >= 15 and b.startswith(a):
+        return 1.0
+    cp = _common_prefix_len(a, b)
+    if cp >= 16 and cp / min(len(a), len(b)) >= 0.70:
         return 1.0
     return SequenceMatcher(None, a, b).ratio()
 
