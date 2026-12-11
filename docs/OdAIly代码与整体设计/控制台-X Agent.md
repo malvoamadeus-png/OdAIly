@@ -57,7 +57,9 @@ AI 首次将热点判定为 `track` 并创建事件后，后端会向 Chrome 信
 
 账号目录展示“收录发言”和“热点包含数”，用于识别发言多但未被热点包含的账号。接口分别返回 `cumulativeContentCount` 和 `cumulativeHotTopicCount`；账号新增、列表和开关更新响应均保留这两个字段。收录发言沿用累计去重采集计数，不因短期原帖清理而减少；热点包含数沿用该账号参与的不同永久热点话题计数，并非只统计当前可见热点。同一话题中多条发言只计一个热点。热点包含数通过一次账号分组统计刷新，只写入数值发生变化的账号。窄屏可横向滚动账号表。
 
-账号名录提供“筛出命中率后 10%”人工复核筛选。候选池为状态 `followed` 且 `hot_topic_enabled=true`、累计收录发言大于零的账号；命中率按 `cumulative_hot_topic_count / cumulative_content_count` 计算，按比例升序和账号名稳定排序，取 `ceil(候选池数量 × 10%)` 条，候选池非空时至少取一条。零收录发言账号不参与排名。搜索只在候选名单生成后过滤，不改变分位数基准。列表展示命中率和统计口径；该入口只读筛选，不会自动调整订阅，管理员仍通过账号行的热点话题开关逐个确认。`/console/x-agent/accounts` 接受可选布尔参数 `hot_topic_ratio_review`；筛选启用时响应增加 `hotTopicRatioReviewCohortCount`，表示参与分位数计算的账号数。
+账号名录提供“筛出命中率后 10%”与低效账号 AI 内容体检筛选。候选基准为状态 `followed` 且 `hot_topic_enabled=true`、累计收录发言不少于 10 条（`cumulative_content_count >= 10`）的账号；命中率按 `cumulative_hot_topic_count / cumulative_content_count` 升序、`cumulative_content_count` 降序及账号名升序排列，把高发言、低/零命中账号优先浮出。后 10% 取 `ceil(基准账号数 × 10%)` 条，基准非空时至少取一条；“AI 低效推荐池”进一步筛选命中率低于 `1%` 且从未产出过任何 `investment_leads` 的账号。搜索与体检推荐筛选只在候选名单生成后过滤，不改变基准统计。`/console/x-agent/accounts` 接受 `hot_topic_ratio_review`、`review_scope`（`bottom_decile` / `low_efficiency_pool`）及 `audit_filter`；筛选启用时响应返回 `hotTopicRatioReviewCohortCount` 与 `auditSummary`，并在每个账号项中附带 `investmentLeadCount` 与 `audit`。
+
+`odaily-hottopic.service` 的独立账号体检后台线程每周（7 天周期）自动运行一次增量体检，也支持在控制台手动触发立即增量体检或运行 `python backend/src/main.py x-agent-account-audit [--force] [--limit N]`。体检直接读取库内已存的 `hottopic_inbox`、`content_items` 与 `investment_lead_materials` 最近 15–20 条发言（不局限 30 天、不额外调用 FXTwitter）。库内可用发言不足 5 条的账号标为 `insufficient_data`；其余使用 `gpt-6-luna`（`reasoning_effort=none`）按四个模块定义输出 `disable_modules`（建议关闭部分低效模块）、`switch_modules`（建议转开按头操作或市场情绪等更匹配模块）或 `keep`，并保存代表性原帖抽样与一句话理由到 `x_agent_account_audits`（运行记录落在 `x_agent_account_audit_runs`）。体检只输出推荐、绝不自动修改账号订阅开关；管理员可在页面展开抽样依据并点击“采纳”（仅调整推荐变动的模块，或人工点击单个模块开关）或“忽略”（30 天冷却期内增量体检不再重复提示）。
 
 ## 共享采集与分析
 
@@ -132,6 +134,8 @@ X Agent 从引用帖只保留被跟踪账号自己的正文作为模型输入与
 
 - `/console/x-agent/dashboard`
 - `/console/x-agent/accounts`
+- `/console/x-agent/account-audits/run`
+- `/console/x-agent/account-audits/decide`
 - `/console/x-agent/account`
 - `/console/x-agent/subscriptions`
 - `/console/x-agent/market-sentiment` 及 `/detail`

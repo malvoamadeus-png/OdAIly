@@ -1121,7 +1121,34 @@ class EditorPluginNewsGenService:
                 offset=int(payload.get("offset") or 0),
                 limit=int(payload.get("limit") or 50),
                 hot_topic_ratio_review=hot_topic_ratio_review,
+                review_scope=str(payload.get("review_scope") or ""),
+                audit_filter=str(payload.get("audit_filter") or "all"),
             )
+        except (TypeError, ValueError) as exc:
+            raise EditorPluginApiError(str(exc)) from exc
+
+    def run_x_agent_account_audit(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> dict[str, Any]:
+        force = payload.get("force", False)
+        if not isinstance(force, bool):
+            raise EditorPluginApiError("force 必须是布尔值")
+        try:
+            queued = self.hottopic.queue_account_audit_run(
+                trigger_kind="manual", force=force, requested_by=actor.email,
+            )
+            return {**queued, "summary": self.hottopic.account_audit_summary()}
+        except (TypeError, ValueError) as exc:
+            raise EditorPluginApiError(str(exc)) from exc
+
+    def decide_x_agent_account_audit(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> dict[str, Any]:
+        screen_name = str(payload.get("screen_name") or "").strip()
+        action = str(payload.get("action") or "").strip()
+        if not screen_name:
+            raise EditorPluginApiError("screen_name 不能为空")
+        try:
+            item = self.hottopic.decide_account_audit(
+                screen_name=screen_name, action=action, actor=actor.email,
+            )
+            return {"item": item, "summary": self.hottopic.account_audit_summary()}
         except (TypeError, ValueError) as exc:
             raise EditorPluginApiError(str(exc)) from exc
 
@@ -2099,6 +2126,8 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
         "/console/auto-newsflash/prompts",
         "/console/x-agent/dashboard",
         "/console/x-agent/accounts",
+        "/console/x-agent/account-audits/run",
+        "/console/x-agent/account-audits/decide",
         "/console/x-agent/account",
         "/console/x-agent/subscriptions",
         "/console/x-agent/market-sentiment",
@@ -2470,6 +2499,12 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
                     return
                 if self.path == "/console/x-agent/accounts":
                     self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.get_x_agent_accounts(actor, self._read_json())})
+                    return
+                if self.path == "/console/x-agent/account-audits/run":
+                    self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.run_x_agent_account_audit(actor, self._read_json())})
+                    return
+                if self.path == "/console/x-agent/account-audits/decide":
+                    self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.decide_x_agent_account_audit(actor, self._read_json())})
                     return
                 if self.path == "/console/x-agent/account":
                     self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.mutate_x_agent_account(actor, self._read_json())})

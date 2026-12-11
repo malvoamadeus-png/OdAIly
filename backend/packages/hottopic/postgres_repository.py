@@ -11,6 +11,19 @@ from psycopg.types.json import Jsonb
 from packages.common.pg_native import connect_postgres
 from packages.common.storage import PostgresSettings
 from packages.investment_leads.freshness import fresh_capture_materials
+from packages.x_agent.account_audit import (
+    ACCOUNT_AUDIT_DISMISS_COOLDOWN,
+    ACCOUNT_AUDIT_INTERVAL,
+    ACCOUNT_AUDIT_MIN_CONTENT_COUNT,
+    ACCOUNT_AUDIT_SAMPLE_MAX_POSTS,
+    VALID_AUDIT_FILTERS,
+    VALID_REVIEW_SCOPES,
+    audit_filter_sql_clause,
+    audit_payload_from_row,
+    audit_run_payload_from_row,
+    extract_raw_samples_from_sources,
+    subscription_patch_from_audit,
+)
 
 
 class HotTopicAggregationUnitOfWork:
@@ -959,10 +972,91 @@ class HotTopicPostgresRepository:
             row = connection.execute("SELECT * FROM hottopic_accounts WHERE screen_name_lower=%s", (lower,)).fetchone()
             return dict(row) if row else None
 
+    def _enrich_account_rows(self, connection: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not rows:
+            return rows
+        lowers = [str(row["screen_name_lower"]) for row in rows]
+        audits = {
+            str(item["screen_name_lower"]): audit_payload_from_row(dict(item))
+            for item in connection.execute(
+                "SELECT * FROM x_agent_account_audits WHERE screen_name_lower=ANY(%s)",
+                (lowers,),
+            ).fetchall()
+        }
+        lead_counts = {
+            str(item["screen_name_lower"]): int(item["lead_count"] or 0)
+            for item in connection.execute(
+                "SELECT o.screen_name_lower,COUNT(DISTINCT s.lead_id) AS lead_count "
+                "FROM investment_lead_observations o "
+                "JOIN investment_lead_sources s ON s.material_id=o.material_id AND s.content_hash=o.content_hash "
+                "WHERE o.screen_name_lower=ANY(%s) GROUP BY o.screen_name_lower",
+                (lowers,),
+            ).fetchall()
+        }
+        for row in rows:
+            lower = str(row["screen_name_lower"])
+            row["_audit"] = audits.get(lower)
+            row["_investment_lead_count"] = lead_counts.get(lower, 0)
+        return rows
+
+    def _low_efficiency_pool_sql(self, *, alias: str = "a") -> str:
+        return (
+            f"{alias}.status='followed' AND {alias}.hot_topic_enabled=true "
+            f"AND {alias}.cumulative_content_count >= {ACCOUNT_AUDIT_MIN_CONTENT_COUNT} "
+            f"AND ({alias}.cumulative_hot_topic_count * 100) < {alias}.cumulative_content_count "
+            f"AND NOT EXISTS ("
+            f"SELECT 1 FROM investment_lead_observations o "
+            f"JOIN investment_lead_sources s ON s.material_id=o.material_id AND s.content_hash=o.content_hash "
+            f"WHERE o.screen_name_lower={alias}.screen_name_lower)"
+        )
+
+    def _account_audit_summary(self, connection: Any) -> dict[str, Any]:
+        pool_predicate = self._low_efficiency_pool_sql(alias="a")
+        counts = connection.execute(
+            "SELECT COUNT(*) AS eligible_count,"
+            "COUNT(*) FILTER (WHERE au.status='succeeded') AS audited_count,"
+            "COUNT(*) FILTER (WHERE au.recommendation IN ('disable_modules','switch_modules') "
+            "AND COALESCE(au.human_decision,'pending')='pending') AS actionable_count,"
+            "COUNT(*) FILTER (WHERE au.recommendation='disable_modules' "
+            "AND COALESCE(au.human_decision,'pending')<>'dismissed') AS disable_count,"
+            "COUNT(*) FILTER (WHERE au.recommendation='switch_modules' "
+            "AND COALESCE(au.human_decision,'pending')<>'dismissed') AS switch_count,"
+            "COUNT(*) FILTER (WHERE au.recommendation='keep') AS keep_count,"
+            "COUNT(*) FILTER (WHERE au.recommendation='insufficient_data') AS insufficient_count,"
+            "COUNT(*) FILTER (WHERE au.human_decision='dismissed') AS dismissed_count "
+            f"FROM hottopic_accounts a LEFT JOIN x_agent_account_audits au "
+            f"ON au.screen_name_lower=a.screen_name_lower WHERE {pool_predicate}"
+        ).fetchone()
+        latest_run = connection.execute(
+            "SELECT * FROM x_agent_account_audit_runs ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+        last_succeeded = connection.execute(
+            "SELECT completed_at FROM x_agent_account_audit_runs WHERE status='succeeded' AND completed_at IS NOT NULL "
+            "ORDER BY completed_at DESC LIMIT 1"
+        ).fetchone()
+        next_scheduled = (
+            (last_succeeded["completed_at"] + ACCOUNT_AUDIT_INTERVAL).astimezone(UTC).isoformat()
+            if last_succeeded and last_succeeded["completed_at"]
+            else None
+        )
+        return {
+            "minContentCount": ACCOUNT_AUDIT_MIN_CONTENT_COUNT,
+            "eligibleCount": int(counts["eligible_count"] or 0),
+            "auditedCount": int(counts["audited_count"] or 0),
+            "actionableCount": int(counts["actionable_count"] or 0),
+            "disableCount": int(counts["disable_count"] or 0),
+            "switchCount": int(counts["switch_count"] or 0),
+            "keepCount": int(counts["keep_count"] or 0),
+            "insufficientCount": int(counts["insufficient_count"] or 0),
+            "dismissedCount": int(counts["dismissed_count"] or 0),
+            "latestRun": audit_run_payload_from_row(dict(latest_run)) if latest_run else None,
+            "nextScheduledAt": next_scheduled,
+        }
+
     def list_x_agent_accounts(
         self, *, query: str = "", module: str = "all", enabled: str | bool = "all",
         availability: str = "all", offset: int = 0, limit: int = 50,
-        hot_topic_ratio_review: bool = False,
+        hot_topic_ratio_review: bool = False, review_scope: str = "", audit_filter: str = "all",
     ) -> dict[str, Any]:
         column_by_module = {
             "hot_topic": "hot_topic_enabled", "market_sentiment": "market_sentiment_enabled",
@@ -973,98 +1067,146 @@ class HotTopicPostgresRepository:
             raise ValueError("不支持的 X Agent 模块筛选")
         if availability not in {"all", "suspected_invalid"}:
             raise ValueError("不支持的 X Agent 账号状态筛选")
-        clauses: list[str] = []
-        params: list[Any] = []
-        if availability == "suspected_invalid":
-            clauses.append("consecutive_not_found >= 3")
-        if query.strip():
-            clauses.append("(screen_name_lower LIKE %s OR LOWER(display_name) LIKE %s)")
-            term = f"%{query.strip().lower()}%"
-            params.extend((term, term))
-        if column and enabled in {True, False, "true", "false"}:
-            clauses.append(f"{column}=%s")
-            params.append(enabled in {True, "true"})
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        if review_scope not in VALID_REVIEW_SCOPES:
+            raise ValueError("不支持的审核范围")
+        scope = review_scope or ("bottom_decile" if hot_topic_ratio_review else "none")
+        audit_clause = audit_filter_sql_clause(audit_filter, alias="au")
+
         safe_limit = min(100, max(1, int(limit)))
         safe_offset = max(0, int(offset))
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
-            if hot_topic_ratio_review:
+            if scope != "none":
                 review_clauses: list[str] = []
                 review_params: list[Any] = []
                 if query.strip():
-                    review_clauses.append("(screen_name_lower LIKE %s OR LOWER(display_name) LIKE %s)")
+                    review_clauses.append("(p.screen_name_lower LIKE %s OR LOWER(p.display_name) LIKE %s)")
                     term = f"%{query.strip().lower()}%"
                     review_params.extend((term, term))
+                if audit_clause:
+                    review_clauses.append(audit_clause)
                 review_where = " WHERE " + " AND ".join(review_clauses) if review_clauses else ""
-                ranked_accounts = (
-                    "WITH ranked AS ("
-                    "SELECT *,COUNT(*) OVER() AS cohort_count,"
-                    "ROW_NUMBER() OVER(ORDER BY cumulative_hot_topic_count::numeric / cumulative_content_count,screen_name_lower) AS ratio_rank "
-                    "FROM hottopic_accounts WHERE status='followed' AND hot_topic_enabled=true AND cumulative_content_count>0"
-                    "), bottom_decile AS ("
-                    "SELECT * FROM ranked WHERE ratio_rank<=GREATEST(1,(cohort_count+9)/10)"
-                    ") "
-                )
+                if scope == "bottom_decile":
+                    pool_cte = (
+                        "WITH ranked AS ("
+                        "SELECT a.*,COUNT(*) OVER() AS cohort_count,"
+                        "ROW_NUMBER() OVER("
+                        "ORDER BY a.cumulative_hot_topic_count::numeric / a.cumulative_content_count ASC,"
+                        "a.cumulative_content_count DESC,a.screen_name_lower ASC"
+                        ") AS ratio_rank "
+                        f"FROM hottopic_accounts a WHERE a.status='followed' AND a.hot_topic_enabled=true "
+                        f"AND a.cumulative_content_count >= {ACCOUNT_AUDIT_MIN_CONTENT_COUNT}"
+                        "), pool AS ("
+                        "SELECT * FROM ranked WHERE ratio_rank<=GREATEST(1,(cohort_count+9)/10)"
+                        ") "
+                    )
+                else:
+                    pool_predicate = self._low_efficiency_pool_sql(alias="a")
+                    pool_cte = (
+                        "WITH pool AS ("
+                        "SELECT a.*,"
+                        "ROW_NUMBER() OVER("
+                        "ORDER BY a.cumulative_hot_topic_count::numeric / a.cumulative_content_count ASC,"
+                        "a.cumulative_content_count DESC,a.screen_name_lower ASC"
+                        ") AS ratio_rank "
+                        f"FROM hottopic_accounts a WHERE {pool_predicate}"
+                        ") "
+                    )
                 total = int(connection.execute(
-                    f"{ranked_accounts} SELECT COUNT(*) AS total FROM bottom_decile{review_where}", review_params,
+                    f"{pool_cte} SELECT COUNT(*) AS total FROM pool p "
+                    f"LEFT JOIN x_agent_account_audits au ON au.screen_name_lower=p.screen_name_lower{review_where}",
+                    review_params,
                 ).fetchone()["total"])
                 cohort_count = int(connection.execute(
                     "SELECT COUNT(*) AS total FROM hottopic_accounts WHERE status='followed' AND hot_topic_enabled=true "
-                    "AND cumulative_content_count>0"
+                    f"AND cumulative_content_count >= {ACCOUNT_AUDIT_MIN_CONTENT_COUNT}"
                 ).fetchone()["total"])
-                rows = connection.execute(
-                    f"{ranked_accounts} SELECT * FROM bottom_decile{review_where} ORDER BY ratio_rank LIMIT %s OFFSET %s",
+                rows = [dict(row) for row in connection.execute(
+                    f"{pool_cte} SELECT p.* FROM pool p "
+                    f"LEFT JOIN x_agent_account_audits au ON au.screen_name_lower=p.screen_name_lower{review_where} "
+                    "ORDER BY p.ratio_rank LIMIT %s OFFSET %s",
                     [*review_params, safe_limit, safe_offset],
-                ).fetchall()
+                ).fetchall()]
+                self._enrich_account_rows(connection, rows)
                 return {
-                    "items": [dict(row) for row in rows],
+                    "items": rows,
                     "total": total,
                     "hotTopicRatioReviewCohortCount": cohort_count,
+                    "auditSummary": self._account_audit_summary(connection),
                 }
-            total = int(connection.execute(f"SELECT COUNT(*) AS total FROM hottopic_accounts{where}", params).fetchone()["total"])
-            rows = connection.execute(
-                "SELECT * FROM hottopic_accounts" + where +
-                " ORDER BY hot_topic_enabled DESC,market_sentiment_enabled DESC,project_promotion_enabled DESC,"
-                "investment_leads_enabled DESC,screen_name_lower LIMIT %s OFFSET %s",
-                [*params, safe_limit, safe_offset],
-            ).fetchall()
-        return {"items": [dict(row) for row in rows], "total": total}
 
-    def set_account_status(self, lower: str, status: str, *, now: str) -> dict[str, Any] | None:
-        if status not in {"followed", "unfollowed"}:
-            raise ValueError("不支持的账号状态")
-        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
-            with connection.transaction():
-                current = connection.execute(
-                    "SELECT * FROM hottopic_accounts WHERE screen_name_lower=%s FOR UPDATE", (lower,),
-                ).fetchone()
-                if current is None:
-                    return None
-                hot_topic = status == "followed"
-                market = bool(current["market_sentiment_enabled"]) if hot_topic else False
-                project = bool(current["project_promotion_enabled"]) if hot_topic else False
-                investment = bool(current["investment_leads_enabled"]) if hot_topic else False
+            clauses: list[str] = []
+            params: list[Any] = []
+            if availability == "suspected_invalid":
+                clauses.append("a.consecutive_not_found >= 3")
+            if query.strip():
+                clauses.append("(a.screen_name_lower LIKE %s OR LOWER(a.display_name) LIKE %s)")
+                term = f"%{query.strip().lower()}%"
+                params.extend((term, term))
+            if column and enabled in {True, False, "true", "false"}:
+                clauses.append(f"a.{column}=%s")
+                params.append(enabled in {True, "true"})
+            if audit_clause:
+                clauses.append(audit_clause)
+            where = " WHERE " + " AND ".join(clauses) if clauses else ""
+            total = int(connection.execute(
+                "SELECT COUNT(*) AS total FROM hottopic_accounts a "
+                f"LEFT JOIN x_agent_account_audits au ON au.screen_name_lower=a.screen_name_lower{where}",
+                params,
+            ).fetchone()["total"])
+            rows = [dict(row) for row in connection.execute(
+                "SELECT a.* FROM hottopic_accounts a "
+                f"LEFT JOIN x_agent_account_audits au ON au.screen_name_lower=a.screen_name_lower{where} "
+                "ORDER BY a.hot_topic_enabled DESC,a.market_sentiment_enabled DESC,a.project_promotion_enabled DESC,"
+                "a.investment_leads_enabled DESC,a.screen_name_lower LIMIT %s OFFSET %s",
+                [*params, safe_limit, safe_offset],
+            ).fetchall()]
+            self._enrich_account_rows(connection, rows)
+        return {"items": rows, "total": total}
+
+    def _apply_subscription_patch_in_tx(
+        self,
+        connection: Any,
+        row: dict[str, Any],
+        changes: dict[str, bool],
+        *,
+        now_value: datetime,
+        now_str: str,
+    ) -> dict[str, Any]:
+        allowed = {"hot_topic_enabled", "market_sentiment_enabled", "project_promotion_enabled", "investment_leads_enabled"}
+        lower = str(row["screen_name_lower"])
+        values = {key: bool(row[key]) for key in allowed}
+        values.update(changes)
+        any_enabled = any(values.values())
+        investment_at = (row["investment_leads_enabled_at"] or now_value) if values["investment_leads_enabled"] else None
+        connection.execute(
+            "UPDATE hottopic_accounts SET hot_topic_enabled=%s,market_sentiment_enabled=%s,"
+            "project_promotion_enabled=%s,investment_leads_enabled=%s,investment_leads_enabled_at=%s,"
+            "status=%s,next_due_at=%s,updated_at=%s WHERE screen_name_lower=%s",
+            (values["hot_topic_enabled"], values["market_sentiment_enabled"],
+             values["project_promotion_enabled"], values["investment_leads_enabled"], investment_at,
+             "followed" if any_enabled else "unfollowed", now_value if any_enabled else None, now_value, lower),
+        )
+        if row["hot_topic_enabled"] and not values["hot_topic_enabled"]:
+            connection.execute(
+                "UPDATE hottopic_inbox SET processed_at=%s WHERE screen_name_lower=%s AND processed_at IS NULL",
+                (now_value, lower),
+            )
+        for module, column in (("market_sentiment", "market_sentiment_enabled"),
+                               ("project_promotion", "project_promotion_enabled")):
+            if row[column] and not values[column]:
                 connection.execute(
-                    "UPDATE hottopic_accounts SET status=%s,next_due_at=%s,hot_topic_enabled=%s,market_sentiment_enabled=%s,"
-                    "project_promotion_enabled=%s,investment_leads_enabled=%s,investment_leads_enabled_at=%s,updated_at=%s "
-                    "WHERE screen_name_lower=%s",
-                    (status, _utc_datetime(now) if hot_topic else None, hot_topic, market, project, investment,
-                     current["investment_leads_enabled_at"] if investment else None, _utc_datetime(now), lower),
+                    "UPDATE x_agent_analysis_jobs SET status='ignored',next_attempt_at=NULL,last_error=NULL,"
+                    "completed_at=%s,updated_at=%s WHERE module=%s AND status IN ('pending','failed') AND tweet_id IN "
+                    "(SELECT tweet_id FROM hottopic_inbox WHERE screen_name_lower=%s)",
+                    (now_value, now_value, module, lower),
                 )
-                if not hot_topic:
-                    connection.execute(
-                        "UPDATE hottopic_inbox SET processed_at=%s WHERE screen_name_lower=%s AND processed_at IS NULL",
-                        (_utc_datetime(now), lower),
-                    )
-                    self._cancel_ineligible_investment_jobs(connection, lower, now)
-                    connection.execute(
-                        "UPDATE x_agent_analysis_jobs SET status='ignored',next_attempt_at=NULL,last_error=NULL,"
-                        "completed_at=%s,updated_at=%s WHERE status IN ('pending','failed') AND tweet_id IN "
-                        "(SELECT tweet_id FROM hottopic_inbox WHERE screen_name_lower=%s)",
-                        (_utc_datetime(now), _utc_datetime(now), lower),
-                    )
-                row = connection.execute("SELECT * FROM hottopic_accounts WHERE screen_name_lower=%s", (lower,)).fetchone()
-                return dict(row) if row else None
+        if row["investment_leads_enabled"] and not values["investment_leads_enabled"]:
+            self._cancel_ineligible_investment_jobs(connection, lower, now_str)
+        connection.execute(
+            "UPDATE hottopic_accounts SET last_x_agent_error=NULL WHERE screen_name_lower=%s", (lower,),
+        )
+        result = connection.execute("SELECT * FROM hottopic_accounts WHERE screen_name_lower=%s", (lower,)).fetchone()
+        return dict(result)
 
     def set_x_agent_subscriptions(self, handles: Iterable[str], patch: dict[str, Any], *, now: str) -> list[dict[str, Any]]:
         allowed = {"hot_topic_enabled", "market_sentiment_enabled", "project_promotion_enabled", "investment_leads_enabled"}
@@ -1086,40 +1228,12 @@ class HotTopicPostgresRepository:
                 if missing:
                     raise ValueError(f"账号不存在：@{missing}")
                 for lower in lowered:
-                    row = by_lower[lower]
-                    values = {key: bool(row[key]) for key in allowed}
-                    values.update(changes)
-                    any_enabled = any(values.values())
-                    investment_at = (row["investment_leads_enabled_at"] or now_value) if values["investment_leads_enabled"] else None
-                    connection.execute(
-                        "UPDATE hottopic_accounts SET hot_topic_enabled=%s,market_sentiment_enabled=%s,"
-                        "project_promotion_enabled=%s,investment_leads_enabled=%s,investment_leads_enabled_at=%s,"
-                        "status=%s,next_due_at=%s,updated_at=%s WHERE screen_name_lower=%s",
-                        (values["hot_topic_enabled"], values["market_sentiment_enabled"],
-                         values["project_promotion_enabled"], values["investment_leads_enabled"], investment_at,
-                         "followed" if any_enabled else "unfollowed", now_value if any_enabled else None, now_value, lower),
-                    )
-                    if row["hot_topic_enabled"] and not values["hot_topic_enabled"]:
-                        connection.execute(
-                            "UPDATE hottopic_inbox SET processed_at=%s WHERE screen_name_lower=%s AND processed_at IS NULL",
-                            (now_value, lower),
+                    updated.append(
+                        self._apply_subscription_patch_in_tx(
+                            connection, by_lower[lower], changes, now_value=now_value, now_str=now,
                         )
-                    for module, column in (("market_sentiment", "market_sentiment_enabled"),
-                                           ("project_promotion", "project_promotion_enabled")):
-                        if row[column] and not values[column]:
-                            connection.execute(
-                                "UPDATE x_agent_analysis_jobs SET status='ignored',next_attempt_at=NULL,last_error=NULL,"
-                                "completed_at=%s,updated_at=%s WHERE module=%s AND status IN ('pending','failed') AND tweet_id IN "
-                                "(SELECT tweet_id FROM hottopic_inbox WHERE screen_name_lower=%s)",
-                                (now_value, now_value, module, lower),
-                            )
-                    if row["investment_leads_enabled"] and not values["investment_leads_enabled"]:
-                        self._cancel_ineligible_investment_jobs(connection, lower, now)
-                    connection.execute(
-                        "UPDATE hottopic_accounts SET last_x_agent_error=NULL WHERE screen_name_lower=%s", (lower,),
                     )
-                    result = connection.execute("SELECT * FROM hottopic_accounts WHERE screen_name_lower=%s", (lower,)).fetchone()
-                    updated.append(dict(result))
+            self._enrich_account_rows(connection, updated)
         return updated
 
     def retry_failed_x_agent_jobs(self, *, module: str = "", limit: int = 100, now: datetime | str) -> int:
@@ -2354,6 +2468,338 @@ class HotTopicPostgresRepository:
                 )
                 saved += int(cursor.fetchone() is not None)
         return saved
+
+    def account_audit_summary(self) -> dict[str, Any]:
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            return self._account_audit_summary(connection)
+
+    def list_account_audit_candidates(
+        self, *, force: bool = False, now: datetime | str, limit: int | None = None,
+    ) -> list[str]:
+        now_value = _utc_datetime(now)
+        audit_cutoff = now_value - ACCOUNT_AUDIT_INTERVAL
+        dismiss_cutoff = now_value - ACCOUNT_AUDIT_DISMISS_COOLDOWN
+        pool_predicate = self._low_efficiency_pool_sql(alias="a")
+        sql = (
+            "SELECT a.screen_name_lower FROM hottopic_accounts a "
+            "LEFT JOIN x_agent_account_audits au ON au.screen_name_lower=a.screen_name_lower "
+            f"WHERE {pool_predicate}"
+        )
+        params: list[Any] = []
+        if not force:
+            sql += (
+                " AND (au.screen_name_lower IS NULL OR au.status<>'succeeded' OR au.audited_at<%s)"
+                " AND (au.screen_name_lower IS NULL OR au.human_decision<>'dismissed'"
+                " OR au.human_decided_at IS NULL OR au.human_decided_at<%s)"
+            )
+            params.extend((audit_cutoff, dismiss_cutoff))
+        sql += (
+            " ORDER BY a.cumulative_hot_topic_count::numeric / a.cumulative_content_count ASC,"
+            "a.cumulative_content_count DESC,a.screen_name_lower ASC"
+        )
+        if limit is not None:
+            sql += " LIMIT %s"
+            params.append(max(1, int(limit)))
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            return [str(row["screen_name_lower"]) for row in connection.execute(sql, params).fetchall()]
+
+    def load_account_audit_context(self, lower: str) -> dict[str, Any] | None:
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            account = connection.execute(
+                "SELECT * FROM hottopic_accounts WHERE screen_name_lower=%s", (lower,),
+            ).fetchone()
+            if account is None:
+                return None
+            inbox_rows = [dict(row) for row in connection.execute(
+                "SELECT tweet_id,payload_json,collected_at FROM hottopic_inbox "
+                "WHERE screen_name_lower=%s ORDER BY collected_at DESC,tweet_id DESC LIMIT %s",
+                (lower, ACCOUNT_AUDIT_SAMPLE_MAX_POSTS),
+            ).fetchall()]
+            content_rows = [dict(row) for row in connection.execute(
+                "SELECT tweet_id,activity_type,content_text,expanded_text,created_at,source_url,references_json "
+                "FROM content_items WHERE lower(activity_account)=%s ORDER BY created_at DESC,tweet_id DESC LIMIT %s",
+                (lower, ACCOUNT_AUDIT_SAMPLE_MAX_POSTS),
+            ).fetchall()]
+            material_rows = [dict(row) for row in connection.execute(
+                "SELECT o.material_id,o.relation,o.last_observed_at,m.payload_json,m.posted_at,m.activity_at "
+                "FROM investment_lead_observations o "
+                "JOIN investment_lead_materials m ON m.material_id=o.material_id AND m.content_hash=o.content_hash "
+                "WHERE o.screen_name_lower=%s AND o.relation IN ('original','quote','reply','repost') "
+                "ORDER BY COALESCE(m.activity_at,m.posted_at,o.last_observed_at) DESC,o.material_id DESC LIMIT %s",
+                (lower, ACCOUNT_AUDIT_SAMPLE_MAX_POSTS),
+            ).fetchall()]
+            lead_count = int(connection.execute(
+                "SELECT COUNT(DISTINCT s.lead_id) AS cnt FROM investment_lead_observations o "
+                "JOIN investment_lead_sources s ON s.material_id=o.material_id AND s.content_hash=o.content_hash "
+                "WHERE o.screen_name_lower=%s",
+                (lower,),
+            ).fetchone()["cnt"] or 0)
+            scan_stats = connection.execute(
+                "SELECT COUNT(*) AS scan_total,COUNT(*) FILTER (WHERE t.status='no_candidate') AS no_candidate "
+                "FROM (SELECT DISTINCT material_id,content_hash FROM investment_lead_observations "
+                "WHERE screen_name_lower=%s AND relation IN ('original','quote','reply','repost')) obs "
+                "JOIN investment_lead_tasks t ON t.material_id=obs.material_id AND t.content_hash=obs.content_hash "
+                "AND t.stage='scan'",
+                (lower,),
+            ).fetchone()
+            promo_hits = int(connection.execute(
+                "SELECT COUNT(*) AS cnt FROM x_agent_project_observations WHERE account_lower=%s", (lower,),
+            ).fetchone()["cnt"] or 0)
+            sent_hits = int(connection.execute(
+                "SELECT COUNT(*) AS cnt FROM x_agent_sentiment_results WHERE account_lower=%s", (lower,),
+            ).fetchone()["cnt"] or 0)
+        samples = extract_raw_samples_from_sources(
+            inbox_rows=inbox_rows,
+            content_rows=content_rows,
+            material_rows=material_rows,
+            limit=ACCOUNT_AUDIT_SAMPLE_MAX_POSTS,
+        )
+        content_count = int(account["cumulative_content_count"] or 0)
+        topic_count = int(account["cumulative_hot_topic_count"] or 0)
+        ratio_percent = round((topic_count * 100.0 / content_count), 3) if content_count > 0 else 0.0
+        return {
+            "screen_name": str(account["screen_name"]),
+            "screen_name_lower": lower,
+            "display_name": str(account["display_name"] or ""),
+            "current_switches": {
+                "hot_topic_enabled": bool(account["hot_topic_enabled"]),
+                "investment_leads_enabled": bool(account["investment_leads_enabled"]),
+                "project_promotion_enabled": bool(account["project_promotion_enabled"]),
+                "market_sentiment_enabled": bool(account["market_sentiment_enabled"]),
+            },
+            "stats": {
+                "cumulative_content_count": content_count,
+                "cumulative_hot_topic_count": topic_count,
+                "hot_topic_ratio_percent": ratio_percent,
+                "investment_lead_count": lead_count,
+                "investment_lead_scan_total": int(scan_stats["scan_total"] or 0),
+                "investment_lead_no_candidate": int(scan_stats["no_candidate"] or 0),
+                "project_promotion_hits": promo_hits,
+                "market_sentiment_hits": sent_hits,
+            },
+            "samples": samples,
+        }
+
+    def save_account_audit(
+        self,
+        *,
+        screen_name_lower: str,
+        status: str,
+        recommendation: str,
+        style_label: str,
+        reason: str,
+        module_recommendations: dict[str, str],
+        evidence_posts: list[dict[str, Any]],
+        sample_count: int,
+        snapshot_content_count: int,
+        snapshot_hot_topic_count: int,
+        snapshot_lead_count: int,
+        prompt_version: str,
+        actual_model: str,
+        fallback_reason: str | None,
+        last_error: str | None,
+        force: bool,
+        now: datetime | str,
+    ) -> None:
+        now_value = _utc_datetime(now)
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                existing = connection.execute(
+                    "SELECT recommendation,module_recommendations_json,human_decision,human_decided_at,human_decided_by "
+                    "FROM x_agent_account_audits WHERE screen_name_lower=%s FOR UPDATE",
+                    (screen_name_lower,),
+                ).fetchone()
+                preserve_dismiss = (
+                    not force
+                    and existing is not None
+                    and existing["human_decision"] == "dismissed"
+                    and existing["recommendation"] == recommendation
+                    and dict(existing["module_recommendations_json"] or {}) == module_recommendations
+                )
+                human_decision = "dismissed" if preserve_dismiss else "pending"
+                human_decided_at = existing["human_decided_at"] if preserve_dismiss else None
+                human_decided_by = str(existing["human_decided_by"] or "") if preserve_dismiss else ""
+                connection.execute(
+                    "INSERT INTO x_agent_account_audits("
+                    "screen_name_lower,status,recommendation,style_label,reason,module_recommendations_json,"
+                    "evidence_posts_json,sample_count,snapshot_content_count,snapshot_hot_topic_count,snapshot_lead_count,"
+                    "prompt_version,actual_model,fallback_reason,last_error,human_decision,human_decided_at,human_decided_by,"
+                    "audited_at,created_at,updated_at"
+                    ") VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                    "ON CONFLICT(screen_name_lower) DO UPDATE SET "
+                    "status=EXCLUDED.status,recommendation=EXCLUDED.recommendation,style_label=EXCLUDED.style_label,"
+                    "reason=EXCLUDED.reason,module_recommendations_json=EXCLUDED.module_recommendations_json,"
+                    "evidence_posts_json=EXCLUDED.evidence_posts_json,sample_count=EXCLUDED.sample_count,"
+                    "snapshot_content_count=EXCLUDED.snapshot_content_count,"
+                    "snapshot_hot_topic_count=EXCLUDED.snapshot_hot_topic_count,"
+                    "snapshot_lead_count=EXCLUDED.snapshot_lead_count,prompt_version=EXCLUDED.prompt_version,"
+                    "actual_model=EXCLUDED.actual_model,fallback_reason=EXCLUDED.fallback_reason,"
+                    "last_error=EXCLUDED.last_error,human_decision=EXCLUDED.human_decision,"
+                    "human_decided_at=EXCLUDED.human_decided_at,human_decided_by=EXCLUDED.human_decided_by,"
+                    "audited_at=EXCLUDED.audited_at,updated_at=EXCLUDED.updated_at",
+                    (
+                        screen_name_lower, status, recommendation, style_label, reason,
+                        Jsonb(module_recommendations), Jsonb(evidence_posts), sample_count,
+                        snapshot_content_count, snapshot_hot_topic_count, snapshot_lead_count,
+                        prompt_version, actual_model, fallback_reason, last_error,
+                        human_decision, human_decided_at, human_decided_by, now_value, now_value, now_value,
+                    ),
+                )
+
+    def _expire_stale_audit_runs(self, connection: Any, now_value: datetime) -> None:
+        stale_cutoff = now_value - timedelta(minutes=30)
+        connection.execute(
+            "UPDATE x_agent_account_audit_runs SET status='failed',error='audit worker lease expired',"
+            "completed_at=%s,updated_at=%s WHERE status='running' AND updated_at<%s",
+            (now_value, now_value, stale_cutoff),
+        )
+
+    def queue_account_audit_run(
+        self, *, run_id: str, trigger_kind: str, force: bool, requested_by: str,
+        claim_immediately: bool = False, now: datetime | str,
+    ) -> dict[str, Any]:
+        now_value = _utc_datetime(now)
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                self._expire_stale_audit_runs(connection, now_value)
+                active = connection.execute(
+                    "SELECT * FROM x_agent_account_audit_runs WHERE status IN ('queued','running') "
+                    "ORDER BY started_at DESC LIMIT 1 FOR UPDATE"
+                ).fetchone()
+                if active is not None:
+                    return {"run": audit_run_payload_from_row(dict(active)), "alreadyActive": True}
+                status = "running" if claim_immediately else "queued"
+                connection.execute(
+                    "INSERT INTO x_agent_account_audit_runs("
+                    "run_id,trigger_kind,status,force,requested_by,started_at,updated_at"
+                    ") VALUES(%s,%s,%s,%s,%s,%s,%s)",
+                    (run_id, trigger_kind, status, force, requested_by, now_value, now_value),
+                )
+                row = connection.execute("SELECT * FROM x_agent_account_audit_runs WHERE run_id=%s", (run_id,)).fetchone()
+                return {"run": audit_run_payload_from_row(dict(row)), "alreadyActive": False}
+
+    def claim_due_account_audit_run(self, *, run_id: str, now: datetime | str) -> dict[str, Any] | None:
+        now_value = _utc_datetime(now)
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                self._expire_stale_audit_runs(connection, now_value)
+                running = connection.execute(
+                    "SELECT run_id FROM x_agent_account_audit_runs WHERE status='running' LIMIT 1 FOR UPDATE"
+                ).fetchone()
+                if running is not None:
+                    return None
+                queued = connection.execute(
+                    "SELECT * FROM x_agent_account_audit_runs WHERE status='queued' ORDER BY started_at ASC LIMIT 1 FOR UPDATE"
+                ).fetchone()
+                if queued is not None:
+                    connection.execute(
+                        "UPDATE x_agent_account_audit_runs SET status='running',started_at=%s,updated_at=%s WHERE run_id=%s",
+                        (now_value, now_value, queued["run_id"]),
+                    )
+                    row = connection.execute(
+                        "SELECT * FROM x_agent_account_audit_runs WHERE run_id=%s", (queued["run_id"],),
+                    ).fetchone()
+                    return audit_run_payload_from_row(dict(row))
+                last_succeeded = connection.execute(
+                    "SELECT completed_at FROM x_agent_account_audit_runs WHERE status='succeeded' AND completed_at IS NOT NULL "
+                    "ORDER BY completed_at DESC LIMIT 1"
+                ).fetchone()
+                if last_succeeded is not None and last_succeeded["completed_at"] > now_value - ACCOUNT_AUDIT_INTERVAL:
+                    return None
+                connection.execute(
+                    "INSERT INTO x_agent_account_audit_runs("
+                    "run_id,trigger_kind,status,force,requested_by,started_at,updated_at"
+                    ") VALUES(%s,'scheduled','running',false,'scheduler',%s,%s)",
+                    (run_id, now_value, now_value),
+                )
+                row = connection.execute("SELECT * FROM x_agent_account_audit_runs WHERE run_id=%s", (run_id,)).fetchone()
+                return audit_run_payload_from_row(dict(row))
+
+    def update_account_audit_run(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+        candidate_count: int | None = None,
+        processed_count: int | None = None,
+        succeeded_count: int | None = None,
+        failed_count: int | None = None,
+        disable_count: int | None = None,
+        switch_count: int | None = None,
+        keep_count: int | None = None,
+        insufficient_count: int | None = None,
+        error: str | None = None,
+        completed_at: datetime | str | None = None,
+        now: datetime | str,
+    ) -> None:
+        updates = ["updated_at=%s"]
+        params: list[Any] = [_utc_datetime(now)]
+        for column, value in (
+            ("status", status),
+            ("candidate_count", candidate_count),
+            ("processed_count", processed_count),
+            ("succeeded_count", succeeded_count),
+            ("failed_count", failed_count),
+            ("disable_count", disable_count),
+            ("switch_count", switch_count),
+            ("keep_count", keep_count),
+            ("insufficient_count", insufficient_count),
+            ("error", error),
+        ):
+            if value is not None:
+                updates.append(f"{column}=%s")
+                params.append(value)
+        if completed_at is not None:
+            updates.append("completed_at=%s")
+            params.append(_utc_datetime(completed_at))
+        params.append(run_id)
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                connection.execute(
+                    f"UPDATE x_agent_account_audit_runs SET {', '.join(updates)} WHERE run_id=%s",
+                    params,
+                )
+
+    def decide_account_audit(self, *, screen_name: str, action: str, actor: str, now: str) -> dict[str, Any]:
+        if action not in {"apply", "dismiss"}:
+            raise ValueError("不支持的体检决定")
+        lower = _normalize_handle(screen_name).lower()
+        now_value = _utc_datetime(now)
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                account = connection.execute(
+                    "SELECT * FROM hottopic_accounts WHERE screen_name_lower=%s FOR UPDATE", (lower,),
+                ).fetchone()
+                if account is None:
+                    raise ValueError(f"账号不存在：@{lower}")
+                audit = connection.execute(
+                    "SELECT * FROM x_agent_account_audits WHERE screen_name_lower=%s FOR UPDATE", (lower,),
+                ).fetchone()
+                if audit is None:
+                    raise ValueError(f"账号暂无体检建议：@{lower}")
+                updated_account = dict(account)
+                if action == "apply":
+                    current_switches = {
+                        "hot_topic_enabled": bool(account["hot_topic_enabled"]),
+                        "market_sentiment_enabled": bool(account["market_sentiment_enabled"]),
+                        "project_promotion_enabled": bool(account["project_promotion_enabled"]),
+                        "investment_leads_enabled": bool(account["investment_leads_enabled"]),
+                    }
+                    patch = subscription_patch_from_audit(current_switches, dict(audit["module_recommendations_json"] or {}))
+                    if patch:
+                        updated_account = self._apply_subscription_patch_in_tx(
+                            connection, dict(account), patch, now_value=now_value, now_str=now,
+                        )
+                    decision = "applied"
+                else:
+                    decision = "dismissed"
+                connection.execute(
+                    "UPDATE x_agent_account_audits SET human_decision=%s,human_decided_at=%s,human_decided_by=%s,"
+                    "updated_at=%s WHERE screen_name_lower=%s",
+                    (decision, now_value, actor, now_value, lower),
+                )
+            self._enrich_account_rows(connection, [updated_account])
+            return updated_account
 
 
 def _utc_datetime(value: Any) -> datetime:

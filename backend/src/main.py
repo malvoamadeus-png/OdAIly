@@ -189,6 +189,14 @@ def parse_args() -> argparse.Namespace:
     x_agent_backfill.add_argument("--limit", type=int, default=100, help="Maximum jobs to enqueue; capped at 500.")
     x_agent_backfill.add_argument("--apply", action="store_true", help="Insert pending jobs. Omit for dry-run.")
 
+    x_agent_audit = subparsers.add_parser(
+        "x-agent-account-audit",
+        help="Audit low-efficiency X Agent accounts (<1% hot-topic ratio & 0 investment leads) using stored posts.",
+    )
+    x_agent_audit.add_argument("--database", help="Override the shared HotTopic/X Agent SQLite path.")
+    x_agent_audit.add_argument("--force", action="store_true", help="Re-audit accounts even if audited within 7 days.")
+    x_agent_audit.add_argument("--limit", type=int, help="Optional maximum accounts to process in this run.")
+
     subparsers.add_parser("binance-square-init-db", help="Initialize Binance Square monitoring tables.")
     binance_square_worker = subparsers.add_parser(
         "binance-square-worker", help="Run the experimental Binance Square account monitor."
@@ -1034,6 +1042,24 @@ def x_agent_backfill_command(args: argparse.Namespace) -> int:
         )
         print(json.dumps(result, ensure_ascii=False))
         return 0
+    finally:
+        service.close()
+
+
+def x_agent_account_audit_command(args: argparse.Namespace) -> int:
+    from dotenv import load_dotenv
+    from packages.hottopic import HotTopicService
+
+    load_dotenv()
+    service = HotTopicService(Path(args.database).expanduser().resolve() if args.database else None)
+    try:
+        result = service.run_account_audit(
+            trigger_kind="cli",
+            force=bool(args.force),
+            limit=args.limit,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("status") in {"succeeded", "skipped"} else 1
     finally:
         service.close()
 
@@ -2389,6 +2415,8 @@ def main() -> int:
             return x_agent_retry_failed_command(args)
         if args.command == "x-agent-backfill":
             return x_agent_backfill_command(args)
+        if args.command == "x-agent-account-audit":
+            return x_agent_account_audit_command(args)
         if args.command == "binance-square-init-db":
             return binance_square_init_db_command(args)
         if args.command == "binance-square-worker":

@@ -325,9 +325,67 @@ def initialize_hottopic_schema(*, schema: str = "hottopic", settings: PostgresSe
             sha256(retention_indexes_sql.encode("utf-8")).hexdigest(),
             lambda conn: conn.execute(retention_indexes_sql),
         )
+        account_audit_sql = """
+        CREATE INDEX IF NOT EXISTS idx_hottopic_inbox_account_collected
+          ON hottopic_inbox(screen_name_lower, collected_at DESC, tweet_id DESC);
+        CREATE INDEX IF NOT EXISTS idx_content_items_account_created
+          ON content_items(lower(activity_account), created_at DESC);
+        CREATE TABLE IF NOT EXISTS x_agent_account_audits (
+          screen_name_lower text PRIMARY KEY REFERENCES hottopic_accounts(screen_name_lower) ON DELETE CASCADE,
+          status text NOT NULL CHECK(status IN ('succeeded','failed')),
+          recommendation text NOT NULL CHECK(recommendation IN ('disable_modules','switch_modules','keep','insufficient_data','failed')),
+          style_label text NOT NULL DEFAULT '',
+          reason text NOT NULL DEFAULT '',
+          module_recommendations_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+          evidence_posts_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+          sample_count integer NOT NULL DEFAULT 0,
+          snapshot_content_count integer NOT NULL DEFAULT 0,
+          snapshot_hot_topic_count integer NOT NULL DEFAULT 0,
+          snapshot_lead_count integer NOT NULL DEFAULT 0,
+          prompt_version text NOT NULL DEFAULT '',
+          actual_model text NOT NULL DEFAULT '',
+          fallback_reason text,
+          last_error text,
+          human_decision text NOT NULL DEFAULT 'pending' CHECK(human_decision IN ('pending','applied','dismissed')),
+          human_decided_at timestamptz,
+          human_decided_by text NOT NULL DEFAULT '',
+          audited_at timestamptz NOT NULL,
+          created_at timestamptz NOT NULL,
+          updated_at timestamptz NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_x_agent_account_audits_rec
+          ON x_agent_account_audits(recommendation, human_decision, audited_at DESC);
+        CREATE TABLE IF NOT EXISTS x_agent_account_audit_runs (
+          run_id text PRIMARY KEY,
+          trigger_kind text NOT NULL CHECK(trigger_kind IN ('manual','scheduled','cli')),
+          status text NOT NULL CHECK(status IN ('queued','running','succeeded','failed')),
+          force boolean NOT NULL DEFAULT false,
+          candidate_count integer NOT NULL DEFAULT 0,
+          processed_count integer NOT NULL DEFAULT 0,
+          succeeded_count integer NOT NULL DEFAULT 0,
+          failed_count integer NOT NULL DEFAULT 0,
+          disable_count integer NOT NULL DEFAULT 0,
+          switch_count integer NOT NULL DEFAULT 0,
+          keep_count integer NOT NULL DEFAULT 0,
+          insufficient_count integer NOT NULL DEFAULT 0,
+          requested_by text NOT NULL DEFAULT '',
+          error text,
+          started_at timestamptz NOT NULL,
+          completed_at timestamptz,
+          updated_at timestamptz NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_x_agent_account_audit_runs_status
+          ON x_agent_account_audit_runs(status, started_at DESC);
+        """
+        account_audit_migration = PostgresMigration(
+            4, "x_agent_account_audits_v1",
+            sha256(account_audit_sql.encode("utf-8")).hexdigest(),
+            lambda conn: conn.execute(account_audit_sql),
+        )
         versions = apply_schema_migrations(
             connection, schema=schema, component="hottopic",
-            migrations=(migration, lease_migration, retention_indexes_migration), settings=settings,
+            migrations=(migration, lease_migration, retention_indexes_migration, account_audit_migration),
+            settings=settings,
         )
         return versions
 

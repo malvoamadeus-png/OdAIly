@@ -425,6 +425,85 @@ export type XAgentDashboard = {
   topics?: unknown;
 };
 
+export type XAgentAccountModule = 'hot_topic' | 'market_sentiment' | 'project_promotion' | 'investment_leads';
+
+export type XAgentAccountAuditModuleAction = 'disable' | 'enable' | 'keep';
+
+export type XAgentAccountAuditEvidencePost = {
+  tweetId: string;
+  createdAt: string;
+  activityType: string;
+  authorText: string;
+  quotedText?: string;
+  url: string;
+};
+
+export type XAgentAccountAudit = {
+  status: string;
+  recommendation: 'disable_modules' | 'switch_modules' | 'keep' | 'insufficient_data' | 'failed';
+  styleLabel: string;
+  reason: string;
+  moduleRecommendations: Record<XAgentAccountModule, XAgentAccountAuditModuleAction>;
+  evidencePosts: XAgentAccountAuditEvidencePost[];
+  sampleCount: number;
+  snapshotContentCount: number;
+  snapshotHotTopicCount: number;
+  snapshotLeadCount: number;
+  promptVersion: string;
+  actualModel: string;
+  fallbackReason: string | null;
+  lastError: string | null;
+  humanDecision: 'pending' | 'applied' | 'dismissed';
+  humanDecidedAt: string | null;
+  humanDecidedBy: string;
+  auditedAt: string | null;
+};
+
+export type XAgentAccountAuditRun = {
+  runId: string;
+  triggerKind: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  force: boolean;
+  candidateCount: number;
+  processedCount: number;
+  succeededCount: number;
+  failedCount: number;
+  disableCount: number;
+  switchCount: number;
+  keepCount: number;
+  insufficientCount: number;
+  requestedBy: string;
+  error: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  updatedAt: string | null;
+};
+
+export type XAgentAccountAuditSummary = {
+  minContentCount: number;
+  eligibleCount: number;
+  auditedCount: number;
+  actionableCount: number;
+  disableCount: number;
+  switchCount: number;
+  keepCount: number;
+  insufficientCount: number;
+  dismissedCount: number;
+  latestRun: XAgentAccountAuditRun | null;
+  nextScheduledAt: string | null;
+};
+
+export type XAgentReviewScope = 'bottom_decile' | 'low_efficiency_pool';
+export type XAgentAuditFilter =
+  | 'all'
+  | 'actionable'
+  | 'disable_modules'
+  | 'switch_modules'
+  | 'keep'
+  | 'insufficient_data'
+  | 'dismissed'
+  | 'unaudited';
+
 export type XAgentAccount = {
   screenName: string;
   displayName: string | null;
@@ -435,6 +514,7 @@ export type XAgentAccount = {
   investmentLeadsEnabled: boolean;
   cumulativeContentCount: number;
   cumulativeHotTopicCount: number;
+  investmentLeadCount: number;
   lastPolledAt: string | null;
   lastSuccessAt: string | null;
   lastAnalyzedAt: string | null;
@@ -442,6 +522,7 @@ export type XAgentAccount = {
   lastAnalysisError: string | null;
   consecutiveNotFoundCount: number;
   suspectedInvalid: boolean;
+  audit: XAgentAccountAudit | null;
 };
 
 export type XAgentPage<T> = {
@@ -451,9 +532,8 @@ export type XAgentPage<T> = {
 
 export type XAgentAccountPage = XAgentPage<XAgentAccount> & {
   hotTopicRatioReviewCohortCount?: number;
+  auditSummary?: XAgentAccountAuditSummary;
 };
-
-export type XAgentAccountModule = 'hot_topic' | 'market_sentiment' | 'project_promotion' | 'investment_leads';
 
 export type XAgentSubscriptionPatch = Partial<Pick<XAgentAccount,
   'hotTopicEnabled' | 'marketSentimentEnabled' | 'projectPromotionEnabled' | 'investmentLeadsEnabled'
@@ -2630,6 +2710,8 @@ export async function listXAgentAccounts({
   enabled,
   availability = 'all',
   hotTopicRatioReview = false,
+  reviewScope,
+  auditFilter = 'all',
   offset = 0,
   limit = 50,
 }: {
@@ -2638,6 +2720,8 @@ export async function listXAgentAccounts({
   enabled?: boolean;
   availability?: 'all' | 'suspected_invalid';
   hotTopicRatioReview?: boolean;
+  reviewScope?: XAgentReviewScope;
+  auditFilter?: XAgentAuditFilter;
   offset?: number;
   limit?: number;
 } = {}): Promise<XAgentAccountPage> {
@@ -2647,9 +2731,30 @@ export async function listXAgentAccounts({
     enabled,
     availability,
     hot_topic_ratio_review: hotTopicRatioReview,
+    review_scope: reviewScope || '',
+    audit_filter: auditFilter,
     offset,
     limit,
   });
+}
+
+export async function triggerXAgentAccountAudit(
+  force = false,
+): Promise<{ run: XAgentAccountAuditRun; alreadyActive: boolean; summary: XAgentAccountAuditSummary }> {
+  return consoleApiPost<{ run: XAgentAccountAuditRun; alreadyActive: boolean; summary: XAgentAccountAuditSummary }>(
+    '/console/x-agent/account-audits/run',
+    { force },
+  );
+}
+
+export async function decideXAgentAccountAudit(
+  screenName: string,
+  action: 'apply' | 'dismiss',
+): Promise<{ item: XAgentAccount; summary: XAgentAccountAuditSummary }> {
+  return consoleApiPost<{ item: XAgentAccount; summary: XAgentAccountAuditSummary }>(
+    '/console/x-agent/account-audits/decide',
+    { screen_name: screenName, action },
+  );
 }
 
 export async function addXAgentAccount(screenName: string, displayName = ''): Promise<XAgentAccount> {

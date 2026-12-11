@@ -1,10 +1,11 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react';
-import { ChartLine, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ExternalLink, Flame, Plus, Power, RefreshCcw, Rocket, Search, TrendingUp, X } from 'lucide-react';
+import { ChartLine, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ExternalLink, Eye, Flame, Plus, Power, RefreshCcw, Rocket, Search, Sparkles, TrendingUp, X } from 'lucide-react';
 import { HotTopicPanel } from './HotTopicPanel';
 import './investment-leads.css';
 import { AutoNewsflashPanel } from './AutoNewsflashPanel';
 import {
   addXAgentAccount,
+  decideXAgentAccountAudit,
   getXAgentDashboard,
   getXAgentInvestmentLeadsStatus,
   getXAgentMarketSentimentDetail,
@@ -18,9 +19,13 @@ import {
   retryXAgentInvestmentLeadJobs,
   retryXAgentFailedJobs,
   setXAgentInvestmentLeadPlaybookFeedback,
+  triggerXAgentAccountAudit,
   updateXAgentSubscriptions,
   type XAgentAccount,
+  type XAgentAccountAudit,
+  type XAgentAccountAuditSummary,
   type XAgentAccountModule,
+  type XAgentAuditFilter,
   type XAgentDashboard,
   type XAgentMarketSentimentDetailItem,
   type XAgentMarketSentimentHistory,
@@ -33,6 +38,7 @@ import {
   type XAgentPage,
   type XAgentProjectPromotionDetailItem,
   type XAgentProjectPromotionItem,
+  type XAgentReviewScope,
   type XAgentSubscriptionPatch,
 } from './xCaptureStore';
 
@@ -78,6 +84,46 @@ const INVESTMENT_WINDOW_OPTIONS = [
   { value: '7d', label: '7 天' },
   { value: '30d', label: '30 天' },
 ] as const;
+
+const AUDIT_MODULE_LABELS: Record<XAgentAccountModule, string> = {
+  hot_topic: '热点',
+  investment_leads: '线索',
+  project_promotion: '按头',
+  market_sentiment: '情绪',
+};
+
+const AUDIT_ACTIVITY_LABELS: Record<string, string> = {
+  original: '原创',
+  quote: '引用',
+  reply: '回复',
+  repost: '纯转发',
+};
+
+function summarizeAuditAction(audit: XAgentAccountAudit): { badge: string; detail: string; tone: string } {
+  const disables = (Object.keys(AUDIT_MODULE_LABELS) as XAgentAccountModule[])
+    .filter((module) => audit.moduleRecommendations?.[module] === 'disable')
+    .map((module) => AUDIT_MODULE_LABELS[module]);
+  const enables = (Object.keys(AUDIT_MODULE_LABELS) as XAgentAccountModule[])
+    .filter((module) => audit.moduleRecommendations?.[module] === 'enable')
+    .map((module) => AUDIT_MODULE_LABELS[module]);
+  if (audit.recommendation === 'switch_modules') {
+    const parts: string[] = [];
+    if (disables.length) parts.push(`关${disables.join('·')}`);
+    if (enables.length) parts.push(`开${enables.join('·')}`);
+    return { badge: parts.join(' → ') || '建议调整模块', detail: parts.join('，'), tone: 'switch' };
+  }
+  if (audit.recommendation === 'disable_modules') {
+    const label = disables.length ? `建议关闭 ${disables.join('·')}` : '建议关闭部分模块';
+    return { badge: label, detail: disables.length ? `关闭${disables.join('、')}` : '关闭低效模块', tone: 'disable' };
+  }
+  if (audit.recommendation === 'keep') {
+    return { badge: '建议保留', detail: '', tone: 'keep' };
+  }
+  if (audit.recommendation === 'insufficient_data') {
+    return { badge: '样本不足', detail: '', tone: 'muted' };
+  }
+  return { badge: '体检失败', detail: '', tone: 'error' };
+}
 
 function formatTime(value: string | null | undefined): string {
   if (!value) return '-';
@@ -715,6 +761,12 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
   const [accountEnabled, setAccountEnabled] = useState<EnabledFilter>('all');
   const [accountAvailability, setAccountAvailability] = useState<AccountAvailabilityFilter>('all');
   const [accountHotTopicRatioReview, setAccountHotTopicRatioReview] = useState(false);
+  const [accountReviewScope, setAccountReviewScope] = useState<XAgentReviewScope>('bottom_decile');
+  const [accountAuditFilter, setAccountAuditFilter] = useState<XAgentAuditFilter>('all');
+  const [accountAuditSummary, setAccountAuditSummary] = useState<XAgentAccountAuditSummary | null>(null);
+  const [accountAuditExpanded, setAccountAuditExpanded] = useState<Set<string>>(() => new Set());
+  const [accountAuditBusyKey, setAccountAuditBusyKey] = useState<string | null>(null);
+  const [accountAuditNotice, setAccountAuditNotice] = useState('');
   const [accountOffset, setAccountOffset] = useState(0);
   const [accountReload, setAccountReload] = useState(0);
   const [batchSaving, setBatchSaving] = useState<SubscriptionField | null>(null);
@@ -877,6 +929,8 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
         enabled: accountEnabled === 'all' ? undefined : accountEnabled === 'enabled',
         availability: accountAvailability,
         hotTopicRatioReview: accountHotTopicRatioReview,
+        reviewScope: accountHotTopicRatioReview ? accountReviewScope : undefined,
+        auditFilter: accountHotTopicRatioReview ? accountAuditFilter : 'all',
         offset: accountOffset,
         limit: PAGE_SIZE,
       }).then((page) => {
@@ -888,6 +942,9 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
         setAccounts(page.items);
         setAccountsTotal(page.total);
         setAccountRatioReviewCohortCount(page.hotTopicRatioReviewCohortCount ?? 0);
+        if (page.auditSummary !== undefined) {
+          setAccountAuditSummary(page.auditSummary ?? null);
+        }
         setAccountsError('');
       }).catch((cause) => {
         if (active && accountRequestVersion.current === requestVersion) {
@@ -898,7 +955,18 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
       });
     }, 250);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [tab, accountQuery, accountModule, accountEnabled, accountAvailability, accountHotTopicRatioReview, accountOffset, accountReload]);
+  }, [tab, accountQuery, accountModule, accountEnabled, accountAvailability, accountHotTopicRatioReview, accountReviewScope, accountAuditFilter, accountOffset, accountReload]);
+
+  useEffect(() => {
+    const runStatus = accountAuditSummary?.latestRun?.status;
+    if (tab !== 'accounts' || !accountHotTopicRatioReview || (runStatus !== 'queued' && runStatus !== 'running')) {
+      return;
+    }
+    const interval = window.setInterval(() => {
+      if (mounted.current) setAccountReload((value) => value + 1);
+    }, 5000);
+    return () => window.clearInterval(interval);
+  }, [tab, accountHotTopicRatioReview, accountAuditSummary?.latestRun?.status]);
 
   useEffect(() => {
     if (tab !== 'market_sentiment') return;
@@ -1143,6 +1211,68 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
     }
   }
 
+  function toggleAuditSamples(screenName: string) {
+    setAccountAuditExpanded((current) => {
+      const next = new Set(current);
+      if (next.has(screenName)) next.delete(screenName);
+      else next.add(screenName);
+      return next;
+    });
+  }
+
+  async function runIncrementalAccountAudit(force = false) {
+    if (accountAuditBusyKey !== null) return;
+    setAccountAuditBusyKey('__run__');
+    setAccountAuditNotice('');
+    setAccountsError('');
+    try {
+      const result = await triggerXAgentAccountAudit(force);
+      if (!mounted.current) return;
+      setAccountAuditSummary(result.summary);
+      setAccountAuditNotice(result.alreadyActive ? '已有体检任务正在执行中，将自动刷新进度。' : '已提交账号内容体检任务，后台将陆续更新建议。');
+      setAccountReload((value) => value + 1);
+    } catch (cause) {
+      if (mounted.current) {
+        setAccountsError(cause instanceof Error ? cause.message : '提交账号体检任务失败');
+      }
+    } finally {
+      if (mounted.current) setAccountAuditBusyKey(null);
+    }
+  }
+
+  async function decideAccountAudit(account: XAgentAccount, action: 'apply' | 'dismiss') {
+    if (accountAuditBusyKey !== null || batchSaving !== null) return;
+    setAccountAuditBusyKey(account.screenName);
+    setAccountsError('');
+    setAccountAuditNotice('');
+    try {
+      const result = await decideXAgentAccountAudit(account.screenName, action);
+      if (!mounted.current) return;
+      setAccounts((current) => current.map((item) => item.screenName === account.screenName ? result.item : item));
+      setAccountAuditSummary(result.summary);
+      if (action === 'apply') {
+        SUBSCRIPTION_FIELDS.forEach((field) => {
+          const prev = Boolean(account[field]);
+          const next = Boolean(result.item[field]);
+          if (prev !== next) updateDashboardSubscriptionCount(field, next ? 1 : -1);
+        });
+        setAccountAuditNotice(`已采纳对 @${account.screenName} 的模块调整建议。`);
+        setAccountReload((value) => value + 1);
+      } else {
+        setAccountAuditNotice(`已忽略对 @${account.screenName} 的建议，保留当前配置。`);
+        if (accountAuditFilter !== 'all') {
+          setAccountReload((value) => value + 1);
+        }
+      }
+    } catch (cause) {
+      if (mounted.current) {
+        setAccountsError(cause instanceof Error ? cause.message : '更新体检建议状态失败');
+      }
+    } finally {
+      if (mounted.current) setAccountAuditBusyKey(null);
+    }
+  }
+
   async function retryFailedJobs() {
     if (retryingFailed) return;
     const module = tab === 'market_sentiment'
@@ -1279,7 +1409,7 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
       {tab === 'accounts' && <section className="xAgentTableSection">
         <div className="sectionHeader">
           <div><h2>账号目录</h2><span>每次采集供已订阅模块共享使用</span></div>
-          <span>{accountsLoading ? '加载中' : accountHotTopicRatioReview ? `后 10% · ${accountsTotal.toLocaleString()} 个账号` : `${accountsTotal.toLocaleString()} 个账号`}</span>
+          <span>{accountsLoading ? '加载中' : accountHotTopicRatioReview ? `${accountReviewScope === 'low_efficiency_pool' ? '低效推荐池' : '后 10%'} · ${accountsTotal.toLocaleString()} 个账号` : `${accountsTotal.toLocaleString()} 个账号`}</span>
         </div>
         <form className="xAgentAddAccount" onSubmit={addAccount}>
           <input value={newScreenName} onChange={(event) => setNewScreenName(event.target.value)} placeholder="@username 或 username" aria-label="X 用户名" />
@@ -1323,9 +1453,64 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
             </div>
           </>}
         </div>
-        {accountHotTopicRatioReview && <div className="xAgentRatioReviewNote">
-          按已关注、已开启热点订阅且累计收录发言大于 0 的账号计算；从 {accountRatioReviewCohortCount.toLocaleString()} 个账号中筛出命中率最低的 10%。命中率 = 热点包含数 ÷ 收录发言。仅供人工复核，不会自动修改订阅。
+        {accountHotTopicRatioReview && <div className="xAgentAuditBar">
+          <div className="segmentedControl" aria-label="低效筛选范围">
+            <button
+              type="button"
+              className={accountReviewScope === 'bottom_decile' ? 'active' : ''}
+              onClick={() => { setAccountReviewScope('bottom_decile'); setAccountOffset(0); }}
+            >命中率后 10%</button>
+            <button
+              type="button"
+              className={accountReviewScope === 'low_efficiency_pool' ? 'active' : ''}
+              onClick={() => { setAccountReviewScope('low_efficiency_pool'); setAccountOffset(0); }}
+            >低效推荐池（&lt;1% &amp; 0线索 · {(accountAuditSummary?.eligibleCount ?? 0).toLocaleString()}）</button>
+          </div>
+          <div className="segmentedControl" aria-label="AI 推荐筛选">
+            {([
+              ['all', '全部'],
+              ['actionable', `待处理 (${(accountAuditSummary?.actionableCount ?? 0).toLocaleString()})`],
+              ['disable_modules', `建议关闭 (${(accountAuditSummary?.disableCount ?? 0).toLocaleString()})`],
+              ['switch_modules', `建议转模块 (${(accountAuditSummary?.switchCount ?? 0).toLocaleString()})`],
+              ['keep', `保留 (${(accountAuditSummary?.keepCount ?? 0).toLocaleString()})`],
+              ['insufficient_data', `样本不足 (${(accountAuditSummary?.insufficientCount ?? 0).toLocaleString()})`],
+              ['dismissed', `已忽略 (${(accountAuditSummary?.dismissedCount ?? 0).toLocaleString()})`],
+              ['unaudited', '待体检'],
+            ] as Array<[XAgentAuditFilter, string]>).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className={accountAuditFilter === value ? 'active' : ''}
+                onClick={() => { setAccountAuditFilter(value); setAccountOffset(0); }}
+              >{label}</button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="secondaryButton compact"
+            disabled={accountAuditBusyKey !== null || accountAuditSummary?.latestRun?.status === 'queued' || accountAuditSummary?.latestRun?.status === 'running'}
+            onClick={() => void runIncrementalAccountAudit(false)}
+          >
+            <Sparkles size={15} />
+            {accountAuditSummary?.latestRun?.status === 'queued' || accountAuditSummary?.latestRun?.status === 'running'
+              ? `体检中 ${accountAuditSummary.latestRun.processedCount}/${accountAuditSummary.latestRun.candidateCount || '?'}`
+              : '立即增量体检'}
+          </button>
         </div>}
+        {accountHotTopicRatioReview && <div className="xAgentRatioReviewNote">
+          <div>
+            按已关注、已开启热点订阅且累计收录发言 ≥ {accountAuditSummary?.minContentCount ?? 10} 条筛选（共 {accountRatioReviewCohortCount.toLocaleString()} 个合格账号），同命中率按收录发言倒序排列。AI 体检自动扫描“热点命中率 &lt; 1% 且 0 投资线索产出”账号（取库内最近 15–20 条发言），每 7 天定时运行一次；所有推荐仅供人工复核，不会自动修改订阅。
+          </div>
+          {accountAuditSummary && <div className="xAgentAuditMetaRow">
+            <span>已体检 {accountAuditSummary.auditedCount.toLocaleString()} / {accountAuditSummary.eligibleCount.toLocaleString()} 个低效候选</span>
+            <span>·</span>
+            <span>待处理 {accountAuditSummary.actionableCount.toLocaleString()}（关闭 {accountAuditSummary.disableCount.toLocaleString()} / 转模块 {accountAuditSummary.switchCount.toLocaleString()}）</span>
+            <span>·</span>
+            <span>最近体检：{formatTime(accountAuditSummary.latestRun?.completedAt || accountAuditSummary.latestRun?.startedAt)}</span>
+            {accountAuditSummary.nextScheduledAt && <><span>·</span><span>下次定时：{formatTime(accountAuditSummary.nextScheduledAt)}</span></>}
+          </div>}
+        </div>}
+        {accountAuditNotice && <div className="notice xAgentInlineNotice">{accountAuditNotice}</div>}
         {!accountHotTopicRatioReview && <div className="xAgentBatchActions">
           <span>当前页 {accounts.length.toLocaleString()} 个账号</span>
           <button className="secondaryButton compact" type="button" disabled={batchDisabled} onClick={() => void applyBatchSubscription('hotTopicEnabled', true)}><Flame size={15} /> 开启热点</button>
@@ -1336,24 +1521,98 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
         </div>}
         {accountsError && <div className="notice error xAgentInlineNotice"><CircleAlert size={17} /> {accountsError}</div>}
         <div className="xAgentTableWrap" role="table">
-          <div className={`xAgentAccountHead${accountHotTopicRatioReview ? ' xAgentAccountRatioReview' : ''}`} role="row"><span>账号</span><span title="累计去重收录的发言条数，不随短期原帖清理减少">收录发言</span><span title="包含该账号的不同永久热点话题数">热点包含数</span>{accountHotTopicRatioReview && <span title="热点包含数除以收录发言数">热点命中率</span>}<span>热点话题</span><span>市场情绪</span><span>按头操作</span><span>投资线索</span><span>最近采集</span><span>最近分析</span></div>
+          <div className={`xAgentAccountHead${accountHotTopicRatioReview ? ' xAgentAccountRatioReview' : ''}`} role="row"><span>账号</span><span title="累计去重收录的发言条数，不随短期原帖清理减少">收录发言</span><span title="包含该账号的不同永久热点话题数">热点包含数</span>{accountHotTopicRatioReview && <span title="热点包含数除以收录发言数，及已产出投资线索数">命中率 / 线索</span>}{accountHotTopicRatioReview && <span>AI 体检建议</span>}<span>热点话题</span><span>市场情绪</span><span>按头操作</span><span>投资线索</span><span>最近采集</span><span>最近分析</span></div>
           {!accountsLoading && accounts.length === 0 && <div className="emptyState">没有匹配的账号。</div>}
           {accounts.map((account) => {
             const accountError = account.lastAnalysisError || (account.suspectedInvalid ? null : account.lastError);
             const hotTopicRatio = account.cumulativeContentCount > 0
               ? `${(account.cumulativeHotTopicCount / account.cumulativeContentCount * 100).toFixed(2)}%`
               : '-';
-            return <div className={`xAgentAccountRow${accountHotTopicRatioReview ? ' xAgentAccountRatioReview' : ''}`} key={account.screenName} role="row">
-              <div className="xAgentAccountIdentity"><a href={accountUrl(account)} target="_blank" rel="noreferrer">@{account.screenName}</a>{account.displayName && <span>{account.displayName}</span>}{account.suspectedInvalid && <small className="xAgentInvalidAccount" title={`连续 ${account.consecutiveNotFoundCount} 次收到 HTTP 404，请人工检查账号是否改名或注销。`}><CircleAlert size={13} /> 疑似无效 · 连续 404 {account.consecutiveNotFoundCount} 次</small>}{accountError && <small title={accountError}><CircleAlert size={13} /> {accountError}</small>}</div>
-              <span>{account.cumulativeContentCount?.toLocaleString() ?? '-'}</span>
-              <span>{account.cumulativeHotTopicCount?.toLocaleString() ?? '-'}</span>
-              {accountHotTopicRatioReview && <span>{hotTopicRatio}</span>}
-              <AccountSubscriptionToggle account={account} field="hotTopicEnabled" label="热点话题" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'hotTopicEnabled'))} onChange={saveSubscriptionChange} />
-              <AccountSubscriptionToggle account={account} field="marketSentimentEnabled" label="市场情绪" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'marketSentimentEnabled'))} onChange={saveSubscriptionChange} />
-              <AccountSubscriptionToggle account={account} field="projectPromotionEnabled" label="按头操作" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'projectPromotionEnabled'))} onChange={saveSubscriptionChange} />
-              <AccountSubscriptionToggle account={account} field="investmentLeadsEnabled" label="投资线索" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'investmentLeadsEnabled'))} onChange={saveSubscriptionChange} />
-              <span>{formatTime(account.lastSuccessAt || account.lastPolledAt)}</span>
-              <span>{formatTime(account.lastAnalyzedAt)}</span>
+            const audit = account.audit;
+            const auditSummaryText = audit ? summarizeAuditAction(audit) : null;
+            const isExpanded = accountAuditExpanded.has(account.screenName);
+            const isActionable = Boolean(
+              audit
+              && (audit.recommendation === 'disable_modules' || audit.recommendation === 'switch_modules')
+              && audit.humanDecision === 'pending',
+            );
+            return <div className="xAgentAccountGroup" key={account.screenName}>
+              <div className={`xAgentAccountRow${accountHotTopicRatioReview ? ' xAgentAccountRatioReview' : ''}`} role="row">
+                <div className="xAgentAccountIdentity">
+                  <a href={accountUrl(account)} target="_blank" rel="noreferrer">@{account.screenName}</a>
+                  {account.displayName && <span>{account.displayName}</span>}
+                  {!accountHotTopicRatioReview && audit && auditSummaryText && (audit.recommendation === 'disable_modules' || audit.recommendation === 'switch_modules') && audit.humanDecision === 'pending' && (
+                    <small className={`xAgentAuditInlineTag ${auditSummaryText.tone}`}>{auditSummaryText.badge}{audit.styleLabel ? ` · ${audit.styleLabel}` : ''}</small>
+                  )}
+                  {account.suspectedInvalid && <small className="xAgentInvalidAccount" title={`连续 ${account.consecutiveNotFoundCount} 次收到 HTTP 404，请人工检查账号是否改名或注销。`}><CircleAlert size={13} /> 疑似无效 · 连续 404 {account.consecutiveNotFoundCount} 次</small>}
+                  {accountError && <small title={accountError}><CircleAlert size={13} /> {accountError}</small>}
+                </div>
+                <span>{account.cumulativeContentCount?.toLocaleString() ?? '-'}</span>
+                <span>{account.cumulativeHotTopicCount?.toLocaleString() ?? '-'}</span>
+                {accountHotTopicRatioReview && <span className="xAgentRatioCell">
+                  <strong>{hotTopicRatio}</strong>
+                  <small>线索 {(account.investmentLeadCount ?? 0).toLocaleString()}</small>
+                </span>}
+                {accountHotTopicRatioReview && <div className="xAgentAuditCell">
+                  {!audit && <span className="xAgentAuditBadge muted">待体检</span>}
+                  {audit && auditSummaryText && <>
+                    <div className="xAgentAuditBadgeRow">
+                      <span className={`xAgentAuditBadge ${auditSummaryText.tone}`}>{auditSummaryText.badge}</span>
+                      {audit.styleLabel && <span className="xAgentAuditStyleTag">{audit.styleLabel}</span>}
+                    </div>
+                    {audit.reason && <p className="xAgentAuditReason" title={audit.reason}>{audit.reason}</p>}
+                    {audit.lastError && !audit.reason && <p className="xAgentAuditReason error" title={audit.lastError}>{audit.lastError}</p>}
+                    <div className="xAgentAuditActions">
+                      {audit.evidencePosts.length > 0 && (
+                        <button type="button" className="xAgentAuditMiniBtn" onClick={() => toggleAuditSamples(account.screenName)}>
+                          <Eye size={12} /> {isExpanded ? '收起抽样' : `抽样(${audit.sampleCount})`}
+                        </button>
+                      )}
+                      {isActionable && <>
+                        <button
+                          type="button"
+                          className="xAgentAuditMiniBtn primary"
+                          disabled={accountAuditBusyKey !== null || batchSaving !== null}
+                          title={auditSummaryText.detail ? `将按建议调整：${auditSummaryText.detail}` : '采纳建议'}
+                          onClick={() => void decideAccountAudit(account, 'apply')}
+                        ><Check size={12} /> 采纳</button>
+                        <button
+                          type="button"
+                          className="xAgentAuditMiniBtn"
+                          disabled={accountAuditBusyKey !== null || batchSaving !== null}
+                          onClick={() => void decideAccountAudit(account, 'dismiss')}
+                        >忽略</button>
+                      </>}
+                      {audit.humanDecision === 'applied' && <span className="xAgentAuditDecision done">已采纳</span>}
+                      {audit.humanDecision === 'dismissed' && <span className="xAgentAuditDecision muted">已忽略</span>}
+                    </div>
+                  </>}
+                </div>}
+                <AccountSubscriptionToggle account={account} field="hotTopicEnabled" label="热点话题" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'hotTopicEnabled'))} onChange={saveSubscriptionChange} />
+                <AccountSubscriptionToggle account={account} field="marketSentimentEnabled" label="市场情绪" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'marketSentimentEnabled'))} onChange={saveSubscriptionChange} />
+                <AccountSubscriptionToggle account={account} field="projectPromotionEnabled" label="按头操作" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'projectPromotionEnabled'))} onChange={saveSubscriptionChange} />
+                <AccountSubscriptionToggle account={account} field="investmentLeadsEnabled" label="投资线索" pending={batchSaving !== null || pendingSubscriptionKeys.has(subscriptionKey(account.screenName, 'investmentLeadsEnabled'))} onChange={saveSubscriptionChange} />
+                <span>{formatTime(account.lastSuccessAt || account.lastPolledAt)}</span>
+                <span>{formatTime(account.lastAnalyzedAt)}</span>
+              </div>
+              {accountHotTopicRatioReview && isExpanded && audit && audit.evidencePosts.length > 0 && (
+                <div className="xAgentAuditEvidenceDrawer">
+                  <div className="xAgentAuditEvidenceTitle">库内近期抽样原帖（共读取 {audit.sampleCount} 条，以下展示 {audit.evidencePosts.length} 条代表样本）</div>
+                  <ul>
+                    {audit.evidencePosts.map((post, idx) => (
+                      <li key={post.tweetId || idx}>
+                        <div className="xAgentAuditPostMeta">
+                          <span>{AUDIT_ACTIVITY_LABELS[post.activityType] || post.activityType}</span>
+                          <span>{formatTime(post.createdAt)}</span>
+                          {post.url && <a href={post.url} target="_blank" rel="noreferrer">查看原帖 <ExternalLink size={12} /></a>}
+                        </div>
+                        <p>{post.authorText}</p>
+                        {post.quotedText && <blockquote className="xAgentAuditQuoted">引用原文：{post.quotedText}</blockquote>}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>;
           })}
         </div>
