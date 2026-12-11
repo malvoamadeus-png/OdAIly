@@ -473,6 +473,87 @@ class TimelineFallbackResult:
     user_id: str | None = None
 
 
+class FxTwitterPrimaryCircuit:
+    """Thread-safe circuit breaker that skips broken primary /2/profile/{handle}/statuses calls."""
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = 3,
+        cooldown_seconds: float = 300.0,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.failure_threshold = max(0, int(failure_threshold))
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._consecutive_failures = 0
+        self._open_until = 0.0
+        self._probe_in_flight = False
+
+    def is_open(self) -> bool:
+        if self.cooldown_seconds <= 0.0 or self.failure_threshold <= 0:
+            return False
+        with self._lock:
+            return self._monotonic() < self._open_until
+
+    def acquire_mode(self) -> Literal["primary", "probe", "bypass"]:
+        if self.cooldown_seconds <= 0.0 or self.failure_threshold <= 0:
+            return "primary"
+        with self._lock:
+            now = self._monotonic()
+            if now < self._open_until:
+                return "bypass"
+            if self._open_until > 0.0:
+                if self._probe_in_flight:
+                    return "bypass"
+                self._probe_in_flight = True
+                return "probe"
+            return "primary"
+
+    def record_primary_success(self, *, was_probe: bool = False) -> bool:
+        with self._lock:
+            was_open = self._open_until > 0.0 or was_probe
+            self._consecutive_failures = 0
+            self._open_until = 0.0
+            self._probe_in_flight = False
+            return was_open
+
+    def record_primary_failure(
+        self,
+        *,
+        was_probe: bool = False,
+        fallback_succeeded: bool = False,
+    ) -> bool:
+        with self._lock:
+            if was_probe:
+                self._probe_in_flight = False
+                self._consecutive_failures = max(self._consecutive_failures + 1, self.failure_threshold)
+                if self.cooldown_seconds > 0.0 and self.failure_threshold > 0:
+                    self._open_until = self._monotonic() + self.cooldown_seconds
+                    return True
+                self._open_until = 0.0
+                return False
+
+            self._consecutive_failures += 1
+            if (
+                self.cooldown_seconds > 0.0
+                and self.failure_threshold > 0
+                and fallback_succeeded
+                and self._consecutive_failures >= self.failure_threshold
+            ):
+                newly_opened = self._open_until <= 0.0
+                self._open_until = self._monotonic() + self.cooldown_seconds
+                return newly_opened
+            return False
+
+    def release_probe_if_aborted(self, *, was_probe: bool) -> None:
+        if not was_probe:
+            return
+        with self._lock:
+            self._probe_in_flight = False
+
+
 def recover_fxtwitter_timeline(
     *,
     screen_name: str,

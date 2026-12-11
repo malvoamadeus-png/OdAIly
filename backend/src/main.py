@@ -1207,6 +1207,9 @@ def x_capture_worker_command(args: argparse.Namespace) -> int:
         timeline_retries=settings.timeline_retries,
         timeline_retry_delay_seconds=settings.timeline_retry_delay_seconds,
         user_id_cache_path=default_x_user_id_cache_path("x_capture"),
+        timeline_mode=settings.timeline_mode,
+        primary_circuit_failure_threshold=settings.primary_circuit_failure_threshold,
+        primary_circuit_cooldown_seconds=settings.primary_circuit_cooldown_seconds,
     )
     worker = XCaptureWorker(
         repository=repository,

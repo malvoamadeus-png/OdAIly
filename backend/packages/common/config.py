@@ -132,10 +132,16 @@ class XCaptureWorkerSettings(BaseModel):
     timeline_retries: int = Field(default=1, ge=0, le=3)
     timeline_retry_delay_seconds: float = Field(default=0.35, ge=0.0, le=5.0)
     timeline_timeout_seconds: float = Field(default=7.0, ge=1.0, le=60.0)
+    timeline_mode: Literal["auto", "primary", "id_with_replies"] = "auto"
+    primary_circuit_failure_threshold: int = Field(default=3, ge=1, le=20)
+    primary_circuit_cooldown_seconds: float = Field(default=300.0, ge=0.0, le=3600.0)
 
 
 def load_x_capture_worker_settings() -> XCaptureWorkerSettings:
     load_dotenv()
+    raw_timeline_mode = str(os.getenv("X_CAPTURE_TIMELINE_MODE") or "auto").strip().lower()
+    raw_failure_threshold = os.getenv("X_CAPTURE_PRIMARY_CIRCUIT_FAILURE_THRESHOLD")
+    raw_cooldown_seconds = os.getenv("X_CAPTURE_PRIMARY_CIRCUIT_COOLDOWN_SECONDS")
     payload = {
         "attempt_retention_days": os.getenv("X_CAPTURE_ATTEMPT_RETENTION_DAYS") or 1,
         "processing_freshness_window_seconds": (
@@ -147,6 +153,13 @@ def load_x_capture_worker_settings() -> XCaptureWorkerSettings:
         "timeline_retries": os.getenv("X_CAPTURE_TIMELINE_RETRIES") or 1,
         "timeline_retry_delay_seconds": os.getenv("X_CAPTURE_TIMELINE_RETRY_DELAY_SECONDS") or 0.35,
         "timeline_timeout_seconds": os.getenv("X_CAPTURE_TIMELINE_TIMEOUT_SECONDS") or 7.0,
+        "timeline_mode": raw_timeline_mode or "auto",
+        "primary_circuit_failure_threshold": (
+            3 if raw_failure_threshold is None or not raw_failure_threshold.strip() else raw_failure_threshold
+        ),
+        "primary_circuit_cooldown_seconds": (
+            300.0 if raw_cooldown_seconds is None or not raw_cooldown_seconds.strip() else raw_cooldown_seconds
+        ),
     }
     try:
         return XCaptureWorkerSettings.model_validate(payload)

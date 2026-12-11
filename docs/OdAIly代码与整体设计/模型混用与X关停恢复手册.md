@@ -23,14 +23,14 @@
 
 ## 二、服务清单与当前状态
 
-### 1. 已关停的 4 个纯 X 服务（`systemctl disable --now`）
+### 1. 纯 X 服务当前状态（主快讯采集已按绕过方案恢复，其余 3 项保持停用）
 
-| Systemd 服务 | 作用 | 暂关前是否调 LLM | 恢复前提 |
+| Systemd 服务 | 作用 | 当前状态 | 恢复前提 / 备注 |
 | :--- | :--- | :--- | :--- |
-| `odaily-x-capture.service` | X 时间线/帖文主采集 | 否 | FXTwitter/X 采集上游恢复稳定 |
-| `odaily-hottopic.service` | 热点话题抓取、聚类与摘要 | 是（含账号体检、claim 复核、event_tracking） | X 上游恢复且优先切用 `deepseek-flash` 降压 |
-| `odaily-investment-leads.service` | X Agent 投资线索扫描/推导/剧本 | 是（scan/derive/playbook/web_search） | 依赖 `hottopic` 观察的 X 材料恢复 |
-| `odaily-x-agent-feed.service` | 个人 Chrome 扩展 X Agent feed API | 否 | 随投资线索同步恢复（如需只读旧数据可单独 `start`） |
+| `odaily-x-capture.service` | X 时间线/帖文主采集 | **已恢复运行（`enabled`）** | 仅监控 63 个已缓存 `user_id` 账号，走 `id:{user_id}?with_replies=1` 自适应主路径熔断绕过；不消耗 LLM / OAuth 额度 |
+| `odaily-hottopic.service` | 热点话题抓取、聚类与摘要 | 保持停用（`disabled`） | 需 X 上游稳定且切用 `deepseek-flash` 降压 |
+| `odaily-investment-leads.service` | X Agent 投资线索扫描/推导/剧本 | 保持停用（`disabled`） | 依赖 `hottopic` 观察的 X 材料恢复 |
+| `odaily-x-agent-feed.service` | 个人 Chrome 扩展 X Agent feed API | 保持停用（`disabled`） | 随投资线索同步恢复（如需只读旧数据可单独 `start`） |
 
 ### 2. 继续运行的纯规则 / 无 LLM 服务（不受模型配额影响）
 
@@ -76,9 +76,9 @@
 
 ## 三、常见恢复与调优预案
 
-### 场景 A：仅 X 上游恢复（先恢复采集与 X Agent）
+### 场景 A：仅 X 上游恢复（恢复 HotTopic / X Agent 等其余纯 X 服务）
 
-**不建议一上来让 `hottopic` 与 `investment_leads` 直接恢复调用 `gpt-6-luna`**（两项合计约 11,000 次/天，会立刻把 OAuth 打回限流）。建议先把这几项在 `/opt/OdAIly/.env` 或对应 systemd drop-in 显式路由到 DeepSeek，再启动服务：
+`odaily-x-capture.service` 已通过 `id:{user_id}?with_replies=1` 自适应熔断方案恢复运行；若要进一步恢复 `hottopic` 与 `investment_leads`，**不建议一上来直接调用 `gpt-6-luna`**（两项合计约 11,000 次/天，会立刻把 OAuth 打回限流）。建议先把这几项在 `/opt/OdAIly/.env` 或对应 systemd drop-in 显式路由到 DeepSeek，再启动服务：
 
 1. 检查并追加/修改 X Agent 与 HotTopic 模型配置（在 `/etc/systemd/system/odaily-hottopic.service`、`/etc/systemd/system/odaily-investment-leads.service` 或其 `override.conf` 中注意 systemd `Environment=` 会覆盖 `.env`）：
    - `HOTTOPIC_CLAIM_REVIEW_MODEL=odaily-deepseek-review`

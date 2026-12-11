@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 import requests
 
-from packages.common.fxtwitter_fallback import XUserIdCache, XUserLookupResult
+from packages.common.fxtwitter_fallback import FxTwitterPrimaryCircuit, XUserIdCache, XUserLookupResult
 from packages.x_capture.client import FXTwitterClient
 from packages.x_capture.models import TweetCandidate, XCaptureAccount
 from packages.x_capture.sqlite_repository import SQLiteXCaptureRepository
@@ -673,3 +673,300 @@ def test_fetch_timeline_404_verifies_with_anonymous_lookup_before_fallback(monke
     assert attempt2.status == "fetch_failed"
     assert missing_lookup.called == ["ghostacct"]
     assert calls == ["https://api.fxtwitter.com/2/profile/ghostacct/statuses"]
+
+
+def test_fetch_timeline_auto_circuit_opens_after_three_failures_and_probes_after_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    now = {"t": 1000.0}
+    primary_state = {"ok": False}
+
+    class FakeLookup:
+        def lookup(self, screen_name: str) -> XUserLookupResult:
+            raise AssertionError(f"unexpected lookup for cached {screen_name}")
+
+        def close(self) -> None:
+            return None
+
+    class NotFoundResponse:
+        status_code = 404
+
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("404 Not Found", response=self)
+
+    class OkResponse:
+        def __init__(self, payload: dict) -> None:
+            self.status_code = 200
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    def fake_get(url: str, **kwargs):
+        calls.append(url)
+        if "/2/profile/id:101/statuses" in url:
+            assert kwargs.get("params", {}).get("with_replies") == 1
+            return OkResponse(
+                {
+                    "results": [
+                        {
+                            "id": "9001",
+                            "text": "Bypass post",
+                            "created_at": "Thu Nov 26 08:21:22 +0000 2026",
+                            "author": {"id": "101", "screen_name": "acct1", "name": "Acct 1"},
+                        }
+                    ]
+                }
+            )
+        if primary_state["ok"]:
+            return OkResponse(
+                {
+                    "results": [
+                        {
+                            "id": "9002",
+                            "text": "Primary recovered",
+                            "created_at": "Thu Nov 26 08:25:00 +0000 2026",
+                            "author": {"id": "101", "screen_name": "acct1", "name": "Acct 1"},
+                        }
+                    ]
+                }
+            )
+        return NotFoundResponse()
+
+    monkeypatch.setattr("packages.x_capture.client.requests.get", fake_get)
+
+    cache = XUserIdCache()
+    cache.remember("acct1", "101")
+    circuit = FxTwitterPrimaryCircuit(failure_threshold=3, cooldown_seconds=300.0, monotonic=lambda: now["t"])
+    client = FXTwitterClient(
+        timeline_retries=0,
+        timeline_retry_delay_seconds=0.0,
+        user_id_cache=cache,
+        user_lookup=FakeLookup(),  # type: ignore[arg-type]
+        timeline_mode="auto",
+        primary_circuit=circuit,
+    )
+
+    # First 3 calls hit primary -> 404 -> fallback to id:101
+    for _ in range(3):
+        calls.clear()
+        candidates, attempt = client.fetch_timeline("acct1")
+        assert attempt.status == "success"
+        assert [c.tweet_id for c in candidates] == ["9001"]
+        assert calls == [
+            "https://api.fxtwitter.com/2/profile/acct1/statuses",
+            "https://api.fxtwitter.com/2/profile/id:101/statuses",
+        ]
+
+    # 4th call goes directly to bypass with 1 HTTP request
+    calls.clear()
+    candidates4, attempt4 = client.fetch_timeline("acct1")
+    assert attempt4.status == "success"
+    assert [c.tweet_id for c in candidates4] == ["9001"]
+    assert calls == ["https://api.fxtwitter.com/2/profile/id:101/statuses"]
+
+    # After cooldown, failed probe still succeeds via fallback and re-opens circuit
+    now["t"] += 300.0
+    calls.clear()
+    candidates5, attempt5 = client.fetch_timeline("acct1")
+    assert attempt5.status == "success"
+    assert calls == [
+        "https://api.fxtwitter.com/2/profile/acct1/statuses",
+        "https://api.fxtwitter.com/2/profile/id:101/statuses",
+    ]
+    assert circuit.is_open()
+
+    # Next call during re-opened cooldown uses 1 HTTP request again
+    calls.clear()
+    client.fetch_timeline("acct1")
+    assert calls == ["https://api.fxtwitter.com/2/profile/id:101/statuses"]
+
+    # After cooldown again, successful probe closes circuit and resumes primary
+    now["t"] += 300.0
+    primary_state["ok"] = True
+    calls.clear()
+    candidates6, attempt6 = client.fetch_timeline("acct1")
+    assert attempt6.status == "success"
+    assert [c.tweet_id for c in candidates6] == ["9002"]
+    assert calls == ["https://api.fxtwitter.com/2/profile/acct1/statuses"]
+    assert not circuit.is_open()
+
+
+def test_fetch_timeline_id_with_replies_mode_retries_500_skips_429_and_refreshes_stale_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class FakeLookup:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.next_result = XUserLookupResult(status="found", user_id="202")
+
+        def lookup(self, screen_name: str) -> XUserLookupResult:
+            self.calls.append(screen_name)
+            return self.next_result
+
+        def close(self) -> None:
+            return None
+
+    class HttpErrorResponse:
+        def __init__(self, code: int) -> None:
+            self.status_code = code
+
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError(f"{self.status_code} Error", response=self)
+
+    class OkResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "results": [
+                    {
+                        "id": "777",
+                        "text": "Fresh post",
+                        "created_at": "Thu Nov 26 08:21:22 +0000 2026",
+                        "author": {"id": "202", "screen_name": "acct2", "name": "Acct 2"},
+                    }
+                ]
+            }
+
+    mode = {"case": "retry_500"}
+
+    def fake_get(url: str, **kwargs):
+        calls.append(url)
+        if mode["case"] == "retry_500":
+            return HttpErrorResponse(500) if len(calls) == 1 else OkResponse()
+        if mode["case"] == "rate_limit":
+            return HttpErrorResponse(429)
+        if mode["case"] == "stale_404_recheck":
+            return HttpErrorResponse(404) if "id:101" in url else OkResponse()
+        return HttpErrorResponse(404)
+
+    monkeypatch.setattr("packages.x_capture.client.requests.get", fake_get)
+
+    cache = XUserIdCache()
+    cache.remember("acct2", "202")
+    lookup = FakeLookup()
+    client = FXTwitterClient(
+        timeline_retries=1,
+        timeline_retry_delay_seconds=0.0,
+        user_id_cache=cache,
+        user_lookup=lookup,  # type: ignore[arg-type]
+        timeline_mode="id_with_replies",
+    )
+
+    # 1. Transient 500 on bypass path retries and succeeds
+    candidates, attempt = client.fetch_timeline("acct2")
+    assert attempt.status == "success"
+    assert [c.tweet_id for c in candidates] == ["777"]
+    assert calls == [
+        "https://api.fxtwitter.com/2/profile/id:202/statuses",
+        "https://api.fxtwitter.com/2/profile/id:202/statuses",
+    ]
+
+    # 2. 429 on bypass path does NOT retry
+    calls.clear()
+    mode["case"] = "rate_limit"
+    candidates429, attempt429 = client.fetch_timeline("acct2")
+    assert candidates429 == []
+    assert attempt429.status == "fetch_failed"
+    assert "429" in (attempt429.error or "")
+    assert len(calls) == 1
+
+    # 3. Stale cached ID (101) -> 404 -> re-lookup finds 202 -> succeeds and updates cache
+    calls.clear()
+    cache.remember("acct2", "101")
+    mode["case"] = "stale_404_recheck"
+    candidates_re, attempt_re = client.fetch_timeline("acct2", retries=0)
+    assert attempt_re.status == "success"
+    assert [c.tweet_id for c in candidates_re] == ["777"]
+    assert cache.get("acct2") == "202"
+    assert calls == [
+        "https://api.fxtwitter.com/2/profile/id:101/statuses",
+        "https://api.fxtwitter.com/2/profile/id:202/statuses",
+    ]
+
+    # 4. Genuine 404 -> re-lookup says not_found -> forgets cache
+    calls.clear()
+    mode["case"] = "dead_404"
+    lookup.next_result = XUserLookupResult(status="not_found", reason="Suspended")
+    candidates_dead, attempt_dead = client.fetch_timeline("acct2", retries=0)
+    assert candidates_dead == []
+    assert attempt_dead.status == "fetch_failed"
+    assert "Suspended" in (attempt_dead.error or "")
+    assert cache.get("acct2") is None
+
+
+def test_fetch_profile_falls_back_to_userid_and_uses_id_directly_when_circuit_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    now = {"t": 100.0}
+
+    class FakeLookup:
+        def lookup(self, screen_name: str) -> XUserLookupResult:
+            return XUserLookupResult(status="found", user_id="303")
+
+        def close(self) -> None:
+            return None
+
+    class NotFoundResponse:
+        status_code = 404
+
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("404 Not Found", response=self)
+
+    class OkResponse:
+        def __init__(self, screen_name: str, uid: str) -> None:
+            self.status_code = 200
+            self._screen_name = screen_name
+            self._uid = uid
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"user": {"id": self._uid, "screen_name": self._screen_name, "description": "bio"}}
+
+    def fake_get(url: str, **kwargs):
+        calls.append(url)
+        if "/2/profile/id:303" in url:
+            return OkResponse("acct3", "303")
+        if "/2/profile/id:404" in url:
+            return OkResponse("acct4", "404")
+        return NotFoundResponse()
+
+    monkeypatch.setattr("packages.x_capture.client.requests.get", fake_get)
+
+    cache = XUserIdCache()
+    cache.remember("acct4", "404")
+    circuit = FxTwitterPrimaryCircuit(failure_threshold=1, cooldown_seconds=300.0, monotonic=lambda: now["t"])
+    client = FXTwitterClient(
+        user_id_cache=cache,
+        user_lookup=FakeLookup(),  # type: ignore[arg-type]
+        primary_circuit=circuit,
+    )
+
+    # Primary profile returns 404 -> falls back to id:303 and learns cache
+    user3 = client.fetch_profile("acct3")
+    assert user3["id"] == "303"
+    assert cache.get("acct3") == "303"
+    assert calls == [
+        "https://api.fxtwitter.com/2/profile/acct3",
+        "https://api.fxtwitter.com/2/profile/id:303",
+    ]
+
+    # When circuit is open, fetch_profile hits id:404 directly
+    calls.clear()
+    circuit.record_primary_failure(was_probe=False, fallback_succeeded=True)
+    user4 = client.fetch_profile("acct4")
+    assert user4["id"] == "404"
+    assert calls == ["https://api.fxtwitter.com/2/profile/id:404"]

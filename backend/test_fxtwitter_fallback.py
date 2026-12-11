@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from packages.common.fxtwitter_fallback import (
+    FxTwitterPrimaryCircuit,
     XAnonymousUserLookup,
     XUserIdCache,
     XUserLookupResult,
@@ -99,3 +100,50 @@ def test_filter_with_replies_results_keeps_originals_self_threads_and_optional_r
 
     with_reposts = filter_with_replies_results(raw, screen_name="alice", include_reposts=True)
     assert [item["id"] for item in with_reposts] == ["1", "2", "5"]
+
+
+def test_primary_circuit_transitions_with_single_probe_and_aborted_release() -> None:
+    now = {"t": 100.0}
+    circuit = FxTwitterPrimaryCircuit(
+        failure_threshold=3,
+        cooldown_seconds=300.0,
+        monotonic=lambda: now["t"],
+    )
+
+    assert circuit.acquire_mode() == "primary"
+    assert not circuit.is_open()
+
+    # Failures below threshold or without fallback success do not open the circuit
+    assert circuit.record_primary_failure(was_probe=False, fallback_succeeded=True) is False
+    assert circuit.record_primary_failure(was_probe=False, fallback_succeeded=False) is False
+    assert circuit.acquire_mode() == "primary"
+
+    # 3rd failure with fallback_succeeded=True opens the circuit
+    assert circuit.record_primary_failure(was_probe=False, fallback_succeeded=True) is True
+    assert circuit.is_open()
+    assert circuit.acquire_mode() == "bypass"
+
+    # Subsequent concurrent call after already open does not report newly opened
+    assert circuit.record_primary_failure(was_probe=False, fallback_succeeded=True) is False
+
+    # After cooldown expires, exactly one caller gets "probe", others get "bypass"
+    now["t"] += 300.0
+    assert not circuit.is_open()
+    assert circuit.acquire_mode() == "probe"
+    assert circuit.acquire_mode() == "bypass"
+
+    # If probe aborts (e.g. 429 or unexpected exception), probe lock releases cleanly
+    circuit.release_probe_if_aborted(was_probe=True)
+    assert circuit.acquire_mode() == "probe"
+    assert circuit.acquire_mode() == "bypass"
+
+    # Failed probe re-opens for another cooldown window
+    assert circuit.record_primary_failure(was_probe=True, fallback_succeeded=True) is True
+    assert circuit.acquire_mode() == "bypass"
+
+    # Successful probe closes the circuit back to primary
+    now["t"] += 300.0
+    assert circuit.acquire_mode() == "probe"
+    assert circuit.record_primary_success(was_probe=True) is True
+    assert not circuit.is_open()
+    assert circuit.acquire_mode() == "primary"

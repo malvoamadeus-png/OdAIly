@@ -8,16 +8,19 @@ import urllib.parse
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import requests
 from requests.adapters import HTTPAdapter
 
 from packages.common.fxtwitter_fallback import (
+    FXTWITTER_BASE_URL,
     RETRYABLE_FXTWITTER_HTTP_STATUSES,
+    FxTwitterPrimaryCircuit,
     XAnonymousUserLookup,
     XUserIdCache,
     extract_http_status,
+    filter_with_replies_results,
     recover_fxtwitter_timeline,
 )
 from .models import CaptureRecord, TimelineAttempt, TweetCandidate
@@ -330,7 +333,14 @@ class FXTwitterClient:
         user_id_cache: XUserIdCache | None = None,
         user_id_cache_path: Path | str | None = None,
         user_lookup: XAnonymousUserLookup | None = None,
+        timeline_mode: Literal["auto", "primary", "id_with_replies"] = "auto",
+        primary_circuit_failure_threshold: int = 3,
+        primary_circuit_cooldown_seconds: float = 300.0,
+        primary_circuit: FxTwitterPrimaryCircuit | None = None,
     ) -> None:
+        normalized_mode = str(timeline_mode or "auto").strip().lower()
+        if normalized_mode not in {"auto", "primary", "id_with_replies"}:
+            raise ValueError(f"Unsupported FXTwitter timeline_mode: {timeline_mode!r}")
         self.timeout_seconds = float(timeout_seconds)
         self.connect_timeout_seconds = max(0.5, float(connect_timeout_seconds))
         self.timeline_timeout_seconds = max(1.0, float(timeline_timeout_seconds))
@@ -339,12 +349,17 @@ class FXTwitterClient:
         self.user_agent = user_agent
         self.token_symbol_resolver = token_symbol_resolver
         self.before_request = before_request
+        self.timeline_mode: Literal["auto", "primary", "id_with_replies"] = normalized_mode  # type: ignore[assignment]
         self.user_id_cache = user_id_cache or XUserIdCache(
             cache_path=Path(user_id_cache_path) if user_id_cache_path is not None else None
         )
         self._owns_user_lookup = user_lookup is None
         self.user_lookup = user_lookup or XAnonymousUserLookup(
             timeout_seconds=min(self.timeline_timeout_seconds, 5.0),
+        )
+        self._primary_circuit = primary_circuit or FxTwitterPrimaryCircuit(
+            failure_threshold=primary_circuit_failure_threshold,
+            cooldown_seconds=primary_circuit_cooldown_seconds,
         )
         self._token_symbol_cache: dict[tuple[tuple[str, ...], str], str | None] = {}
         self._token_symbol_cache_lock = threading.Lock()
@@ -428,6 +443,82 @@ class FXTwitterClient:
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
 
+    def _fetch_timeline_via_id_with_replies(
+        self,
+        normalized: str,
+        *,
+        count: int,
+        max_retries: int,
+        before_request: Callable[[], None] | None,
+    ) -> tuple[list[dict[str, Any]] | None, str, str | None, bool]:
+        primary_url = f"{FXTWITTER_BASE_URL}/2/profile/{normalized}/statuses"
+        user_id = self.user_id_cache.get(normalized)
+        from_cache = user_id is not None
+        if user_id is None:
+            lookup = self.user_lookup.lookup(normalized)
+            if lookup.status == "found" and lookup.user_id:
+                user_id = lookup.user_id
+                self.user_id_cache.remember(normalized, user_id)
+            elif lookup.status == "not_found":
+                self.user_id_cache.forget(normalized)
+                return None, primary_url, f"X account not found ({lookup.reason or 'user_missing'})", True
+            else:
+                return None, primary_url, None, False
+
+        reverified = not from_cache
+        attempt = 0
+        while True:
+            bypass_url = f"{FXTWITTER_BASE_URL}/2/profile/id:{user_id}/statuses"
+            try:
+                payload = self._get_json(
+                    bypass_url,
+                    params={"count": max(1, min(count, 100)), "with_replies": 1},
+                    timeout_seconds=self.timeline_timeout_seconds,
+                    before_request=before_request,
+                )
+                payload_code = payload.get("code")
+                raw_results = payload.get("results")
+                if isinstance(raw_results, list) and not (
+                    isinstance(payload_code, int)
+                    and payload_code in RETRYABLE_FXTWITTER_HTTP_STATUSES
+                    and not raw_results
+                ):
+                    self.user_id_cache.learn_from_fxtwitter_results(normalized, raw_results)
+                    filtered = filter_with_replies_results(
+                        raw_results,
+                        screen_name=normalized,
+                        include_reposts=False,
+                    )
+                    return filtered, bypass_url, None, True
+                exc: Exception = RuntimeError(
+                    f"FXTwitter bypass returned invalid timeline response (code={payload_code!r})"
+                )
+                status: int | None = payload_code if isinstance(payload_code, int) else None
+            except Exception as err:
+                exc = err
+                status = extract_http_status(err)
+
+            if status == 429:
+                return None, bypass_url, str(exc), True
+
+            if status == 404 and not reverified:
+                reverified = True
+                lookup = self.user_lookup.lookup(normalized)
+                if lookup.status == "found" and lookup.user_id and lookup.user_id != user_id:
+                    user_id = lookup.user_id
+                    self.user_id_cache.remember(normalized, user_id)
+                    continue
+                if lookup.status == "not_found":
+                    self.user_id_cache.forget(normalized)
+                    return None, bypass_url, f"X account not found ({lookup.reason or 'user_missing'})", True
+
+            should_retry = status in RETRYABLE_FXTWITTER_HTTP_STATUSES or _should_retry_timeline_error(exc)
+            if attempt >= max_retries or not should_retry:
+                return None, bypass_url, str(exc), True
+            if self.timeline_retry_delay_seconds > 0:
+                time.sleep(self.timeline_retry_delay_seconds * (attempt + 1))
+            attempt += 1
+
     def fetch_timeline(
         self,
         username: str,
@@ -437,67 +528,115 @@ class FXTwitterClient:
         before_request: Callable[[], None] | None = None,
     ) -> tuple[list[TweetCandidate], TimelineAttempt]:
         normalized = normalize_username(username)
-        url = f"https://api.fxtwitter.com/2/profile/{normalized}/statuses"
+        url = f"{FXTWITTER_BASE_URL}/2/profile/{normalized}/statuses"
         max_retries = self.timeline_retries if retries is None else max(0, int(retries))
-        payload: dict[str, Any] | None = None
-        last_error: Exception | None = None
-        primary_status: int | None = None
-        for attempt in range(max_retries + 1):
-            try:
-                payload = self._get_json(
-                    url,
-                    params={"count": max(1, min(count, 100))},
-                    timeout_seconds=self.timeline_timeout_seconds,
-                    before_request=before_request,
-                )
-                break
-            except Exception as exc:
-                last_error = exc
-                primary_status = extract_http_status(exc)
-                if attempt >= max_retries or not _should_retry_timeline_error(exc):
-                    break
-                if self.timeline_retry_delay_seconds > 0:
-                    time.sleep(self.timeline_retry_delay_seconds * (attempt + 1))
-
-        attempt_url = url
         results: Any = None
-        if payload is not None:
-            payload_code = payload.get("code")
-            results = payload.get("results")
-            if isinstance(payload_code, int) and payload_code in RETRYABLE_FXTWITTER_HTTP_STATUSES and not results:
-                last_error = RuntimeError(f"FXTwitter returned code {payload_code}")
-                primary_status = payload_code
-                payload = None
+        attempt_url = url
+        bypass_handled = False
+        use_circuit = self.timeline_mode == "auto"
+        route: Literal["primary", "probe", "bypass"] = "primary"
 
-        if payload is None:
-            if last_error is not None and primary_status in RETRYABLE_FXTWITTER_HTTP_STATUSES:
-                fallback = recover_fxtwitter_timeline(
-                    screen_name=normalized,
-                    count=count,
-                    primary_url=url,
-                    primary_error=last_error,
-                    primary_status=primary_status,
-                    fetch_url=lambda fb_url, fb_params: self._get_json(
-                        fb_url,
-                        params=fb_params,
-                        timeout_seconds=self.timeline_timeout_seconds,
-                    ),
-                    user_id_cache=self.user_id_cache,
-                    resolve_user=self.user_lookup.lookup,
-                    include_reposts=False,
-                    before_fallback_request=before_request,
-                )
-                if not fallback.ok:
-                    return [], TimelineAttempt(
-                        "fxtwitter",
-                        "fetch_failed",
-                        fallback.url,
-                        fallback.error_message or str(last_error),
-                    )
-                results = fallback.results
-                attempt_url = fallback.url
-            else:
-                return [], TimelineAttempt("fxtwitter", "fetch_failed", url, str(last_error or "fetch failed"))
+        if self.timeline_mode == "id_with_replies":
+            route = "bypass"
+        elif use_circuit:
+            route = self._primary_circuit.acquire_mode()
+
+        if route == "bypass":
+            filtered, attempt_url, bypass_error, terminal = self._fetch_timeline_via_id_with_replies(
+                normalized,
+                count=count,
+                max_retries=max_retries,
+                before_request=before_request,
+            )
+            if terminal:
+                if filtered is None:
+                    return [], TimelineAttempt("fxtwitter", "fetch_failed", attempt_url, bypass_error or "fetch failed")
+                results = filtered
+                bypass_handled = True
+
+        if not bypass_handled:
+            was_probe = use_circuit and route == "probe"
+            effective_retries = 0 if was_probe else max_retries
+            probe_resolved = False
+            payload: dict[str, Any] | None = None
+            last_error: Exception | None = None
+            primary_status: int | None = None
+            try:
+                for attempt in range(effective_retries + 1):
+                    try:
+                        payload = self._get_json(
+                            url,
+                            params={"count": max(1, min(count, 100))},
+                            timeout_seconds=self.timeline_timeout_seconds,
+                            before_request=before_request,
+                        )
+                        break
+                    except Exception as exc:
+                        last_error = exc
+                        primary_status = extract_http_status(exc)
+                        if attempt >= effective_retries or not _should_retry_timeline_error(exc):
+                            break
+                        if self.timeline_retry_delay_seconds > 0:
+                            time.sleep(self.timeline_retry_delay_seconds * (attempt + 1))
+
+                if payload is not None:
+                    payload_code = payload.get("code")
+                    results = payload.get("results")
+                    if isinstance(payload_code, int) and payload_code in RETRYABLE_FXTWITTER_HTTP_STATUSES and not results:
+                        last_error = RuntimeError(f"FXTwitter returned code {payload_code}")
+                        primary_status = payload_code
+                        payload = None
+
+                if payload is not None:
+                    if use_circuit:
+                        probe_resolved = True
+                        was_open = self._primary_circuit.record_primary_success(was_probe=was_probe)
+                        if was_open:
+                            print("[odaily] fxtwitter primary circuit closed; resuming primary timeline endpoint")
+                else:
+                    if last_error is not None and primary_status in RETRYABLE_FXTWITTER_HTTP_STATUSES:
+                        fallback = recover_fxtwitter_timeline(
+                            screen_name=normalized,
+                            count=count,
+                            primary_url=url,
+                            primary_error=last_error,
+                            primary_status=primary_status,
+                            fetch_url=lambda fb_url, fb_params: self._get_json(
+                                fb_url,
+                                params=fb_params,
+                                timeout_seconds=self.timeline_timeout_seconds,
+                            ),
+                            user_id_cache=self.user_id_cache,
+                            resolve_user=self.user_lookup.lookup,
+                            include_reposts=False,
+                            before_fallback_request=before_request,
+                        )
+                        if use_circuit:
+                            probe_resolved = True
+                            opened = self._primary_circuit.record_primary_failure(
+                                was_probe=was_probe,
+                                fallback_succeeded=fallback.ok,
+                            )
+                            if opened and not was_probe:
+                                print(
+                                    "[odaily] fxtwitter primary circuit opened "
+                                    f"cooldown={int(self._primary_circuit.cooldown_seconds)}s; "
+                                    "routing directly to id+with_replies"
+                                )
+                        if not fallback.ok:
+                            return [], TimelineAttempt(
+                                "fxtwitter",
+                                "fetch_failed",
+                                fallback.url,
+                                fallback.error_message or str(last_error),
+                            )
+                        results = fallback.results
+                        attempt_url = fallback.url
+                    else:
+                        return [], TimelineAttempt("fxtwitter", "fetch_failed", url, str(last_error or "fetch failed"))
+            finally:
+                if was_probe and not probe_resolved:
+                    self._primary_circuit.release_probe_if_aborted(was_probe=True)
 
         if not isinstance(results, list):
             return [], TimelineAttempt("fxtwitter", "parse_empty", attempt_url, "empty response")
@@ -518,9 +657,19 @@ class FXTwitterClient:
 
     def fetch_detail(self, username: str, tweet_id: str) -> dict[str, Any]:
         normalized = normalize_username(username)
-        payload = self._get_json(f"https://api.fxtwitter.com/{normalized}/status/{tweet_id}")
+        payload = self._get_json(f"{FXTWITTER_BASE_URL}/{normalized}/status/{tweet_id}")
         tweet = payload.get("tweet")
         return tweet if isinstance(tweet, dict) else {}
+
+    def _resolve_user_id_for_profile(self, normalized: str) -> str | None:
+        user_id = self.user_id_cache.get(normalized)
+        if user_id is not None:
+            return user_id
+        lookup = self.user_lookup.lookup(normalized)
+        if lookup.status == "found" and lookup.user_id:
+            self.user_id_cache.remember(normalized, lookup.user_id)
+            return lookup.user_id
+        return None
 
     def fetch_profile(self, username: str) -> dict[str, Any]:
         normalized = normalize_username(username)
@@ -530,10 +679,34 @@ class FXTwitterClient:
             if cached is not None:
                 return dict(cached)
 
-        payload = self._get_json(
-            f"https://api.fxtwitter.com/2/profile/{normalized}",
-            timeout_seconds=min(self.timeout_seconds, 5.0),
+        profile_timeout = min(self.timeout_seconds, 5.0)
+        prefer_id = self.timeline_mode == "id_with_replies" or (
+            self.timeline_mode == "auto" and self._primary_circuit.is_open()
         )
+        payload: dict[str, Any]
+        if prefer_id and (user_id := self._resolve_user_id_for_profile(normalized)):
+            payload = self._get_json(
+                f"{FXTWITTER_BASE_URL}/2/profile/id:{user_id}",
+                timeout_seconds=profile_timeout,
+            )
+        else:
+            try:
+                payload = self._get_json(
+                    f"{FXTWITTER_BASE_URL}/2/profile/{normalized}",
+                    timeout_seconds=profile_timeout,
+                )
+            except Exception as exc:
+                status = extract_http_status(exc)
+                if status in RETRYABLE_FXTWITTER_HTTP_STATUSES and (
+                    user_id := self._resolve_user_id_for_profile(normalized)
+                ):
+                    payload = self._get_json(
+                        f"{FXTWITTER_BASE_URL}/2/profile/id:{user_id}",
+                        timeout_seconds=profile_timeout,
+                    )
+                else:
+                    raise
+
         user = payload.get("user")
         if not isinstance(user, dict):
             return {}
