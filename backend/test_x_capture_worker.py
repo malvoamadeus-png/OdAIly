@@ -288,3 +288,52 @@ def test_sqlite_repository_batches_attempts_and_caches_noop_sampling(tmp_path) -
     assert refreshed is not None
     assert refreshed.last_polled_at is not None
     assert refreshed.last_polled_at >= t0 + timedelta(seconds=20)
+
+
+def test_worker_skips_onchainlens_link_supplement_replies_before_detail_fetch() -> None:
+    repo = _CountingRepo()
+    acct = repo.create_account(username_or_url="OnchainLens")
+    repo.mark_account_seeded(acct, ["100"])
+
+    def handle_timeline(username: str, _count: int):
+        return [
+            _tweet_candidate(
+                username,
+                "102",
+                "Address: https://hyperdash.com/address/0xf08193e61aedd3139bcb0c95c773e3c65de9e39e",
+            ),
+            _tweet_candidate(
+                username,
+                "103",
+                "https://etherscan.io/token/0x111\nhttps://bscscan.com/token/0x222\npowered by @rainbetcom",
+            ),
+            _tweet_candidate(
+                username,
+                "101",
+                "THIS WHALE IS NOW DOWN $14.2M ON HYPERLIQUID\nThe whale closed a $32.97M BTC long.",
+            ),
+        ], TimelineAttempt("fxtwitter", "success", "https://api.fxtwitter.com/OnchainLens", None, 3)
+
+    submitted_jobs: list[dict] = []
+
+    class _Pipeline:
+        def submit_job(self, **kwargs):
+            submitted_jobs.append(kwargs)
+
+    client = _StubClient(handle_timeline)
+    worker = XCaptureWorker(
+        repository=repo,
+        client=client,  # type: ignore[arg-type]
+        pipeline_client=_Pipeline(),  # type: ignore[arg-type]
+        min_request_interval_seconds=0.0,
+    )
+
+    stats = worker.run_once()
+    assert len(stats) == 1
+    run = stats[0]
+    assert run.saved_count == 1
+    assert run.metadata["ignored_link_only_count"] == 2
+    assert run.metadata["ignored_link_only_tweet_ids"] == ["102", "103"]
+    assert client.detail_calls == [("OnchainLens", "101")]
+    assert [job["source_item_id"] for job in submitted_jobs] == ["101"]
+    assert repo.unseen_tweet_ids(["101", "102", "103"]) == set()

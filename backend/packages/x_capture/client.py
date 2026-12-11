@@ -174,6 +174,21 @@ QUOTE_KEYS = ("quote", "quoted_tweet", "quote_tweet", "quoted_status")
 QUOTE_ID_KEYS = ("quote_id", "quoted_tweet_id", "quoted_status_id")
 LINK_ONLY_URL_PATTERN = re.compile(r"(?:https?://|www\.)[^\s<>()]+", re.IGNORECASE)
 LINK_ONLY_TRAILING_PUNCTUATION = " \t\r\n.,;:!?，。；：！？、()[]{}<>【】（）［］｛｝\"'“”‘’"
+_LINK_LABEL_STRIP_CHARS = f"{LINK_ONLY_TRAILING_PUNCTUATION}↓⬇👇🔗\ufe0f"
+_LINK_LABEL_FOOTER_PATTERN = re.compile(r"^powered\s+by\s+@[A-Za-z0-9_]+$", re.IGNORECASE)
+_LINK_LABEL_MODIFIER = (
+    r"(?:\d+|old|new|buying|selling|main|multisig|deposit|withdrawal|hot|cold|whale|"
+    r"team|dev|hacker|exploiter|tornado|early|miner|dashboard|chart|token|contract|sec)"
+)
+_LINK_LABEL_NOUN = (
+    r"(?:address(?:es)?|wallet(?:s)?|entity|entities|contract(?:s)?|ca|"
+    r"tx|txid|transaction(?:s)?|receiver|explorer|dashboard|filing|source(?:s)?|link(?:s)?)"
+)
+_LINK_LABEL_PREFIX_PATTERN = re.compile(
+    rf"^(?:(?:{_LINK_LABEL_MODIFIER}\s+){{0,3}}{_LINK_LABEL_NOUN}|"
+    r"track(?:\s+(?:this\s+)?(?:whale|address|wallet|entity|it))?(?:\s+(?:at|here))?)$",
+    re.IGNORECASE,
+)
 
 
 def has_context_reference(payload: dict[str, Any]) -> bool:
@@ -288,15 +303,24 @@ def candidate_from_fxtwitter(payload: dict[str, Any]) -> TweetCandidate | None:
 
 
 def is_link_only_candidate(candidate: TweetCandidate) -> bool:
+    """Return True when a post only carries external links and short link-label prefixes without news facts."""
     if candidate.media_urls or _find_articles(candidate.raw_payload):
         return False
 
-    matches = list(LINK_ONLY_URL_PATTERN.finditer(candidate.text))
-    if len(matches) != 1:
+    if not LINK_ONLY_URL_PATTERN.search(candidate.text):
         return False
 
-    remaining_text = LINK_ONLY_URL_PATTERN.sub("", candidate.text).strip(LINK_ONLY_TRAILING_PUNCTUATION)
-    return not remaining_text
+    for raw_line in candidate.text.splitlines():
+        line = raw_line.strip(_LINK_LABEL_STRIP_CHARS)
+        if not line or _LINK_LABEL_FOOTER_PATTERN.fullmatch(line):
+            continue
+        remaining = LINK_ONLY_URL_PATTERN.sub("", line).strip(_LINK_LABEL_STRIP_CHARS)
+        if not remaining:
+            continue
+        if not _LINK_LABEL_PREFIX_PATTERN.fullmatch(remaining):
+            return False
+
+    return True
 
 
 _ORIGINAL_REQUESTS_GET = requests.get

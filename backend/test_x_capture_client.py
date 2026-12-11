@@ -6,7 +6,7 @@ import pytest
 import requests
 
 from packages.common.fxtwitter_fallback import FxTwitterPrimaryCircuit, XUserIdCache, XUserLookupResult
-from packages.x_capture.client import FXTwitterClient
+from packages.x_capture.client import FXTwitterClient, is_link_only_candidate
 from packages.x_capture.models import TweetCandidate, XCaptureAccount
 from packages.x_capture.sqlite_repository import SQLiteXCaptureRepository
 from packages.x_capture.worker import XCaptureWorker
@@ -970,3 +970,64 @@ def test_fetch_profile_falls_back_to_userid_and_uses_id_directly_when_circuit_op
     user4 = client.fetch_profile("acct4")
     assert user4["id"] == "404"
     assert calls == ["https://api.fxtwitter.com/2/profile/id:404"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://t.co/jWoyfkkQT7",
+        "https://etherscan.io/token/0x8d0d000ee44948fc98c9b98a4fa4921476f08b0d\nhttps://bscscan.com/token/0x8d0D000Ee44948FC98c9B98A4FA4921476f08B0d",
+        "https://etherscan.io/token/0x8d0d000ee44948fc98c9b98a4fa4921476f08b0d\nhttps://bscscan.com/token/0x8d0D000Ee44948FC98c9B98A4FA4921476f08B0d\npowered by @rainbetcom",
+        "Address: https://hyperdash.com/address/0xf08193e61aedd3139bcb0c95c773e3c65de9e39e",
+        "Addresses:\nhttps://blockstream.info/address/3HX6egtUnvcNk7UMbtHmUxMT2CJUNoucVU\nhttps://blockstream.info/address/35Uf66xQuAyha4HwACSLEWrjfANiQGvQub",
+        "Entity: https://arkm.com/explorer/entity/vaneck",
+        "Track: https://bitcoin.gob.sv/wallet/ONBTC",
+        "Track this whale at: https://hyperdash.com/address/0x0ddf9bae2af4b874b96d287a5ad42eb47138a902",
+        "Old Address: https://etherscan.io/address/0xFc0d081f330321143AEb5e4ab1729e195eB1e097\nNew Address: https://etherscan.io/address/0xeb32753b757e9CBf6c0eFA892DC2Ec37A85bFae2",
+        "Buying address: https://etherscan.io/address/0xa6A18f6176C8158D7A7fC4f6B55b8e5df7F56b6d\nMain wallet: https://etherscan.io/address/0x3ce792BF89612a1B0D85E0e74B90C9c7B61a7dFe",
+        "Tornado receiver: https://etherscan.io/address/0xA0100A62b8D3C247e263e9EF8472f1F4F8f9117C\nMultisig address: https://etherscan.io/address/0xA5f483E70564B49dC44927767578f45653d8dbfd",
+        "27 early miner Addresses: https://pastebin.com/mxKGVNWJ",
+        "SEC Filing: https://www.sec.gov/Archives/edgar/data/1326380/000132638026000075/gme-20261031.htm",
+        "Link: https://app.pendle.finance/trade/markets",
+        "Source: https://example.com/report",
+        "Contract: https://etherscan.io/token/0x123",
+        "CA: https://solscan.io/token/So11111111111111111111111111111111111111112",
+    ],
+)
+def test_is_link_only_candidate_filters_pure_and_labeled_link_supplements(text: str) -> None:
+    assert is_link_only_candidate(_candidate(text)) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "powered by @rainbetcom",
+        "Forward Industries unstaked and OTC sold 636K $SOL worth $36.65M on FalconX\nAddress: Gft3xmznZdiMeSDz9m6MpBZCs4Gghk6Vj5pm4HgcsuKb\npowered by @rainbetcom",
+        "WHALES ARE ACCUMULATING BTC DURING DIP\nA whale bought 79.83 $BTC (~$4.74M) from BitGo\nAddress: https://blockstream.info/address/bc1qcaur07y5c2hdqh7aqwl8ywmke8yhgmhjnzudwvf7we7h26ay8l0sd62cl7\npowered by @rainbetcom",
+        "BlackRock saw net outflows of 11,179 $BTC ($522M) and 42,341 $ETH ($62M).\nhttps://arkm.com/explorer/entity/blackrock",
+        "DEX volume on #TRON surged 79.24% to $786.63M last week.\nhttps://defillama.com/chain/tron?dexsVolume=true",
+        "Paid partnership w/ $DFDV. Not investment advice.\nDisclosures: https://bitcointreasuries.net/disclosures#dfdv",
+        "Whale buys ETH wallet: https://etherscan.io/address/0x123",
+    ],
+)
+def test_is_link_only_candidate_keeps_substantive_posts(text: str) -> None:
+    assert is_link_only_candidate(_candidate(text)) is False
+
+
+def test_is_link_only_candidate_keeps_posts_with_media_or_article() -> None:
+    with_media = TweetCandidate(
+        tweet_id="1",
+        author_username="OnchainLens",
+        author_display_name="Onchain Lens",
+        text="Address: https://hyperdash.com/address/0x123",
+        media_urls=["https://pbs.twimg.com/media/sample.jpg"],
+    )
+    with_article = TweetCandidate(
+        tweet_id="2",
+        author_username="OnchainLens",
+        author_display_name="Onchain Lens",
+        text="Address: https://hyperdash.com/address/0x123",
+        raw_payload={"article": _article()},
+    )
+    assert is_link_only_candidate(with_media) is False
+    assert is_link_only_candidate(with_article) is False
