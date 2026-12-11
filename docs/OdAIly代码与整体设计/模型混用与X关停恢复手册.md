@@ -51,7 +51,6 @@
 | **OAuth 刚需与终稿写手** | | | | |
 | `odaily-fact-auditor`（事实核查） | `:8317` 直连 `gpt-6-luna`（Responses `web_search`） | `high` | 无（DeepSeek 无对应 `web_search`） | `FACT_AUDITOR_MODEL` / `FACT_AUDITOR_OPENAI_BASE_URL` / `FACT_AUDITOR_OPENAI_API_KEY` |
 | `local-pipeline` 写稿 `write` | `:4000` `odaily-gpt-writer` (`gpt-6-luna`) | `medium`（Hyperliquid `high`） | `odaily-deepseek-auditor` (`max`) | `X_PROCESS_WRITER_MODEL` / `X_PROCESS_WRITER_FALLBACK_MODEL` / `X_PROCESS_WRITER_FALLBACK_REASONING_EFFORT` |
-| `local-pipeline` 发布判断 `publish` | `:4000` `odaily-gpt-writer` (`gpt-6-luna`) | `medium` | `odaily-deepseek-auditor` (`max`) | `X_PROCESS_PUBLISHER_MODEL` / `X_PROCESS_PUBLISHER_FALLBACK_MODEL` / `X_PROCESS_PUBLISHER_FALLBACK_REASONING_EFFORT` |
 | `odaily-editor-plugin-api` 手动生成 | `:4000` `odaily-gpt-writer`（常速） / `odaily-deepseek-fast`（快速） | `medium` / `low` | `odaily-deepseek-auditor` (`max`) | `X_PROCESS_WRITER_MODEL` / `EDITOR_PLUGIN_QUICK_GENERATE_WRITER_MODEL` / `EDITOR_PLUGIN_WRITER_FALLBACK_MODEL` |
 | `odaily-business-telegram` | `:4000` 继承 `odaily-gpt-writer` | `low` | `odaily-deepseek-auditor` (`max`) | `BUSINESS_NEWS_MODEL` / `BUSINESS_NEWS_FALLBACK_MODEL` / `BUSINESS_NEWS_FALLBACK_REASONING_EFFORT` |
 | `odaily-meme-scanner` 终稿写作 | `:8317` `gpt-6-luna`（叙事调研另走 `:8318` `grok-4.5`） | `none` | `:4000` `odaily-deepseek-auditor` (`max`) | `MEME_FAST_WRITER_MODEL` / `MEME_FAST_WRITER_FALLBACK_*` |
@@ -59,6 +58,7 @@
 | **DeepSeek-Flash 分层筛选与审查** | | | | |
 | `local-pipeline` 价值初判 `judge` | `:4000` `odaily-deepseek-review` (`deepseek-flash`) | `high` | LiteLLM 重试 | `X_PROCESS_JUDGE_MODEL` / `X_PROCESS_JUDGE_REASONING_EFFORT=high` / `X_PROCESS_JUDGE_OMIT_REASONING_EFFORT=false` |
 | `local-pipeline` & 插件 `search_ai_review` | `:4000` `odaily-deepseek-fast` (`deepseek-flash`) | 关思考（`none` -> `thinking: disabled`） | LiteLLM 重试 | `SEARCH_AI_REVIEW_MODEL` / `SEARCH_AI_REVIEW_OPENAI_BASE_URL` / `SEARCH_AI_REVIEW_OMIT_REASONING_EFFORT=false` / `SEARCH_AI_REVIEW_OMIT_RESPONSE_FORMAT=false` |
+| `local-pipeline` 发布判断 `publish` | `:4000` `odaily-deepseek-fast` (`deepseek-flash`) | 关思考（`none` -> `thinking: disabled`） | LiteLLM 重试（避免同条写完紧接打 OAuth） | `X_PROCESS_PUBLISHER_MODEL` / `X_PROCESS_PUBLISHER_REASONING_EFFORT=none` |
 | `local-pipeline` 外媒领域初判 `external_media_alert` | `:4000` `odaily-deepseek-fast` | 关思考（代码传 `none`） | LiteLLM 重试 | `EXTERNAL_MEDIA_ALERT_DOMAIN_JUDGE_MODEL` |
 | `odaily-non-mainstream-media` 混合源分流 | `:4000` `odaily-deepseek-fast` | 关思考（`none`） | LiteLLM 重试 | `NON_MAINSTREAM_CLASSIFIER_MODEL` / `NON_MAINSTREAM_CLASSIFIER_REASONING_EFFORT=none` |
 | `odaily-competitor-monitor` 竞品事件复核 | `:4000` `odaily-deepseek-fast` | `low` | 若失败按规则跳过 AI 复核 | `COMPETITOR_EVENT_REVIEW_MODEL` / `COMPETITOR_EVENT_REVIEW_REASONING_EFFORT=low` |
@@ -96,9 +96,10 @@
 
 无需改动任何 Python 代码或重构网关，只需改 `/opt/OdAIly/.env` 并重启对应服务即可分步迁回：
 
-- **只把查重 / 初判 / 文本审查切回 GPT**：
+- **只把查重 / 初判 / 发布 / 文本审查切回 GPT**：
   - `SEARCH_AI_REVIEW_MODEL=gpt-6-luna`（若继续经 `:4000`，改对应 URL 为 `http://127.0.0.1:4000/v1` + `SEARCH_AI_REVIEW_OMIT_REASONING_EFFORT=true`；`SEARCH_AI_REVIEW_OMIT_RESPONSE_FORMAT=true`）
   - `X_PROCESS_JUDGE_MODEL=odaily-gpt-writer`、`X_PROCESS_JUDGE_OMIT_REASONING_EFFORT=true`
+  - `X_PROCESS_PUBLISHER_MODEL=odaily-gpt-writer`、`X_PROCESS_PUBLISHER_REASONING_EFFORT=medium`
   - `AUDITOR_MODEL=odaily-gpt-auditor`、`AUDITOR_REASONING_EFFORT=medium`
 - **把其余小筛选模块也切回 GPT**：
   - 删除或改为 `odaily-gpt-writer` / `gpt-6-luna`：`EXTERNAL_MEDIA_ALERT_DOMAIN_JUDGE_MODEL`、`COMPETITOR_EVENT_REVIEW_MODEL`、`NON_MAINSTREAM_CLASSIFIER_MODEL`、`STOCK_MARKET_THEME_MODEL`、`HYPERLIQUID_NAMING_MODEL`、`JIN10_SCHEDULED_MODEL`、`AI_REVIEW_MODEL`。
@@ -112,7 +113,6 @@
 
 已配置的 `*_FALLBACK_MODEL=odaily-deepseek-auditor` 会在单次调用失败后自动降级；如需主模型也跳过 OAuth 重试耗时，可在 `/opt/OdAIly/.env` 临时把写稿主模型也切过去：
 - `X_PROCESS_WRITER_MODEL=odaily-deepseek-auditor`、`X_PROCESS_WRITER_REASONING_EFFORT=max`
-- `X_PROCESS_PUBLISHER_MODEL=odaily-deepseek-auditor`、`X_PROCESS_PUBLISHER_REASONING_EFFORT=max`
 - `BUSINESS_NEWS_MODEL=odaily-deepseek-auditor`
 - `MEME_FAST_WRITER_MODEL=odaily-deepseek-auditor`、`MEME_FAST_WRITER_BASE_URL=http://127.0.0.1:4000/v1`、`MEME_FAST_WRITER_API_KEY=<同 LITELLM_MASTER_KEY>`、`MEME_FAST_WRITER_REASONING_EFFORT=max`
 - `odaily-fact-auditor` 强制依赖 OpenAI Responses `web_search`，无法改走 DeepSeek，OAuth 恢复后会按队列自动继续核查。
