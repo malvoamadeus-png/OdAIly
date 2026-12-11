@@ -11,6 +11,7 @@ import hashlib
 import heapq
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -53,7 +54,7 @@ from packages.investment_leads.service import (
 )
 from packages.investment_leads.postgres_repository import InvestmentLeadPostgresRepository
 
-from .capture import AccountRow, ContentItem, fetch_account_identity_snapshot, scan_account
+from .capture import AccountRow, ContentItem, close_capture_helpers, fetch_account_identity_snapshot, flush_user_id_cache, scan_account
 from .event_tracking import EventTracker, EventTrackingAI, EventTrackingTaskDispatcher
 from .topic_aggregator import ModelBriefWriter, TopicCandidateResolver, TopicClaimReviewer, TopicVisibleMergeReviewer, TopicAggregator
 from .yesterday_hot_discussion import YesterdayHotDiscussion
@@ -557,6 +558,7 @@ class HotTopicService:
             self.x_agent_analyzer_error = f"{type(exc).__name__}: {exc}"
 
     def close(self) -> None:
+        close_capture_helpers()
         if self.ai_review is not None:
             self.ai_review.close()
         self.investment_lead_queries.close()
@@ -1625,6 +1627,7 @@ class HotTopicService:
             self.postgres_repository.log_event(
                 "collector_spool_record_too_large", {"error": spool_failure}, iso(utc_now()),
             )
+        flush_user_id_cache()
         return {"polled": len(polled_accounts), "accepted": accepted, "errors": errors}
 
     def _replay_collector_spool(self) -> int:
@@ -1800,9 +1803,12 @@ class HotTopicService:
 
     @staticmethod
     def _is_rate_limited(error: dict[str, Any]) -> bool:
-        if str(error.get("kind") or "") == "rate_limited":
+        if str(error.get("kind") or "") == "rate_limited" or error.get("http_status") == 429:
             return True
-        return "429" in str(error.get("error") or "") or "rate limit" in str(error.get("error") or "").lower()
+        if error.get("http_status") is not None and error.get("http_status") != 429:
+            return False
+        text = str(error.get("error") or "")
+        return bool(re.search(r"\b429\b", text)) or "rate limit" in text.lower()
 
     @staticmethod
     def _retry_after_seconds(error: dict[str, Any]) -> float:

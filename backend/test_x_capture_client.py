@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from packages.common.fxtwitter_fallback import XUserIdCache, XUserLookupResult
 from packages.x_capture.client import FXTwitterClient
 from packages.x_capture.models import TweetCandidate, XCaptureAccount
 from packages.x_capture.sqlite_repository import SQLiteXCaptureRepository
@@ -500,3 +501,175 @@ def test_client_reuses_thread_local_session_and_closes(monkeypatch: pytest.Monke
 
     client.close()
     assert created_sessions[0].closed is True
+
+
+def test_fetch_timeline_learns_userid_and_falls_back_to_id_with_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, dict | None]] = []
+    lookup_calls: list[str] = []
+
+    class FakeLookup:
+        def lookup(self, screen_name: str) -> XUserLookupResult:
+            lookup_calls.append(screen_name)
+            return XUserLookupResult(status="found", user_id="888999")
+
+        def close(self) -> None:
+            return None
+
+    class ServerErrorResponse:
+        status_code = 500
+
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("500 Server Error", response=self)
+
+    class OkResponse:
+        def __init__(self, payload: dict) -> None:
+            self.status_code = 200
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    phase = {"step": 1}
+
+    def fake_get(url: str, **kwargs):
+        calls.append((url, kwargs.get("params")))
+        if phase["step"] == 1:
+            return OkResponse(
+                {
+                    "results": [
+                        {
+                            "id": "100",
+                            "text": "Initial post",
+                            "created_at": "Thu Nov 26 08:21:22 +0000 2026",
+                            "author": {"id": "123456", "screen_name": "OnchainLens", "name": "Onchain Lens"},
+                        }
+                    ]
+                }
+            )
+        if "/2/profile/OnchainLens/statuses" in url:
+            return ServerErrorResponse()
+        assert "/2/profile/id:123456/statuses" in url
+        assert kwargs.get("params", {}).get("with_replies") == 1
+        return OkResponse(
+            {
+                "results": [
+                    {
+                        "id": "101",
+                        "text": "Stranger parent",
+                        "created_at": "Thu Nov 26 08:25:00 +0000 2026",
+                        "author": {"id": "999", "screen_name": "stranger", "name": "Stranger"},
+                    },
+                    {
+                        "id": "102",
+                        "text": "Reply to stranger",
+                        "created_at": "Thu Nov 26 08:26:00 +0000 2026",
+                        "author": {"id": "123456", "screen_name": "OnchainLens", "name": "Onchain Lens"},
+                        "replying_to": {"screen_name": "stranger", "status": "101"},
+                    },
+                    {
+                        "id": "103",
+                        "text": "Self thread continuation",
+                        "created_at": "Thu Nov 26 08:27:00 +0000 2026",
+                        "author": {"id": "123456", "screen_name": "OnchainLens", "name": "Onchain Lens"},
+                        "replying_to": {"screen_name": "OnchainLens", "status": "100"},
+                    },
+                    {
+                        "id": "104",
+                        "text": "Original signal",
+                        "created_at": "Thu Nov 26 08:28:00 +0000 2026",
+                        "author": {"id": "123456", "screen_name": "OnchainLens", "name": "Onchain Lens"},
+                    },
+                ]
+            }
+        )
+
+    monkeypatch.setattr("packages.x_capture.client.requests.get", fake_get)
+
+    cache = XUserIdCache()
+    client = FXTwitterClient(
+        timeline_retries=0,
+        timeline_retry_delay_seconds=0.0,
+        user_id_cache=cache,
+        user_lookup=FakeLookup(),  # type: ignore[arg-type]
+    )
+    candidates1, attempt1 = client.fetch_timeline("OnchainLens")
+    assert attempt1.status == "success"
+    assert [c.tweet_id for c in candidates1] == ["100"]
+    assert cache.get("onchainlens") == "123456"
+
+    phase["step"] = 2
+    candidates2, attempt2 = client.fetch_timeline("OnchainLens")
+    assert attempt2.status == "success"
+    assert "id:123456" in attempt2.url
+    assert [c.tweet_id for c in candidates2] == ["103", "104"]
+    assert lookup_calls == []
+
+
+def test_fetch_timeline_404_verifies_with_anonymous_lookup_before_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    class FakeLookup:
+        def __init__(self, result: XUserLookupResult) -> None:
+            self.result = result
+            self.called: list[str] = []
+
+        def lookup(self, screen_name: str) -> XUserLookupResult:
+            self.called.append(screen_name)
+            return self.result
+
+        def close(self) -> None:
+            return None
+
+    class NotFoundResponse:
+        status_code = 404
+
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("404 Not Found", response=self)
+
+    class OkResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "results": [
+                    {
+                        "id": "501",
+                        "text": "Recovered post",
+                        "created_at": "Thu Nov 26 08:21:22 +0000 2026",
+                        "author": {"id": "777", "screen_name": "tradexyz", "name": "trade.xyz"},
+                    }
+                ]
+            }
+
+    def fake_get(url: str, **kwargs):
+        calls.append(url)
+        if "/2/profile/id:777/statuses" in url:
+            return OkResponse()
+        return NotFoundResponse()
+
+    monkeypatch.setattr("packages.x_capture.client.requests.get", fake_get)
+
+    # Case 1: Fake 404 -> X says found -> caches ID and recovers via id:777?with_replies=1
+    active_lookup = FakeLookup(XUserLookupResult(status="found", user_id="777"))
+    client1 = FXTwitterClient(timeline_retries=0, user_id_cache=XUserIdCache(), user_lookup=active_lookup)  # type: ignore[arg-type]
+    candidates, attempt = client1.fetch_timeline("tradexyz")
+    assert attempt.status == "success"
+    assert [c.tweet_id for c in candidates] == ["501"]
+    assert active_lookup.called == ["tradexyz"]
+    assert client1.user_id_cache.get("tradexyz") == "777"
+
+    # Case 2: Genuine 404 -> X says not_found -> stops without calling fallback URL
+    calls.clear()
+    missing_lookup = FakeLookup(XUserLookupResult(status="not_found", reason="user_missing"))
+    client2 = FXTwitterClient(timeline_retries=0, user_id_cache=XUserIdCache(), user_lookup=missing_lookup)  # type: ignore[arg-type]
+    candidates2, attempt2 = client2.fetch_timeline("ghostacct")
+    assert candidates2 == []
+    assert attempt2.status == "fetch_failed"
+    assert missing_lookup.called == ["ghostacct"]
+    assert calls == ["https://api.fxtwitter.com/2/profile/ghostacct/statuses"]

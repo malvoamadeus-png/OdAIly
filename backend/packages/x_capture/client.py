@@ -7,11 +7,19 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
 
+from packages.common.fxtwitter_fallback import (
+    RETRYABLE_FXTWITTER_HTTP_STATUSES,
+    XAnonymousUserLookup,
+    XUserIdCache,
+    extract_http_status,
+    recover_fxtwitter_timeline,
+)
 from .models import CaptureRecord, TimelineAttempt, TweetCandidate
 from .token_identity import (
     TokenSymbolResolver,
@@ -319,6 +327,9 @@ class FXTwitterClient:
         user_agent: str = "odaily-x-capture/1.0",
         token_symbol_resolver: TokenSymbolResolver = resolve_token_symbol_with_gmgn,
         before_request: Callable[[], None] | None = None,
+        user_id_cache: XUserIdCache | None = None,
+        user_id_cache_path: Path | str | None = None,
+        user_lookup: XAnonymousUserLookup | None = None,
     ) -> None:
         self.timeout_seconds = float(timeout_seconds)
         self.connect_timeout_seconds = max(0.5, float(connect_timeout_seconds))
@@ -328,6 +339,13 @@ class FXTwitterClient:
         self.user_agent = user_agent
         self.token_symbol_resolver = token_symbol_resolver
         self.before_request = before_request
+        self.user_id_cache = user_id_cache or XUserIdCache(
+            cache_path=Path(user_id_cache_path) if user_id_cache_path is not None else None
+        )
+        self._owns_user_lookup = user_lookup is None
+        self.user_lookup = user_lookup or XAnonymousUserLookup(
+            timeout_seconds=min(self.timeline_timeout_seconds, 5.0),
+        )
         self._token_symbol_cache: dict[tuple[tuple[str, ...], str], str | None] = {}
         self._token_symbol_cache_lock = threading.Lock()
         self._profile_cache: dict[str, dict[str, Any]] = {}
@@ -357,6 +375,9 @@ class FXTwitterClient:
                 session.close()
             except Exception:
                 pass
+        self.user_id_cache.flush()
+        if self._owns_user_lookup:
+            self.user_lookup.close()
 
     def _resolve_token_symbol(self, chains: tuple[str, ...], address: str) -> str | None:
         cache_key = (chains, address.casefold())
@@ -420,6 +441,7 @@ class FXTwitterClient:
         max_retries = self.timeline_retries if retries is None else max(0, int(retries))
         payload: dict[str, Any] | None = None
         last_error: Exception | None = None
+        primary_status: int | None = None
         for attempt in range(max_retries + 1):
             try:
                 payload = self._get_json(
@@ -431,17 +453,56 @@ class FXTwitterClient:
                 break
             except Exception as exc:
                 last_error = exc
+                primary_status = extract_http_status(exc)
                 if attempt >= max_retries or not _should_retry_timeline_error(exc):
-                    return [], TimelineAttempt("fxtwitter", "fetch_failed", url, str(exc))
+                    break
                 if self.timeline_retry_delay_seconds > 0:
                     time.sleep(self.timeline_retry_delay_seconds * (attempt + 1))
+
+        attempt_url = url
+        results: Any = None
+        if payload is not None:
+            payload_code = payload.get("code")
+            results = payload.get("results")
+            if isinstance(payload_code, int) and payload_code in RETRYABLE_FXTWITTER_HTTP_STATUSES and not results:
+                last_error = RuntimeError(f"FXTwitter returned code {payload_code}")
+                primary_status = payload_code
+                payload = None
+
         if payload is None:
-            return [], TimelineAttempt("fxtwitter", "fetch_failed", url, str(last_error or "fetch failed"))
+            if last_error is not None and primary_status in RETRYABLE_FXTWITTER_HTTP_STATUSES:
+                fallback = recover_fxtwitter_timeline(
+                    screen_name=normalized,
+                    count=count,
+                    primary_url=url,
+                    primary_error=last_error,
+                    primary_status=primary_status,
+                    fetch_url=lambda fb_url, fb_params: self._get_json(
+                        fb_url,
+                        params=fb_params,
+                        timeout_seconds=self.timeline_timeout_seconds,
+                    ),
+                    user_id_cache=self.user_id_cache,
+                    resolve_user=self.user_lookup.lookup,
+                    include_reposts=False,
+                    before_fallback_request=before_request,
+                )
+                if not fallback.ok:
+                    return [], TimelineAttempt(
+                        "fxtwitter",
+                        "fetch_failed",
+                        fallback.url,
+                        fallback.error_message or str(last_error),
+                    )
+                results = fallback.results
+                attempt_url = fallback.url
+            else:
+                return [], TimelineAttempt("fxtwitter", "fetch_failed", url, str(last_error or "fetch failed"))
 
-        results = payload.get("results")
         if not isinstance(results, list):
-            return [], TimelineAttempt("fxtwitter", "parse_empty", url, "empty response")
+            return [], TimelineAttempt("fxtwitter", "parse_empty", attempt_url, "empty response")
 
+        self.user_id_cache.learn_from_fxtwitter_results(normalized, results)
         candidates: list[TweetCandidate] = []
         target = normalized.lower()
         for item in results:
@@ -453,7 +514,7 @@ class FXTwitterClient:
 
         status = "success" if candidates else "parse_empty"
         error = None if candidates else "no target-author posts"
-        return candidates, TimelineAttempt("fxtwitter", status, url, error, len(candidates))
+        return candidates, TimelineAttempt("fxtwitter", status, attempt_url, error, len(candidates))
 
     def fetch_detail(self, username: str, tweet_id: str) -> dict[str, Any]:
         normalized = normalize_username(username)
@@ -476,6 +537,7 @@ class FXTwitterClient:
         user = payload.get("user")
         if not isinstance(user, dict):
             return {}
+        self.user_id_cache.learn_from_fxtwitter_user(normalized, user)
         with self._profile_cache_lock:
             self._profile_cache[cache_key] = dict(user)
         return dict(user)

@@ -18,6 +18,16 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from packages.common.fxtwitter_fallback import (
+    RETRYABLE_FXTWITTER_HTTP_STATUSES,
+    XAnonymousUserLookup,
+    XUserIdCache,
+    XUserLookupResult,
+    default_x_user_id_cache_path,
+    extract_http_status,
+    recover_fxtwitter_timeline,
+)
+
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -32,6 +42,49 @@ X_ARTICLE_CONTEXT_KEYS = {"quote", "quoted_tweet", "quote_tweet", "quoted_status
 X_ARTICLE_CACHE_CAPACITY = 512
 _x_article_cache: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
 _x_article_cache_lock = threading.Lock()
+_user_id_cache_lock = threading.Lock()
+_default_user_id_cache: XUserIdCache | None = None
+_default_user_lookup: XAnonymousUserLookup | None = None
+
+
+def _get_user_id_cache() -> XUserIdCache:
+    global _default_user_id_cache
+    with _user_id_cache_lock:
+        if _default_user_id_cache is None:
+            _default_user_id_cache = XUserIdCache(cache_path=default_x_user_id_cache_path("hottopic"))
+        return _default_user_id_cache
+
+
+def _get_user_lookup() -> XAnonymousUserLookup:
+    global _default_user_lookup
+    with _user_id_cache_lock:
+        if _default_user_lookup is None:
+            _default_user_lookup = XAnonymousUserLookup()
+        return _default_user_lookup
+
+
+def resolve_x_user(screen_name: str) -> XUserLookupResult:
+    return _get_user_lookup().lookup(screen_name)
+
+
+def flush_user_id_cache() -> None:
+    cache: XUserIdCache | None
+    with _user_id_cache_lock:
+        cache = _default_user_id_cache
+    if cache is not None:
+        cache.flush()
+
+
+def close_capture_helpers() -> None:
+    global _default_user_lookup
+    with _user_id_cache_lock:
+        cache = _default_user_id_cache
+        lookup = _default_user_lookup
+        _default_user_lookup = None
+    if cache is not None:
+        cache.flush()
+    if lookup is not None:
+        lookup.close()
 
 
 @dataclass
@@ -521,9 +574,135 @@ def latest_post_snapshot(account: AccountRow, results: list[dict[str, Any]]) -> 
 
 
 def _should_retry_request(error: Exception) -> bool:
-    if not isinstance(error, urllib.error.HTTPError):
+    status = extract_http_status(error)
+    if status is None:
         return True
-    return error.code in {408, 425} or error.code >= 500
+    return status in {408, 425} or status >= 500
+
+
+def _fetch_profile_statuses_with_fallback(
+    screen_name: str,
+    *,
+    count: int,
+    retries: int,
+    before_request: Callable[[], None] | None,
+    include_reposts: bool,
+    user_id_cache: XUserIdCache | None = None,
+    user_resolver: Callable[[str], XUserLookupResult] | None = None,
+) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None, dict[str, Any] | None]:
+    cache = user_id_cache or _get_user_id_cache()
+    resolver = user_resolver or resolve_x_user
+    primary_url = f"{FXTWITTER_BASE_URL}/2/profile/{screen_name}/statuses"
+    params = {"count": max(1, min(count, 100))}
+
+    last_error: Exception | None = None
+    for attempt in range(max(0, retries) + 1):
+        try:
+            if before_request is not None:
+                before_request()
+            payload = fetch_json(primary_url, params)
+            payload_code = payload.get("code")
+            results = payload.get("results")
+            if isinstance(results, list) and not (
+                isinstance(payload_code, int)
+                and payload_code in RETRYABLE_FXTWITTER_HTTP_STATUSES
+                and not results
+            ):
+                raw_results = [raw for raw in results if isinstance(raw, dict)]
+                cache.learn_from_fxtwitter_results(screen_name, raw_results)
+                return raw_results, raw_results, None
+            if isinstance(payload_code, int) and payload_code in RETRYABLE_FXTWITTER_HTTP_STATUSES:
+                raise urllib.error.HTTPError(
+                    primary_url,
+                    payload_code,
+                    f"FXTwitter returned code {payload_code}",
+                    None,
+                    None,
+                )
+            return None, None, {"kind": "parse_empty", "error": "missing results", "retryable": False}
+        except Exception as exc:
+            last_error = exc
+            http_status = extract_http_status(exc)
+            if http_status == 429:
+                info: dict[str, Any] = {
+                    "kind": "rate_limited",
+                    "error": str(exc),
+                    "http_status": 429,
+                    "retryable": False,
+                }
+                retry_after = retry_after_seconds(exc) if isinstance(exc, urllib.error.HTTPError) else 0.0
+                if retry_after > 0:
+                    info["retry_after_seconds"] = retry_after
+                return None, None, info
+            if not _should_retry_request(exc):
+                break
+            if attempt < retries:
+                time.sleep(0.8 * (attempt + 1))
+
+    if last_error is None:
+        return None, None, {"kind": "fetch_failed", "error": "FXTwitter returned no response", "retryable": False}
+
+    http_status = extract_http_status(last_error)
+    if http_status in RETRYABLE_FXTWITTER_HTTP_STATUSES:
+        fallback = recover_fxtwitter_timeline(
+            screen_name=screen_name,
+            count=count,
+            primary_url=primary_url,
+            primary_error=last_error,
+            primary_status=http_status,
+            fetch_url=fetch_json,
+            user_id_cache=cache,
+            resolve_user=resolver,
+            include_reposts=include_reposts,
+            base_url=FXTWITTER_BASE_URL,
+            before_fallback_request=before_request,
+        )
+        if fallback.ok:
+            return fallback.results, fallback.raw_results, None
+        if fallback.confirmed_not_found:
+            return None, None, {
+                "kind": "not_found",
+                "error": fallback.error_message or str(last_error),
+                "http_status": 404,
+                "retryable": False,
+            }
+        if fallback.http_status == 429:
+            fb_err = fallback.error
+            info = {
+                "kind": "rate_limited",
+                "error": fallback.error_message or str(fb_err or last_error),
+                "http_status": 429,
+                "retryable": False,
+            }
+            retry_after = retry_after_seconds(fb_err) if isinstance(fb_err, urllib.error.HTTPError) else 0.0
+            if retry_after > 0:
+                info["retry_after_seconds"] = retry_after
+            return None, None, info
+
+        effective_status = fallback.http_status
+        effective_error = fallback.error or last_error
+        is_retryable = (
+            effective_status in {408, 425}
+            or (effective_status is not None and effective_status >= 500)
+            or (effective_status is None and _should_retry_request(effective_error))
+        )
+        info = {
+            "kind": "fetch_failed",
+            "error": fallback.error_message or str(effective_error),
+            "retryable": is_retryable,
+        }
+        if effective_status is not None:
+            info["http_status"] = effective_status
+        return None, None, info
+
+    info = {
+        "kind": "fetch_failed",
+        "error": str(last_error),
+        "retryable": _should_retry_request(last_error),
+    }
+    if http_status is not None:
+        info["http_status"] = http_status
+    return None, None, info
 
 
 def fetch_account_identity_snapshot(
@@ -533,39 +712,39 @@ def fetch_account_identity_snapshot(
     timeline_count: int = 20,
     retries: int = 1,
     before_request: Callable[[], None] | None = None,
+    user_id_cache: XUserIdCache | None = None,
+    user_resolver: Callable[[str], XUserLookupResult] | None = None,
 ) -> dict[str, Any]:
     """Read a candidate's public profile fields and latest original posts."""
     normalized = screen_name.strip().lstrip("@")
     if not normalized:
         return {"status": "failed", "error": "empty account handle"}
-    url = f"{FXTWITTER_BASE_URL}/2/profile/{normalized}/statuses"
-    payload: dict[str, Any] | None = None
-    last_error: Exception | None = None
-    for attempt in range(max(0, retries) + 1):
-        try:
-            if before_request is not None:
-                before_request()
-            payload = fetch_json(url, {"count": max(1, min(timeline_count, 100))})
-            break
-        except Exception as exc:
-            last_error = exc
-            if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
-                break
-            if attempt >= max(0, retries) or not _should_retry_request(exc):
-                break
-            time.sleep(0.8 * (attempt + 1))
-    if payload is None:
-        return {
-            "status": "failed",
-            "error": f"{type(last_error).__name__}: {last_error}" if last_error else "FXTwitter returned no response",
-        }
+    results, raw_results, fetch_error = _fetch_profile_statuses_with_fallback(
+        normalized,
+        count=timeline_count,
+        retries=retries,
+        before_request=before_request,
+        include_reposts=False,
+        user_id_cache=user_id_cache,
+        user_resolver=user_resolver,
+    )
+    if results is None:
+        assert fetch_error is not None
+        if fetch_error.get("kind") == "parse_empty":
+            return {"status": "failed", "error": "FXTwitter profile response had no results list"}
+        return {"status": "failed", "error": str(fetch_error.get("error") or "FXTwitter returned no response")}
 
-    results = payload.get("results")
-    if not isinstance(results, list):
-        return {"status": "failed", "error": "FXTwitter profile response had no results list"}
     target = normalized.lower()
     own_posts: list[tuple[datetime, dict[str, Any]]] = []
     profile: dict[str, Any] | None = None
+    for raw in raw_results or results:
+        if not isinstance(raw, dict):
+            continue
+        author = nested_dict(raw.get("author"))
+        author_handle = str(author.get("screen_name") or "").strip().lstrip("@")
+        if author_handle.lower() == target and profile is None:
+            profile = author
+            break
     for raw in results:
         if not isinstance(raw, dict):
             continue
@@ -637,98 +816,82 @@ def scan_account(
     before_request: Callable[[], None] | None = None,
     include_investment_materials: bool = False,
     include_x_articles: bool = False,
+    user_id_cache: XUserIdCache | None = None,
+    user_resolver: Callable[[str], XUserLookupResult] | None = None,
 ) -> tuple[list[ContentItem], dict[str, Any] | None, dict[str, Any] | None]:
     if account.protected:
         return [], None, {"account": account.screen_name, "kind": "protected", "error": "protected account skipped"}
-    last_error: Exception | None = None
-    for attempt in range(retries + 1):
-        try:
-            if before_request is not None:
-                before_request()
-            payload = fetch_json(
-                f"{FXTWITTER_BASE_URL}/2/profile/{account.screen_name}/statuses",
-                {"count": max(1, min(timeline_count, 100))},
-            )
-            results = payload.get("results")
-            if not isinstance(results, list):
-                return [], None, {"account": account.screen_name, "kind": "parse_empty", "error": "missing results"}
-            raw_results = [raw for raw in results if isinstance(raw, dict)]
-            latest = latest_post_snapshot(account, raw_results)
-            if include_x_articles:
-                enriched_results: list[dict[str, Any]] = []
-                article_errors: list[tuple[str, Exception]] = []
-                for raw in raw_results:
-                    try:
-                        enriched_results.append(
-                            _fetch_x_articles(
-                                account,
-                                raw,
-                                cutoff=cutoff,
-                                retries=retries,
-                                before_request=before_request,
-                            )
-                        )
-                    except Exception as exc:
-                        article_errors.append((str(raw.get("id") or "unknown"), exc))
-                raw_results = enriched_results
-            items = [
-                content
-                for raw in raw_results
-                for content in [item_to_content(account, raw, cutoff=cutoff, include_investment_materials=include_investment_materials)]
-                if content is not None
-            ]
-            if not include_x_articles or not article_errors:
-                return items, latest, None
-            http_errors = [error for _tweet_id, error in article_errors if isinstance(error, urllib.error.HTTPError)]
-            rate_limit_error = next((error for error in http_errors if error.code == 429), None)
-            error: dict[str, Any] = {
-                "account": account.screen_name,
-                "kind": "rate_limited" if rate_limit_error else "article_fetch_failed",
-                "error": "; ".join(
-                    f"{tweet_id}: {type(exc).__name__}: {exc}" for tweet_id, exc in article_errors
-                ),
-            }
-            reported_http_error = rate_limit_error or (http_errors[0] if http_errors else None)
-            if reported_http_error:
-                error["http_status"] = reported_http_error.code
-            if rate_limit_error is not None:
-                retry_after = retry_after_seconds(rate_limit_error)
-                if retry_after > 0:
-                    error["retry_after_seconds"] = retry_after
-            elif any(_should_retry_request(exc) for _tweet_id, exc in article_errors):
-                error["retryable"] = True
-            return items, latest, error
-        except Exception as exc:
-            last_error = exc
-            if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
-                # The caller persists a backoff for this account only.
-                break
-            if not _should_retry_request(exc):
-                break
-            if attempt < retries:
-                time.sleep(0.8 * (attempt + 1))
-    http_status = last_error.code if isinstance(last_error, urllib.error.HTTPError) else None
-    rate_limited = http_status == 429
-    if rate_limited:
-        kind = "rate_limited"
-    elif http_status == 404:
-        kind = "not_found"
-    else:
-        kind = "fetch_failed"
-    error: dict[str, Any] = {
+    raw_results, _full_results, fetch_error = _fetch_profile_statuses_with_fallback(
+        account.screen_name,
+        count=timeline_count,
+        retries=retries,
+        before_request=before_request,
+        include_reposts=True,
+        user_id_cache=user_id_cache,
+        user_resolver=user_resolver,
+    )
+    if raw_results is None:
+        assert fetch_error is not None
+        if fetch_error.get("kind") == "parse_empty":
+            return [], None, {"account": account.screen_name, "kind": "parse_empty", "error": "missing results"}
+        error: dict[str, Any] = {
+            "account": account.screen_name,
+            "kind": str(fetch_error.get("kind") or "fetch_failed"),
+            "error": str(fetch_error.get("error") or "fetch_failed"),
+        }
+        if fetch_error.get("http_status") is not None:
+            error["http_status"] = fetch_error["http_status"]
+        if fetch_error.get("retryable"):
+            error["retryable"] = True
+        if fetch_error.get("retry_after_seconds"):
+            error["retry_after_seconds"] = fetch_error["retry_after_seconds"]
+        return [], None, error
+
+    latest = latest_post_snapshot(account, raw_results)
+    article_errors: list[tuple[str, Exception]] = []
+    if include_x_articles:
+        enriched_results: list[dict[str, Any]] = []
+        for raw in raw_results:
+            try:
+                enriched_results.append(
+                    _fetch_x_articles(
+                        account,
+                        raw,
+                        cutoff=cutoff,
+                        retries=retries,
+                        before_request=before_request,
+                    )
+                )
+            except Exception as exc:
+                article_errors.append((str(raw.get("id") or "unknown"), exc))
+        raw_results = enriched_results
+    items = [
+        content
+        for raw in raw_results
+        for content in [item_to_content(account, raw, cutoff=cutoff, include_investment_materials=include_investment_materials)]
+        if content is not None
+    ]
+    if not include_x_articles or not article_errors:
+        return items, latest, None
+    http_errors = [error for _tweet_id, error in article_errors if isinstance(error, urllib.error.HTTPError)]
+    rate_limit_error = next((error for error in http_errors if error.code == 429), None)
+    error = {
         "account": account.screen_name,
-        "kind": kind,
-        "error": str(last_error),
+        "kind": "rate_limited" if rate_limit_error else "article_fetch_failed",
+        "error": "; ".join(
+            f"{tweet_id}: {type(exc).__name__}: {exc}" for tweet_id, exc in article_errors
+        ),
     }
-    if http_status is not None:
-        error["http_status"] = http_status
-    if last_error and not rate_limited and _should_retry_request(last_error):
-        error["retryable"] = True
-    if rate_limited:
-        retry_after = retry_after_seconds(last_error)
+    reported_http_error = rate_limit_error or (http_errors[0] if http_errors else None)
+    if reported_http_error:
+        error["http_status"] = reported_http_error.code
+    if rate_limit_error is not None:
+        retry_after = retry_after_seconds(rate_limit_error)
         if retry_after > 0:
             error["retry_after_seconds"] = retry_after
-    return [], None, error
+    elif any(_should_retry_request(exc) for _tweet_id, exc in article_errors):
+        error["retryable"] = True
+    return items, latest, error
 
 
 def write_json(path: Path, payload: Any) -> None:

@@ -528,3 +528,46 @@ def test_hottopic_service_can_defer_retrieval_cache_until_retrieval(tmp_path: Pa
         assert "t-lazy" in reader.aggregator._retrieval_cache
     finally:
         reader.close()
+
+
+def test_store_poll_does_not_mark_suspected_invalid_on_intercepted_404(service: HotTopicService, monkeypatch) -> None:
+    from email.message import Message
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from packages.common.fxtwitter_fallback import XUserIdCache, XUserLookupResult
+    from packages.hottopic import capture
+
+    service.seed_accounts([{"screen_name": "validacct"}, {"screen_name": "deletedacct"}])
+    with service.db:
+        service.db.execute("UPDATE hottopic_accounts SET consecutive_not_found=2 WHERE screen_name_lower='validacct'")
+
+    headers = Message()
+    monkeypatch.setattr(
+        capture,
+        "fetch_json",
+        lambda url, _params=None: (_ for _ in ()).throw(HTTPError(url, 404, "Not Found", headers, BytesIO())),
+    )
+    monkeypatch.setattr(
+        capture,
+        "resolve_x_user",
+        lambda name: (
+            XUserLookupResult(status="found", user_id="12345")
+            if name.lower() == "validacct"
+            else XUserLookupResult(status="not_found", reason="user_missing")
+        ),
+    )
+    monkeypatch.setattr(capture, "_get_user_id_cache", lambda: XUserIdCache())
+    monkeypatch.setattr(service.collect_request_pacer, "wait", lambda: None)
+
+    result = service.poll_due_accounts_once(limit=2)
+    assert result["errors"] == 2
+
+    rows = {
+        row["screen_name_lower"]: row["consecutive_not_found"]
+        for row in service.db.execute("SELECT screen_name_lower, consecutive_not_found FROM hottopic_accounts").fetchall()
+    }
+    assert rows["validacct"] == 0
+    assert rows["deletedacct"] == 1
+    x_agent_rows = {item["screenName"].lower(): item for item in service.list_x_agent_accounts()["items"]}
+    assert x_agent_rows["validacct"]["consecutiveNotFoundCount"] == 0
+    assert x_agent_rows["deletedacct"]["consecutiveNotFoundCount"] == 1

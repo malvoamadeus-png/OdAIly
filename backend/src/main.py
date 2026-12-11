@@ -1194,6 +1194,7 @@ def local_pipeline_exhaust_command(args: argparse.Namespace) -> int:
 def x_capture_worker_command(args: argparse.Namespace) -> int:
     import signal
 
+    from packages.common.fxtwitter_fallback import default_x_user_id_cache_path
     from packages.common.source_exclusions import SourceExclusionMatcher, create_source_exclusion_repository
     from packages.local_pipeline import LocalPipelineClient
     from packages.x_capture import FXTwitterClient, XCaptureWorker
@@ -1205,6 +1206,7 @@ def x_capture_worker_command(args: argparse.Namespace) -> int:
         timeline_timeout_seconds=settings.timeline_timeout_seconds,
         timeline_retries=settings.timeline_retries,
         timeline_retry_delay_seconds=settings.timeline_retry_delay_seconds,
+        user_id_cache_path=default_x_user_id_cache_path("x_capture"),
     )
     worker = XCaptureWorker(
         repository=repository,
