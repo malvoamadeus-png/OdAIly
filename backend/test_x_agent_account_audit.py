@@ -427,3 +427,27 @@ def test_account_audit_console_routes(tmp_path: Path) -> None:
         server.server_close()
         thread.join()
         hottopic.close()
+
+
+def test_scheduled_audit_cools_down_after_failure(tmp_path: Path) -> None:
+    service = HotTopicService(tmp_path / "cooldown.sqlite", workers=1)
+    try:
+        service.add_x_agent_account("alpha")
+        with service.db:
+            service.db.execute(
+                "UPDATE hottopic_accounts SET cumulative_content_count=20,cumulative_hot_topic_count=0 WHERE screen_name_lower='alpha'"
+            )
+        for idx in range(6):
+            _insert_inbox_post(service, "alpha", f"c-{idx}", f"Fluff {idx}")
+
+        def failing_post(_b: str, _k: str, _body: bytes, _t: float) -> dict:
+            raise RuntimeError("503 overloaded")
+
+        failing = XAgentAccountAuditor(base_url="http://127.0.0.1:4000/v1", api_key="k", post_json=failing_post)
+        first = service.run_account_audit_if_due(auditor=failing)
+        assert first is not None
+        assert first["status"] == "failed"
+        # Immediate next poll must respect the 1-hour scheduled retry cooldown.
+        assert service.run_account_audit_if_due(auditor=failing) is None
+    finally:
+        service.close()

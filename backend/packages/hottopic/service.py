@@ -29,6 +29,7 @@ from packages.x_agent import (
     ACCOUNT_AUDIT_INTERVAL,
     ACCOUNT_AUDIT_MIN_CONTENT_COUNT,
     ACCOUNT_AUDIT_PROMPT_VERSION,
+    ACCOUNT_AUDIT_RETRY_COOLDOWN,
     ACCOUNT_AUDIT_SAMPLE_MAX_POSTS,
     ACCOUNT_AUDIT_SAMPLE_MIN_POSTS,
     ACCOUNT_AUDIT_WORKERS,
@@ -3109,6 +3110,18 @@ class HotTopicService:
                 "ORDER BY completed_at DESC LIMIT 1"
             ).fetchone()
             if last_succeeded is not None and str(last_succeeded["completed_at"]) > interval_cutoff:
+                return None
+            last_scheduled = self.db.execute(
+                "SELECT status,completed_at FROM x_agent_account_audit_runs WHERE trigger_kind='scheduled' "
+                "ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+            retry_cutoff = iso(now_dt - ACCOUNT_AUDIT_RETRY_COOLDOWN)
+            if (
+                last_scheduled is not None
+                and last_scheduled["status"] == "failed"
+                and last_scheduled["completed_at"] is not None
+                and str(last_scheduled["completed_at"]) > retry_cutoff
+            ):
                 return None
             self.db.execute(
                 "INSERT INTO x_agent_account_audit_runs("

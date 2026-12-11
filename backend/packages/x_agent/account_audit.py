@@ -23,6 +23,7 @@ ACCOUNT_AUDIT_MAX_RATIO_PERCENT = 1
 ACCOUNT_AUDIT_SAMPLE_MIN_POSTS = 5
 ACCOUNT_AUDIT_SAMPLE_MAX_POSTS = 20
 ACCOUNT_AUDIT_INTERVAL = timedelta(days=7)
+ACCOUNT_AUDIT_RETRY_COOLDOWN = timedelta(hours=1)
 ACCOUNT_AUDIT_DISMISS_COOLDOWN = timedelta(days=30)
 ACCOUNT_AUDIT_WORKERS = 6
 
@@ -321,18 +322,21 @@ class XAgentAccountAuditor:
     ) -> None:
         self.primary_model = (
             primary_model
+            or os.getenv("X_AGENT_ACCOUNT_AUDIT_MODEL")
             or os.getenv("X_AGENT_MODEL")
             or os.getenv("HOTTOPIC_MODEL")
             or "gpt-6-luna"
         )
         self.fallback_model = (
             fallback_model
+            or os.getenv("X_AGENT_ACCOUNT_AUDIT_FALLBACK_MODEL")
             or os.getenv("X_AGENT_FALLBACK_MODEL")
             or os.getenv("HOTTOPIC_FALLBACK_MODEL")
             or "gpt-6-luna"
         )
         self.base_url = (
             base_url
+            or os.getenv("X_AGENT_ACCOUNT_AUDIT_BASE_URL")
             or os.getenv("X_AGENT_OPENAI_BASE_URL")
             or os.getenv("HOTTOPIC_OPENAI_BASE_URL")
             or os.getenv("ODAILY_LLM_BASE_URL")
@@ -341,6 +345,7 @@ class XAgentAccountAuditor:
         ).rstrip("/")
         self.api_key = (
             api_key
+            or os.getenv("X_AGENT_ACCOUNT_AUDIT_API_KEY")
             or os.getenv("HOTTOPIC_OPENAI_API_KEY")
             or XAgentAnalyzer._default_api_key(self.base_url)
         )
@@ -383,15 +388,14 @@ class XAgentAccountAuditor:
             raise XAgentModelFailure(f"primary={primary_error}; fallback={type(exc).__name__}: {exc}") from exc
 
     def _request(self, model: str, prompt: str) -> dict[str, Any]:
-        payload = json.dumps(
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.1,
-                "reasoning_effort": "none",
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+        }
+        if model.lower().startswith("gpt-"):
+            body["reasoning_effort"] = "none"
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
         last_error: Exception | None = None
         for attempt in range(self.max_attempts):
             try:

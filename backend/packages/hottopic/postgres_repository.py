@@ -15,6 +15,7 @@ from packages.x_agent.account_audit import (
     ACCOUNT_AUDIT_DISMISS_COOLDOWN,
     ACCOUNT_AUDIT_INTERVAL,
     ACCOUNT_AUDIT_MIN_CONTENT_COUNT,
+    ACCOUNT_AUDIT_RETRY_COOLDOWN,
     ACCOUNT_AUDIT_SAMPLE_MAX_POSTS,
     VALID_AUDIT_FILTERS,
     VALID_REVIEW_SCOPES,
@@ -2705,6 +2706,17 @@ class HotTopicPostgresRepository:
                     "ORDER BY completed_at DESC LIMIT 1"
                 ).fetchone()
                 if last_succeeded is not None and last_succeeded["completed_at"] > now_value - ACCOUNT_AUDIT_INTERVAL:
+                    return None
+                last_scheduled = connection.execute(
+                    "SELECT status,completed_at FROM x_agent_account_audit_runs WHERE trigger_kind='scheduled' "
+                    "ORDER BY started_at DESC LIMIT 1"
+                ).fetchone()
+                if (
+                    last_scheduled is not None
+                    and last_scheduled["status"] == "failed"
+                    and last_scheduled["completed_at"] is not None
+                    and last_scheduled["completed_at"] > now_value - ACCOUNT_AUDIT_RETRY_COOLDOWN
+                ):
                     return None
                 connection.execute(
                     "INSERT INTO x_agent_account_audit_runs("
