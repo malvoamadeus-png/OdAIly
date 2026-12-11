@@ -393,8 +393,11 @@ class XAgentAccountAuditor:
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.1,
         }
-        if model.lower().startswith("gpt-"):
+        lowered = model.lower()
+        if lowered.startswith("gpt-"):
             body["reasoning_effort"] = "none"
+        elif lowered.startswith(("deepseek-", "odaily-deepseek-")):
+            body["thinking"] = {"type": "disabled"}
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
         last_error: Exception | None = None
         for attempt in range(self.max_attempts):

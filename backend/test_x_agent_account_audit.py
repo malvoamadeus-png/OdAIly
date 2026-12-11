@@ -61,6 +61,8 @@ def _insert_inbox_post(
 def test_auditor_normalizes_partial_and_switch_recommendations() -> None:
     def post_json(_base: str, _key: str, body: bytes, _timeout: float) -> dict:
         payload = json.loads(body.decode("utf-8"))
+        assert payload.get("reasoning_effort") == "none"
+        assert "thinking" not in payload
         content = payload["messages"][0]["content"]
         if "0xMrDQ" in content:
             verdict = {
@@ -451,3 +453,52 @@ def test_scheduled_audit_cools_down_after_failure(tmp_path: Path) -> None:
         assert service.run_account_audit_if_due(auditor=failing) is None
     finally:
         service.close()
+
+
+def test_auditor_disables_thinking_for_deepseek_flash() -> None:
+    seen: list[dict] = []
+
+    def post_json(_base: str, _key: str, body: bytes, _timeout: float) -> dict:
+        payload = json.loads(body.decode("utf-8"))
+        seen.append(payload)
+        return {
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "style_label": "Meme口水",
+                        "reason": "只发Meme废话",
+                        "module_actions": {
+                            "hot_topic": "disable",
+                            "investment_leads": "disable",
+                            "project_promotion": "keep",
+                            "market_sentiment": "keep",
+                        },
+                        "evidence_tweet_ids": ["t-1"],
+                    }, ensure_ascii=False)
+                }
+            }]
+        }
+
+    auditor = XAgentAccountAuditor(
+        primary_model="deepseek-flash",
+        fallback_model="deepseek-flash",
+        base_url="https://api.deepseek.com/v1",
+        api_key="test-ds-key",
+        post_json=post_json,
+    )
+    verdict = auditor.audit(
+        {
+            "screen_name": "0xMrDQ",
+            "current_switches": {
+                "hot_topic_enabled": True,
+                "investment_leads_enabled": True,
+                "project_promotion_enabled": False,
+                "market_sentiment_enabled": False,
+            },
+            "stats": {},
+        },
+        [{"tweetId": "t-1", "createdAt": "2026-12-01T00:00:00+00:00", "activityType": "original", "authorText": "NAIWA", "quotedText": "", "url": ""}],
+    )
+    assert verdict.recommendation == "disable_modules"
+    assert seen[0]["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in seen[0]
