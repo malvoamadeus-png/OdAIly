@@ -845,6 +845,19 @@ class EditorPluginNewsGenService:
             return {"reset": projector.reset_projection_at_cutover()}
         raise EditorPluginApiError("不支持的全量信息流操作")
 
+    _HEALTH_WORKERS_LIMIT = 100
+    _HEALTH_WORKER_ERROR_MAX_CHARS = 500
+    _HEALTH_EXTERNAL_ERRORS_LIMIT = 100
+
+    @classmethod
+    def _normalize_health_worker(cls, row: dict[str, Any], *, now_ms: int) -> dict[str, Any]:
+        normalized = expire_external_errors(dict(row), timestamp_ms(row.get("last_seen_at")), now_ms=now_ms)
+        error_text = normalized.get("last_error")
+        if isinstance(error_text, str) and len(error_text) > cls._HEALTH_WORKER_ERROR_MAX_CHARS:
+            normalized["last_error"] = error_text[:cls._HEALTH_WORKER_ERROR_MAX_CHARS]
+        normalized.pop("metadata", None)
+        return normalized
+
     def get_system_health(self) -> dict[str, Any]:
         now_ms = int(datetime.now(UTC).timestamp() * 1000)
         coverage = self.system_information.coverage()
@@ -857,8 +870,14 @@ class EditorPluginNewsGenService:
                     exists = conn.execute("SELECT to_regclass('main.pipeline_worker_heartbeats') AS table_name").fetchone()
                     if exists and exists["table_name"]:
                         workers = [dict(row) for row in conn.execute(
-                            "SELECT component,worker_id,status,last_seen_at,last_success_at,last_error,metadata "
-                            "FROM main.pipeline_worker_heartbeats ORDER BY component,worker_id"
+                            "SELECT component,worker_id,status,last_seen_at,last_success_at,"
+                            "LEFT(last_error,%s) AS last_error "
+                            "FROM (SELECT DISTINCT ON (component) "
+                            "component,worker_id,status,last_seen_at,last_success_at,last_error "
+                            "FROM main.pipeline_worker_heartbeats "
+                            "ORDER BY component,last_seen_at DESC NULLS LAST,worker_id DESC) latest "
+                            "ORDER BY last_seen_at DESC NULLS LAST,component LIMIT %s",
+                            (self._HEALTH_WORKER_ERROR_MAX_CHARS, self._HEALTH_WORKERS_LIMIT),
                         )]
             else:
                 with connect_sqlite_readonly(self.system_review_service.primary_database_path, timeout_seconds=5) as conn:
@@ -866,8 +885,13 @@ class EditorPluginNewsGenService:
                     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_worker_heartbeats'").fetchone()
                     if exists:
                         workers = [dict(row) for row in conn.execute(
-                            "SELECT component,worker_id,status,last_seen_at,last_success_at,last_error,metadata "
-                            "FROM pipeline_worker_heartbeats ORDER BY component,worker_id"
+                            "SELECT component,worker_id,status,last_seen_at,last_success_at,"
+                            "SUBSTR(last_error,1,?) AS last_error "
+                            "FROM (SELECT component,worker_id,status,last_seen_at,last_success_at,last_error,"
+                            "ROW_NUMBER() OVER (PARTITION BY component ORDER BY last_seen_at DESC,worker_id DESC) AS rn "
+                            "FROM pipeline_worker_heartbeats) "
+                            "WHERE rn=1 ORDER BY last_seen_at DESC,component LIMIT ?",
+                            (self._HEALTH_WORKER_ERROR_MAX_CHARS, self._HEALTH_WORKERS_LIMIT),
                         )]
         except Exception as exc:
             coverage["worker_read_error"] = type(exc).__name__
@@ -890,7 +914,7 @@ class EditorPluginNewsGenService:
         except Exception as exc:
             schedules = []
             coverage["schedule_read_error"] = type(exc).__name__
-        workers = [expire_external_errors(row, timestamp_ms(row.get("last_seen_at")), now_ms=now_ms) for row in workers]
+        workers = [self._normalize_health_worker(row, now_ms=now_ms) for row in workers]
         if self.system_review_enabled:
             review_last_seen = self.system_review_repository.get_state("worker_last_seen_at")
             review_worker = expire_external_errors({
@@ -898,14 +922,17 @@ class EditorPluginNewsGenService:
                 "last_seen_at": review_last_seen,
                 "last_error": self.system_review_repository.get_state("worker_last_error"),
             }, timestamp_ms(review_last_seen), now_ms=now_ms)
+            if isinstance(review_worker.get("last_error"), str) and len(review_worker["last_error"]) > self._HEALTH_WORKER_ERROR_MAX_CHARS:
+                review_worker["last_error"] = review_worker["last_error"][:self._HEALTH_WORKER_ERROR_MAX_CHARS]
         else:
             review_worker = {"enabled": False, "last_seen_at": None, "last_error": None}
         recent_briefs = self.system_information.query({"business": "scheduled_brief", "limit": 8})["items"]
+        external_errors = self.system_information.external_error_totals()[:self._HEALTH_EXTERNAL_ERRORS_LIMIT]
         return {
             "generated_at_ms": now_ms,
             "coverage": coverage,
             "storage": self.system_information.storage_health(),
-            "external_error_daily": self.system_information.external_error_totals(),
+            "external_error_daily": external_errors,
             "workers": workers,
             "review_worker": review_worker,
             "inspection_runs": self.system_review_repository.recent_runs(),

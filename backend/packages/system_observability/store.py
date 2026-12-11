@@ -1398,9 +1398,10 @@ class SystemInformationStore:
             conn.executemany('INSERT INTO system_information_external_error_daily VALUES(?,?,?,?,?,?) ON CONFLICT(database_key,error_date,source,stage,category) DO UPDATE SET occurrences=excluded.occurrences',
                              ((database_key, row['error_date'], row['source'], row['stage'], row['category'], row['occurrences']) for row in rows))
 
-    def external_error_totals(self) -> list[dict[str, Any]]:
+    def external_error_totals(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        bounded = max(1, min(int(limit), 500))
         with self.connect() as conn:
-            return [dict(row) for row in conn.execute('SELECT error_date,source,stage,category,SUM(occurrences) AS occurrences FROM system_information_external_error_daily GROUP BY error_date,source,stage,category ORDER BY error_date DESC,source,stage,category LIMIT 500')]
+            return [dict(row) for row in conn.execute('SELECT error_date,source,stage,category,SUM(occurrences) AS occurrences FROM system_information_external_error_daily GROUP BY error_date,source,stage,category ORDER BY error_date DESC,source,stage,category LIMIT ?', (bounded,))]
 
     def get_state(self, key: str, default: str = "") -> str:
         with self.connect() as conn:

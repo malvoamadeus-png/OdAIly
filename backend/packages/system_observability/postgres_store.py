@@ -653,9 +653,10 @@ class PostgresSystemInformationStore:
             with conn.cursor() as cursor:
                 cursor.executemany("INSERT INTO system_information_external_error_daily(database_key,error_date,source,stage,category,occurrences) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(database_key,error_date,source,stage,category) DO UPDATE SET occurrences=excluded.occurrences", ((database_key,row["error_date"],row["source"],row["stage"],row["category"],row["occurrences"]) for row in rows))
 
-    def external_error_totals(self) -> list[dict[str, Any]]:
+    def external_error_totals(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        bounded = max(1, min(int(limit), 500))
         with self.connect() as conn:
-            return [dict(row) for row in conn.execute("SELECT error_date,source,stage,category,SUM(occurrences) AS occurrences FROM system_information_external_error_daily GROUP BY error_date,source,stage,category ORDER BY error_date DESC,source,stage,category LIMIT 500").fetchall()]
+            return [dict(row) for row in conn.execute("SELECT error_date,source,stage,category,SUM(occurrences) AS occurrences FROM system_information_external_error_daily GROUP BY error_date,source,stage,category ORDER BY error_date DESC,source,stage,category LIMIT %s", (bounded,)).fetchall()]
 
     def cleanup_external_errors(self, *, now_ms: int | None = None, limit: int = 200) -> dict[str, int]:
         """Count and redact old upstream-error copies in the observation projection."""

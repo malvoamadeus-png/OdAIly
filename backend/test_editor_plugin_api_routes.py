@@ -875,3 +875,78 @@ def test_plugin_search_reuses_task_embeddings_for_recent_candidates(tmp_path, mo
     assert [(row["target_id"], row["candidate_status"]) for row in result["top_candidates"][:3]] == [
         ("1", "ready_review"), ("2", "auto_published"), ("169", "active"),
     ]
+
+
+def test_system_health_limits_workers_and_external_errors(tmp_path, monkeypatch):
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    db_path = tmp_path / "main.sqlite"
+    now = datetime.now(UTC)
+    long_error = "database failure: " + ("x" * 1200)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """CREATE TABLE pipeline_worker_heartbeats(
+                component TEXT NOT NULL,
+                worker_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                last_success_at TEXT,
+                last_error TEXT,
+                metadata TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY(component, worker_id)
+            )"""
+        )
+        rows = [
+            (
+                "non_mainstream_media_telegram",
+                f"non_mainstream_media_telegram-{pid}",
+                "ok",
+                (now - timedelta(minutes=150 - pid)).isoformat(),
+                (now - timedelta(minutes=150 - pid)).isoformat(),
+                None,
+                json.dumps({"huge": "z" * 10000}),
+            )
+            for pid in range(1, 151)
+        ]
+        rows.extend(
+            (
+                f"comp_{index:03d}",
+                f"comp_{index:03d}-1",
+                "failed" if index == 0 else "ok",
+                (now - timedelta(seconds=index)).isoformat(),
+                (now - timedelta(seconds=index)).isoformat(),
+                long_error if index == 0 else None,
+                json.dumps({"huge": "m" * 5000}),
+            )
+            for index in range(120)
+        )
+        conn.executemany(
+            "INSERT INTO pipeline_worker_heartbeats VALUES(?,?,?,?,?,?,?)",
+            rows,
+        )
+
+    monkeypatch.setenv("ODAILY_STORAGE_BACKEND", "sqlite")
+    service = object.__new__(EditorPluginNewsGenService)
+    service.system_review_enabled = False
+    service.system_review_service = SimpleNamespace(primary_database_path=db_path)
+    service.system_review_repository = SimpleNamespace(recent_runs=lambda: [])
+    service.system_information = SimpleNamespace(
+        coverage=lambda: {"sources": [], "adapters": [], "projection": {"watermark": 0, "lag": 0, "last_success_ms": None, "last_error": None}},
+        storage_health=lambda: {"filesystem_total_bytes": 100, "filesystem_free_bytes": 50, "required_free_bytes": 10, "space_ok": True, "database_bytes": 1, "evidence_bytes": 1, "estimated_growth_bytes_per_day": None, "estimated_growth_next_30d_bytes": None, "samples": 0, "sampled_at_ms": 0},
+        external_error_totals=lambda: [
+            {"error_date": "2026-12-10", "source": "x", "stage": "judge", "category": "upstream_timeout", "occurrences": idx}
+            for idx in range(150)
+        ],
+        query=lambda _payload: {"items": []},
+    )
+
+    health = service.get_system_health()
+    assert len(health["workers"]) == 100
+    assert len(health["external_error_daily"]) == 100
+    assert all("metadata" not in worker for worker in health["workers"])
+    telegram_workers = [w for w in health["workers"] if w["component"] == "non_mainstream_media_telegram"]
+    assert len(telegram_workers) == 1
+    assert telegram_workers[0]["worker_id"] == "non_mainstream_media_telegram-150"
+    comp0 = next(w for w in health["workers"] if w["component"] == "comp_000")
+    assert len(comp0["last_error"]) == 500
