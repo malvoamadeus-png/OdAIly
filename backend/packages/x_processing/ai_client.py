@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import time
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import requests
+
+from packages.common.llm_compat import apply_chat_reasoning_params, uses_deepseek_chat_compat
 
 
 if TYPE_CHECKING:
@@ -24,6 +27,56 @@ class TextGenerationClient(Protocol):
         text_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
     ) -> str: ...
+
+
+@dataclass(frozen=True)
+class FallbackTextResult:
+    """Text generation output paired with the model actually used."""
+
+    raw_output: str
+    model: str
+    reasoning_effort: str | None
+    fallback_reason: str | None = None
+
+
+def generate_text_with_fallback(
+    client: TextGenerationClient,
+    *,
+    primary_model: str,
+    prompt: str,
+    text_format: dict[str, Any] | None = None,
+    reasoning_effort: str | None = None,
+    fallback_model: str | None = None,
+    fallback_reasoning_effort: str | None = None,
+    fallback_client: TextGenerationClient | None = None,
+) -> FallbackTextResult:
+    """Call primary model and optionally degrade to fallback_model without duplicating retry/fallback wrappers."""
+    try:
+        raw_output = client.generate_text(
+            model=primary_model,
+            prompt=prompt,
+            text_format=text_format,
+            reasoning_effort=reasoning_effort,
+        )
+        return FallbackTextResult(raw_output=raw_output, model=primary_model, reasoning_effort=reasoning_effort)
+    except Exception as exc:
+        normalized_fallback = (fallback_model or "").strip()
+        if not normalized_fallback or (normalized_fallback == primary_model and fallback_client is None):
+            raise
+        target_client = fallback_client or client
+        target_effort = (fallback_reasoning_effort or "").strip() or reasoning_effort
+        raw_output = target_client.generate_text(
+            model=normalized_fallback,
+            prompt=prompt,
+            text_format=text_format,
+            reasoning_effort=target_effort,
+        )
+        return FallbackTextResult(
+            raw_output=raw_output,
+            model=normalized_fallback,
+            reasoning_effort=target_effort,
+            fallback_reason=f"{type(exc).__name__}: {exc}",
+        )
 
 
 def create_judge_ai_client(
@@ -59,7 +112,7 @@ class OpenAIResponsesClient:
         omit_response_format: bool = False,
         chat_response_format_mode: ChatResponseFormatMode = "json_schema",
         append_json_schema_to_prompt: bool = False,
-        allow_deepseek_reasoning_effort: bool = False,
+        allow_deepseek_reasoning_effort: bool = True,
     ) -> None:
         self.api_key = api_key
         self.base_url = str(base_url).rstrip("/")
@@ -221,7 +274,7 @@ class OpenAIResponsesClient:
             mode = "json_object" if force_json_object else self.chat_response_format_mode
             payload["response_format"] = to_chat_response_format(text_format, mode=mode)
         if reasoning_effort and not (self.omit_reasoning_effort or force_omit_reasoning_effort):
-            payload["reasoning_effort"] = reasoning_effort
+            apply_chat_reasoning_params(payload, model=model, reasoning_effort=reasoning_effort)
         return payload
 
     def _try_chat_responses_fallback(
@@ -303,11 +356,6 @@ def parse_openai_response_payload(response: requests.Response) -> dict[str, Any]
     if "text/event-stream" in content_type:
         return parse_sse_payload(response.text)
     return response.json()
-
-
-def uses_deepseek_chat_compat(model: str) -> bool:
-    normalized = model.strip().lower()
-    return normalized.startswith("deepseek") or normalized.startswith("odaily-deepseek")
 
 
 def parse_sse_payload(raw_text: str) -> dict[str, Any]:

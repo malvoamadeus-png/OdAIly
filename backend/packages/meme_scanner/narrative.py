@@ -28,6 +28,20 @@ def _settings(audit_output: Path | None, timeout: int, chain: str) -> Any:
         "gpt_timeout": timeout,
         "writer_base_url": os.getenv("MEME_FAST_WRITER_BASE_URL") or os.getenv("ODAILY_LLM_BASE_URL") or "",
         "writer_api_key": os.getenv("MEME_FAST_WRITER_API_KEY") or os.getenv("ODAILY_LLM_API_KEY") or "",
+        "writer_reasoning_effort": (os.getenv("MEME_FAST_WRITER_REASONING_EFFORT") or "none").strip(),
+        "writer_fallback_model": (os.getenv("MEME_FAST_WRITER_FALLBACK_MODEL") or "").strip(),
+        "writer_fallback_base_url": (
+            os.getenv("MEME_FAST_WRITER_FALLBACK_BASE_URL") or os.getenv("ODAILY_LLM_BASE_URL") or ""
+        ).strip(),
+        "writer_fallback_api_key": (
+            os.getenv("MEME_FAST_WRITER_FALLBACK_API_KEY")
+            or os.getenv("LITELLM_MASTER_KEY")
+            or os.getenv("ODAILY_LLM_API_KEY")
+            or ""
+        ).strip(),
+        "writer_fallback_reasoning_effort": (
+            os.getenv("MEME_FAST_WRITER_FALLBACK_REASONING_EFFORT") or ""
+        ).strip(),
         "symbol": "",
     })()
 

@@ -51,7 +51,7 @@
 .venv/bin/python backend/src/main.py hyperliquid-news run-naming --batch-size 4 --once
 ```
 
-每批有界领取，最多四个模型请求并发；有待处理地址时连续处理各批，空队列每30秒检查。模型请求在SQLite事务外执行，提交前复核领取令牌、人工锁、拉黑和持仓事实。结构或证据校验失败时由同一个Luna模型修正重试一次，仍失败则保留错误并延迟一小时重试；中途退出的领取可在租约超时后恢复。成功记录下次检查为七天后。模型固定为 `gpt-6-luna`，使用现有 `load_x_processing_settings()` 的LLM凭证、接口样式、超时和重试配置，不另读历史数据库配置。
+每批有界领取，最多四个模型请求并发；有待处理地址时连续处理各批，空队列每30秒检查。模型请求在SQLite事务外执行，提交前复核领取令牌、人工锁、拉黑和持仓事实。结构或证据校验失败时由同模型修正重试一次，仍失败则保留错误并延迟一小时重试；中途退出的领取可在租约超时后恢复。成功记录下次检查为七天后。默认模型 `gpt-6-luna`、`reasoning_effort=low`，支持通过 `HYPERLIQUID_NAMING_MODEL`、`HYPERLIQUID_NAMING_REASONING_EFFORT` 及 `HYPERLIQUID_NAMING_OPENAI_BASE_URL` / `API_KEY` 切换（如 `odaily-deepseek-fast` + `low`）；未单独覆盖时沿用 `load_x_processing_settings()` 的 LLM 凭证与接口样式，不另读历史数据库配置。
 
 常驻服务模板 `deploy/odaily-hyperliquid-naming.service`，由官方服务器systemd运行，使用生产 `.env` 与独立Hyperliquid库；不在本地启动产品worker。GitHub提交推送后由官方服务器fast-forward同步代码，再安装服务模板并启动。前端由Vercel随GitHub提交部署。
 

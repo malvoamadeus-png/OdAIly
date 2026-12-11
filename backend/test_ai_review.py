@@ -370,3 +370,34 @@ def test_daily_run_uses_three_day_window_and_continues_beyond_one_batch():
             assert service.run_if_due(now=at_six + timedelta(hours=1))["status"] == "already_ran"
         finally:
             service.close()
+
+
+def test_ai_review_analyzer_supports_deepseek_model_and_disabled_thinking(monkeypatch):
+    from packages.ai_review import AIReviewAnalyzer
+
+    monkeypatch.setenv("AI_REVIEW_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
+    monkeypatch.setenv("AI_REVIEW_OPENAI_API_KEY", "litellm-test-key")
+    monkeypatch.setenv("AI_REVIEW_MODEL", "odaily-deepseek-fast")
+    monkeypatch.setenv("AI_REVIEW_REASONING_EFFORT", "none")
+
+    captured: dict[str, object] = {}
+
+    def _fake_post(url: str, key: str, body: bytes, timeout: float) -> dict[str, object]:
+        captured["url"] = url
+        captured["body"] = json.loads(body.decode("utf-8"))
+        return {
+            "model": "odaily-deepseek-fast",
+            "choices": [{"message": {"content": '{"recommendation":"priority","reason":"持续一手披露"}'}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+        }
+
+    analyzer = AIReviewAnalyzer(post_json=_fake_post)
+    result = analyzer.analyze(
+        {"title": "Sample", "category": "competitor_first_ai", "evidence": [{"originSources": [{"url": "https://origin.example"}]}]},
+        [],
+    )
+    assert captured["url"] == "http://127.0.0.1:4000/v1/chat/completions"
+    assert captured["body"]["model"] == "odaily-deepseek-fast"
+    assert captured["body"]["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in captured["body"]
+    assert result["recommendation"] == "priority"

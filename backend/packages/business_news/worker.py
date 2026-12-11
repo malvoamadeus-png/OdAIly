@@ -15,7 +15,11 @@ from dotenv import load_dotenv
 from packages.common.config import DEFAULT_GPT_WRITER_MODEL, load_x_processing_settings
 from packages.editor_plugin_feed_writer import LocalEditorPluginFeedWriter
 from packages.publisher import PushClient
-from packages.x_processing.ai_client import OpenAIResponsesClient, TextGenerationClient
+from packages.x_processing.ai_client import (
+    OpenAIResponsesClient,
+    TextGenerationClient,
+    generate_text_with_fallback,
+)
 from packages.x_processing.formatter import format_brief, parse_draft_output
 
 from .repository import create_business_news_repository
@@ -171,10 +175,14 @@ class BusinessNewsProcessor:
         model: str,
         push_client: PushClient,
         feed_writer: LocalEditorPluginFeedWriter,
+        fallback_model: str | None = None,
+        fallback_reasoning_effort: str | None = None,
     ) -> None:
         self.repository = repository
         self.ai_client = ai_client
         self.model = model
+        self.fallback_model = (fallback_model or "").strip() or None
+        self.fallback_reasoning_effort = (fallback_reasoning_effort or "").strip() or None
         self.push_client = push_client
         self.feed_writer = feed_writer
 
@@ -317,12 +325,16 @@ class BusinessNewsProcessor:
             f"原文链接（仅供上下文，禁止输出进标题或正文）：{source_url or '无'}\n"
             f"客户原文：\n<material>\n{material}\n</material>"
         )
-        raw = self.ai_client.generate_text(
-            model=self.model,
+        generation_result = generate_text_with_fallback(
+            self.ai_client,
+            primary_model=self.model,
             prompt=prompt,
             text_format=BUSINESS_NEWS_JSON_SCHEMA,
             reasoning_effort="low",
+            fallback_model=self.fallback_model,
+            fallback_reasoning_effort=self.fallback_reasoning_effort,
         )
+        raw = generation_result.raw_output
         result = json.loads(raw)
         classification = result.get("classification")
         reason = str(result.get("reason") or "").strip()[:200]
@@ -485,6 +497,8 @@ def build_business_telegram_worker() -> BusinessTelegramWorker:
         repository=repository,
         ai_client=ai_client,
         model=os.getenv("BUSINESS_NEWS_MODEL") or settings.writer_model or DEFAULT_GPT_WRITER_MODEL,
+        fallback_model=os.getenv("BUSINESS_NEWS_FALLBACK_MODEL") or None,
+        fallback_reasoning_effort=os.getenv("BUSINESS_NEWS_FALLBACK_REASONING_EFFORT") or None,
         push_client=push_client,
         feed_writer=LocalEditorPluginFeedWriter(),
     )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -123,14 +124,19 @@ def build_mixed_source_prompt(
 
 
 def build_mixed_source_classifier(settings: XProcessingSettings) -> MixedSourceClassifier:
-    if not settings.openai_api_key:
+    api_key = (os.getenv("NON_MAINSTREAM_CLASSIFIER_OPENAI_API_KEY") or "").strip() or settings.openai_api_key
+    if not api_key:
         raise ValueError("OPENAI_API_KEY is required for mixed source classification")
+    base_url = (os.getenv("NON_MAINSTREAM_CLASSIFIER_OPENAI_BASE_URL") or "").strip() or str(settings.openai_base_url)
+    api_style = (os.getenv("NON_MAINSTREAM_CLASSIFIER_OPENAI_API_STYLE") or "").strip() or settings.openai_api_style
+    model = (os.getenv("NON_MAINSTREAM_CLASSIFIER_MODEL") or "").strip() or settings.writer_model
+    reasoning_effort = (os.getenv("NON_MAINSTREAM_CLASSIFIER_REASONING_EFFORT") or "").strip() or None
     client = OpenAIResponsesClient(
-        api_key=settings.openai_api_key,
-        base_url=str(settings.openai_base_url),
-        api_style=settings.openai_api_style,
+        api_key=api_key,
+        base_url=base_url,
+        api_style=api_style,
         timeout_seconds=settings.request_timeout_seconds,
         max_attempts=settings.retry.max_attempts,
         backoff_seconds=settings.retry.backoff_seconds,
     )
-    return MixedSourceClassifier(client=client, model=settings.writer_model, reasoning_effort=None)
+    return MixedSourceClassifier(client=client, model=model, reasoning_effort=reasoning_effort)

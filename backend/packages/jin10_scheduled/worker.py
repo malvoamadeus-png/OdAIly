@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from datetime import UTC, datetime
 from typing import Any
@@ -106,11 +107,13 @@ class ScheduledJin10Worker:
         try:
             if self.judge is None:
                 self.judge = create_judge_ai_client(self.settings, timeout_seconds=20, max_attempts=1)
+            judge_model = (os.getenv("JIN10_SCHEDULED_MODEL") or "").strip() or self.settings.judge_model
+            judge_effort = (os.getenv("JIN10_SCHEDULED_REASONING_EFFORT") or "").strip() or self.settings.judge_reasoning_effort
             raw = self.judge.generate_text(
-                model=self.settings.judge_model,
+                model=judge_model,
                 prompt=build_review_prompt(rows, context),
                 text_format=REVIEW_SCHEMA,
-                reasoning_effort=self.settings.judge_reasoning_effort,
+                reasoning_effort=judge_effort,
             )
             decisions = parse_review(raw, len(rows))
         except Exception as exc:

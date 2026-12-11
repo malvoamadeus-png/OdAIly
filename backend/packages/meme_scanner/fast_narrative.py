@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 import requests
 
+from packages.common.llm_compat import apply_chat_reasoning_params
 from . import narrative_v2
 
 
@@ -157,31 +158,29 @@ def compose_reader_text(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def write_json_with_metrics(
+def _request_chat_json(
     prompt: str,
     *,
     model: str,
     timeout: int,
     base_url: str,
     api_key: str,
+    reasoning_effort: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    if not base_url:
-        raise RuntimeError("MEME_FAST_WRITER_BASE_URL is required")
-    if not api_key:
-        raise RuntimeError("MEME_FAST_WRITER_API_KEY is required")
     started = time.perf_counter()
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Return only a valid JSON object without Markdown fences."},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.2,
+    }
+    apply_chat_reasoning_params(body, model=model, reasoning_effort=reasoning_effort)
     response = requests.post(
         f"{base_url.rstrip('/')}/chat/completions",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={
-            "model": model,
-            "messages": [
-                {"role": "system", "content": "Return only a valid JSON object without Markdown fences."},
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.2,
-            "reasoning_effort": "none",
-        },
+        json=body,
         timeout=timeout,
     )
     response.raise_for_status()
@@ -196,6 +195,47 @@ def write_json_with_metrics(
         narrative_v2.extract_json_object(content, "Luna"),
         narrative_v2.performance_entry("", started, data),
     )
+
+
+def write_json_with_metrics(
+    prompt: str,
+    *,
+    model: str,
+    timeout: int,
+    base_url: str,
+    api_key: str,
+    reasoning_effort: str = "none",
+    fallback_model: str = "",
+    fallback_base_url: str = "",
+    fallback_api_key: str = "",
+    fallback_reasoning_effort: str = "",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not base_url:
+        raise RuntimeError("MEME_FAST_WRITER_BASE_URL is required")
+    if not api_key:
+        raise RuntimeError("MEME_FAST_WRITER_API_KEY is required")
+    try:
+        return _request_chat_json(
+            prompt,
+            model=model,
+            timeout=timeout,
+            base_url=base_url,
+            api_key=api_key,
+            reasoning_effort=reasoning_effort,
+        )
+    except Exception:
+        if fallback_model and fallback_base_url and fallback_api_key and (
+            fallback_model != model or fallback_base_url.rstrip("/") != base_url.rstrip("/")
+        ):
+            return _request_chat_json(
+                prompt,
+                model=fallback_model,
+                timeout=timeout,
+                base_url=fallback_base_url,
+                api_key=fallback_api_key,
+                reasoning_effort=fallback_reasoning_effort or reasoning_effort,
+            )
+        raise
 
 
 def run(
@@ -285,6 +325,11 @@ def run(
                 timeout=args.gpt_timeout,
                 base_url=getattr(args, "writer_base_url", "") or os.getenv("ODAILY_LLM_BASE_URL") or "",
                 api_key=getattr(args, "writer_api_key", "") or os.getenv("ODAILY_LLM_API_KEY") or "",
+                reasoning_effort=getattr(args, "writer_reasoning_effort", "none") or "none",
+                fallback_model=getattr(args, "writer_fallback_model", "") or "",
+                fallback_base_url=getattr(args, "writer_fallback_base_url", "") or "",
+                fallback_api_key=getattr(args, "writer_fallback_api_key", "") or "",
+                fallback_reasoning_effort=getattr(args, "writer_fallback_reasoning_effort", "") or "",
             )
         except Exception as exc:
             raise narrative_v2.NarrativeStageError("final_writer", exc) from exc

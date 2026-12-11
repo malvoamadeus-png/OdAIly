@@ -14,6 +14,8 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
+from packages.common.llm_compat import apply_chat_reasoning_params
+
 BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 DAILY_TOKEN_LIMIT = 50_000_000
 REVIEW_LOOKBACK_DAYS = 3
@@ -475,16 +477,20 @@ class AIReviewRepository:
 class AIReviewAnalyzer:
     def __init__(self, *, post_json: Callable[[str, str, bytes, float], dict[str, Any]] | None = None) -> None:
         self.base_url = (
-            os.getenv("X_AGENT_OPENAI_BASE_URL") or os.getenv("ODAILY_LLM_BASE_URL")
-            or os.getenv("OPENAI_BASE_URL") or ""
+            os.getenv("AI_REVIEW_OPENAI_BASE_URL")
+            or os.getenv("X_AGENT_OPENAI_BASE_URL")
+            or os.getenv("ODAILY_LLM_BASE_URL")
+            or os.getenv("OPENAI_BASE_URL")
+            or ""
         ).rstrip("/")
-        explicit_key = os.getenv("X_AGENT_OPENAI_API_KEY") or ""
+        explicit_key = os.getenv("AI_REVIEW_OPENAI_API_KEY") or os.getenv("X_AGENT_OPENAI_API_KEY") or ""
         local_route = self.base_url.startswith(("http://127.0.0.1:", "http://localhost:", "https://127.0.0.1:", "https://localhost:"))
         self.api_key = explicit_key or (
             (os.getenv("LITELLM_MASTER_KEY") or os.getenv("ODAILY_LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
             if local_route else (os.getenv("ODAILY_LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
         )
-        self.model = "gpt-6-luna"
+        self.model = (os.getenv("AI_REVIEW_MODEL") or "gpt-6-luna").strip()
+        self.reasoning_effort = (os.getenv("AI_REVIEW_REASONING_EFFORT") or "none").strip()
         self.timeout = 60.0
         self.post_json = post_json or self._post_json
 
@@ -519,11 +525,14 @@ class AIReviewAnalyzer:
             "item": {"title": item["title"], "category": item["category"], "evidence": evidence},
             "similar_human_decisions": examples,
         })
-        body = json.dumps(
-            {"model": self.model, "temperature": 0.1, "max_tokens": OUTPUT_TOKEN_RESERVE, "reasoning_effort": "none",
-             "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]},
-            ensure_ascii=False,
-        ).encode()
+        request_body: dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.1,
+            "max_tokens": OUTPUT_TOKEN_RESERVE,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        }
+        apply_chat_reasoning_params(request_body, model=self.model, reasoning_effort=self.reasoning_effort)
+        body = json.dumps(request_body, ensure_ascii=False).encode()
         response = self.post_json(f"{self.base_url}/chat/completions", self.api_key, body, self.timeout)
         content = str((((response.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
         match = re.search(r"\{[\s\S]*\}", content)

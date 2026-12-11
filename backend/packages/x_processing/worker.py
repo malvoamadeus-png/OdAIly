@@ -33,7 +33,12 @@ from packages.newsflash_priority import (
 from packages.x_capture.naming import choose_effective_author_name
 from packages.x_capture.repository import XCaptureRepository
 
-from .ai_client import OpenAIResponsesClient, TextGenerationClient, create_judge_ai_client
+from .ai_client import (
+    OpenAIResponsesClient,
+    TextGenerationClient,
+    create_judge_ai_client,
+    generate_text_with_fallback,
+)
 from .formatter import format_brief, parse_draft_output
 from .hyperliquid_trade_recall import TRADE_FACT_KEY, add_trade_alias, build_trade_fact, trade_recall_candidates
 from .known_title_subjects_config import load_known_title_subject_names
@@ -1317,12 +1322,16 @@ class XProcessingWorker:
                 "schema": EVENT_TRACKING_WRITER_JSON_SCHEMA if include_priority else WRITER_JSON_SCHEMA,
             },
         )
-        raw_output = self._get_ai_client().generate_text(
-            model=self.settings.writer_model,
+        write_result = generate_text_with_fallback(
+            self._get_ai_client(),
+            primary_model=self.settings.writer_model,
             prompt=input_prompt,
             text_format=EVENT_TRACKING_WRITER_JSON_SCHEMA if include_priority else WRITER_JSON_SCHEMA,
             reasoning_effort=reasoning_effort,
+            fallback_model=self.settings.writer_fallback_model,
+            fallback_reasoning_effort=self.settings.writer_fallback_reasoning_effort,
         )
+        raw_output = write_result.raw_output
         self._record_attempt_response(raw_output)
         structured = parse_structured_writer_output(
             raw_output,
@@ -1356,7 +1365,7 @@ class XProcessingWorker:
             return
         complete_kwargs = dict(
             prompt=prompt,
-            model=self.settings.writer_model,
+            model=write_result.model,
             draft_title=structured.draft.title,
             draft_content=structured.draft.content,
             raw_output=raw_output,
@@ -1538,6 +1547,7 @@ class XProcessingWorker:
             )
             return
 
+        publisher_model_used = self.settings.publisher_model
         try:
             publisher_prompt = build_publisher_rule_prompt(task=task, pipeline=pipeline, profile=profile)
             self._record_attempt_context(
@@ -1547,12 +1557,17 @@ class XProcessingWorker:
                                "deny_rules": [rule.name for rule in deny_rules], "prompt": publisher_prompt,
                                "model": self.settings.publisher_model, "schema": PUBLISHER_DECISION_SCHEMA},
             )
-            raw_output = self._get_ai_client().generate_text(
-                model=self.settings.publisher_model,
+            publish_result = generate_text_with_fallback(
+                self._get_ai_client(),
+                primary_model=self.settings.publisher_model,
                 prompt=publisher_prompt,
                 text_format=PUBLISHER_DECISION_SCHEMA,
                 reasoning_effort=self.settings.publisher_reasoning_effort,
+                fallback_model=self.settings.publisher_fallback_model,
+                fallback_reasoning_effort=self.settings.publisher_fallback_reasoning_effort,
             )
+            publisher_model_used = publish_result.model
+            raw_output = publish_result.raw_output
             self._record_attempt_response(raw_output)
             publisher_decision_result = parse_publisher_decision(raw_output)
         except Exception as exc:
@@ -1560,7 +1575,7 @@ class XProcessingWorker:
             self.repository.complete_publish(
                 task.id,
                 publisher_channel=publisher_channel,
-                publisher_model=self.settings.publisher_model,
+                publisher_model=publisher_model_used,
                 publisher_category=None,
                 publisher_decision="failed",
                 publisher_reason_code="model_failed",
@@ -1624,7 +1639,7 @@ class XProcessingWorker:
             self.repository.complete_publish(
                 task.id,
                 publisher_channel=publisher_channel,
-                publisher_model=self.settings.publisher_model,
+                publisher_model=publisher_model_used,
                 publisher_category=None,
                 publisher_decision="failed",
                 publisher_reason_code="push_failed",
@@ -1642,7 +1657,7 @@ class XProcessingWorker:
         self.repository.complete_publish(
             task.id,
             publisher_channel=publisher_channel,
-            publisher_model=self.settings.publisher_model,
+            publisher_model=publisher_model_used,
             publisher_category=None,
             publisher_decision="auto_publish" if should_publish else "manual_review",
             publisher_reason_code=publisher_reason_code_for_publish_decision(

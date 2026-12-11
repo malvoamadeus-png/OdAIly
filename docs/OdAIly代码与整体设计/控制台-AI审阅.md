@@ -25,7 +25,7 @@ AI 判断原始信源是否值得持续关注，而不是判断竞品是否值�
 
 ## 用量与失败
 
-事件研究每日最多 **50,000,000 tokens**。分析前按本地 token 估算和输出上限预留预算；模型返回 usage 时按输入、输出 token 结算，缺失时估算。预算耗尽的队列顺延到下一北京时间日期。默认使用 `gpt-6-luna`，思考等级为 `none`；模型路由或返回失败时记录失败并最多重试三次。
+事件研究每日最多 **50,000,000 tokens**。分析前按本地 token 估算和输出上限预留预算；模型返回 usage 时按输入、输出 token 结算，缺失时估算。预算耗尽的队列顺延到下一北京时间日期。默认模型与路由由 `AI_REVIEW_MODEL`（默认 `gpt-6-luna`，可设为 `odaily-deepseek-fast`）、`AI_REVIEW_REASONING_EFFORT`（默认 `none`，DeepSeek 下自动转 `thinking: {"type": "disabled"}`）与 `AI_REVIEW_OPENAI_BASE_URL` / `AI_REVIEW_OPENAI_API_KEY` 控制；模型路由或返回失败时记录失败并最多重试三次。
 
 AI 不修改事件、账号配置或发布状态。人工决定只作为后续同类信源判断的有限示例，不自动改写规则或执行微调。
 

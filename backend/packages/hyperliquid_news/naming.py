@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
@@ -675,20 +676,24 @@ class NamingWorker:
     ai_client: TextGenerationClient | None = None
     model: str = DEFAULT_MODEL
     batch_size: int = 4
+    reasoning_effort: str = "low"
 
     def _client(self) -> TextGenerationClient:
         if self.ai_client: return self.ai_client
         settings = load_x_processing_settings()
-        if not settings.openai_api_key: raise RuntimeError("Missing OPENAI_API_KEY")
-        return OpenAIResponsesClient(api_key=settings.openai_api_key, base_url=str(settings.openai_base_url),
-            api_style=settings.openai_api_style, timeout_seconds=settings.writer_request_timeout_seconds,
+        api_key = (os.getenv("HYPERLIQUID_NAMING_OPENAI_API_KEY") or "").strip() or settings.openai_api_key
+        if not api_key: raise RuntimeError("Missing OPENAI_API_KEY")
+        base_url = (os.getenv("HYPERLIQUID_NAMING_OPENAI_BASE_URL") or "").strip() or str(settings.openai_base_url)
+        api_style = (os.getenv("HYPERLIQUID_NAMING_OPENAI_API_STYLE") or "").strip() or settings.openai_api_style
+        return OpenAIResponsesClient(api_key=api_key, base_url=base_url,
+            api_style=api_style, timeout_seconds=settings.writer_request_timeout_seconds,
             max_attempts=settings.retry.max_attempts, backoff_seconds=settings.retry.backoff_seconds)
 
     def _choose(self, profile: dict[str, Any], address: str) -> dict[str, Any]:
         client = self._client()
         prompt = _prompt(profile)
         for attempt in range(2):
-            text = client.generate_text(model=self.model, prompt=prompt, text_format=NAMING_SCHEMA, reasoning_effort="low")
+            text = client.generate_text(model=self.model, prompt=prompt, text_format=NAMING_SCHEMA, reasoning_effort=self.reasoning_effort)
             try:
                 result = parse_result(text, address)
                 dimensions = {item["evidence_id"]: item for item in profile["dimensions"]}

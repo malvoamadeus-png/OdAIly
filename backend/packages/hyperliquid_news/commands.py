@@ -214,18 +214,24 @@ def run_command(args: Any) -> int:
         print(encode(EventDispatcher(store, pipeline_database_path=pipeline_path).dispatch(
             limit=args.limit, event_keys=args.event_keys)))
     elif action == 'run-naming':
+        import os
         import time
         from .naming import NamingWorker, create_naming_store, DEFAULT_MODEL
         from packages.common.config import load_x_processing_settings
         from packages.x_processing.ai_client import OpenAIResponsesClient
         settings = load_x_processing_settings()
-        if not settings.openai_api_key:
+        api_key = (os.getenv('HYPERLIQUID_NAMING_OPENAI_API_KEY') or '').strip() or settings.openai_api_key
+        if not api_key:
             raise RuntimeError('Missing OPENAI_API_KEY')
         store.initialize()
-        client = OpenAIResponsesClient(api_key=settings.openai_api_key, base_url=str(settings.openai_base_url),
-            api_style=settings.openai_api_style, timeout_seconds=settings.writer_request_timeout_seconds,
+        base_url = (os.getenv('HYPERLIQUID_NAMING_OPENAI_BASE_URL') or '').strip() or str(settings.openai_base_url)
+        api_style = (os.getenv('HYPERLIQUID_NAMING_OPENAI_API_STYLE') or '').strip() or settings.openai_api_style
+        naming_model = (os.getenv('HYPERLIQUID_NAMING_MODEL') or '').strip() or DEFAULT_MODEL
+        naming_effort = (os.getenv('HYPERLIQUID_NAMING_REASONING_EFFORT') or '').strip() or 'low'
+        client = OpenAIResponsesClient(api_key=api_key, base_url=base_url,
+            api_style=api_style, timeout_seconds=settings.writer_request_timeout_seconds,
             max_attempts=settings.retry.max_attempts, backoff_seconds=settings.retry.backoff_seconds)
-        worker = NamingWorker(store, create_naming_store(path), ai_client=client, model=DEFAULT_MODEL, batch_size=args.batch_size)
+        worker = NamingWorker(store, create_naming_store(path), ai_client=client, model=naming_model, batch_size=args.batch_size, reasoning_effort=naming_effort)
         while True:
             report = worker.run_once()
             print(encode(report), flush=True)

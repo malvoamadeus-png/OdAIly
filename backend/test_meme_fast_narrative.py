@@ -85,3 +85,50 @@ def test_fast_narrative_skips_writer_when_all_sources_are_empty(tmp_path):
     writer.assert_not_called()
     assert result["status"] == "empty"
     assert result["decision_code"] == "no_materials"
+
+
+def test_write_json_with_metrics_falls_back_to_deepseek_on_primary_error():
+    seen_calls: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, object]):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    def _fake_post(url: str, headers: dict[str, str], json: dict[str, object], timeout: int):
+        seen_calls.append((url, json))
+        if json["model"] == "gpt-6-luna":
+            return _FakeResp(503, {})
+        return _FakeResp(
+            200,
+            {
+                "model": "odaily-deepseek-auditor",
+                "choices": [{"message": {"content": '{"reader_text":"ok"}'}}],
+            },
+        )
+
+    with patch.object(fast_narrative.requests, "post", side_effect=_fake_post):
+        parsed, _metric = fast_narrative.write_json_with_metrics(
+            "prompt",
+            model="gpt-6-luna",
+            timeout=15,
+            base_url="http://127.0.0.1:8317/v1",
+            api_key="relay-key",
+            fallback_model="odaily-deepseek-auditor",
+            fallback_base_url="http://127.0.0.1:4000/v1",
+            fallback_api_key="litellm-key",
+            fallback_reasoning_effort="max",
+        )
+
+    assert parsed == {"reader_text": "ok"}
+    assert seen_calls[0][0] == "http://127.0.0.1:8317/v1/chat/completions"
+    assert seen_calls[1][0] == "http://127.0.0.1:4000/v1/chat/completions"
+    assert seen_calls[1][1]["model"] == "odaily-deepseek-auditor"
+    assert seen_calls[1][1]["reasoning_effort"] == "max"

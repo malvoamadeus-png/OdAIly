@@ -17,6 +17,7 @@ DEFAULT_DEEPSEEK_FAST_MODEL = "odaily-deepseek-fast"
 DEFAULT_GPT_WRITER_MODEL = "odaily-gpt-writer"
 DEFAULT_DEEPSEEK_REVIEW_MODEL = "odaily-deepseek-review"
 DEFAULT_GPT_AUDITOR_MODEL = "odaily-gpt-auditor"
+DEFAULT_DEEPSEEK_AUDITOR_MODEL = "odaily-deepseek-auditor"
 DEFAULT_EXTERNAL_MEDIA_ALERT_DOMAIN_JUDGE_MODEL = "gpt-6-luna"
 DEFAULT_AI_REQUEST_TIMEOUT_SECONDS = 90.0
 
@@ -323,9 +324,13 @@ class XProcessingSettings(BaseModel):
     judge_reasoning_effort: str = "low"
     writer_model: str = DEFAULT_GPT_WRITER_MODEL
     writer_reasoning_effort: str = "medium"
+    writer_fallback_model: str | None = None
+    writer_fallback_reasoning_effort: str | None = None
     hyperliquid_writer_reasoning_effort: str = "high"
     publisher_model: str = DEFAULT_GPT_WRITER_MODEL
     publisher_reasoning_effort: str = "medium"
+    publisher_fallback_model: str | None = None
+    publisher_fallback_reasoning_effort: str | None = None
     dashscope_api_key: str | None = None
     search_embedding_model: str = "text-embedding-v4"
     search_embedding_base_url: HttpUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -472,9 +477,17 @@ def load_x_processing_settings() -> XProcessingSettings:
         "judge_reasoning_effort": os.getenv("X_PROCESS_JUDGE_REASONING_EFFORT") or "low",
         "writer_model": _llm_writer_model("X_PROCESS_WRITER_MODEL"),
         "writer_reasoning_effort": os.getenv("X_PROCESS_WRITER_REASONING_EFFORT") or "medium",
+        "writer_fallback_model": (os.getenv("X_PROCESS_WRITER_FALLBACK_MODEL") or "").strip() or None,
+        "writer_fallback_reasoning_effort": (
+            (os.getenv("X_PROCESS_WRITER_FALLBACK_REASONING_EFFORT") or "").strip() or None
+        ),
         "hyperliquid_writer_reasoning_effort": os.getenv("X_PROCESS_HYPERLIQUID_WRITER_REASONING_EFFORT") or "high",
         "publisher_model": _llm_writer_model("X_PROCESS_PUBLISHER_MODEL"),
         "publisher_reasoning_effort": os.getenv("X_PROCESS_PUBLISHER_REASONING_EFFORT") or "medium",
+        "publisher_fallback_model": (os.getenv("X_PROCESS_PUBLISHER_FALLBACK_MODEL") or "").strip() or None,
+        "publisher_fallback_reasoning_effort": (
+            (os.getenv("X_PROCESS_PUBLISHER_FALLBACK_REASONING_EFFORT") or "").strip() or None
+        ),
         "dashscope_api_key": os.getenv("DASHSCOPE_API_KEY") or None,
         "search_embedding_model": os.getenv("SEARCH_EMBEDDING_MODEL") or "text-embedding-v4",
         "search_embedding_base_url": os.getenv("SEARCH_EMBEDDING_BASE_URL") or "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -637,6 +650,7 @@ class CompetitorMonitorSettings(BaseModel):
     openai_base_url: HttpUrl = "https://api.openai.com/v1"
     openai_api_style: Literal["responses", "chat_completions"] = "responses"
     event_review_model: str = DEFAULT_DEEPSEEK_FAST_MODEL
+    event_review_reasoning_effort: str | None = None
     dashscope_api_key: str | None = None
     event_embedding_model: str = "text-embedding-v4"
     event_embedding_base_url: HttpUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -667,9 +681,10 @@ def load_competitor_monitor_settings() -> CompetitorMonitorSettings:
             "backoff_seconds": float(os.getenv("COMPETITOR_BACKOFF_SECONDS") or 1.0),
         },
         "openai_api_key": _llm_api_key(),
-        "openai_base_url": _llm_base_url("X_PROCESS_OPENAI_BASE_URL"),
+        "openai_base_url": _llm_base_url("COMPETITOR_OPENAI_BASE_URL", "X_PROCESS_OPENAI_BASE_URL"),
         "openai_api_style": _llm_api_style("COMPETITOR_OPENAI_API_STYLE"),
         "event_review_model": _llm_fast_model("COMPETITOR_EVENT_REVIEW_MODEL"),
+        "event_review_reasoning_effort": (os.getenv("COMPETITOR_EVENT_REVIEW_REASONING_EFFORT") or "").strip() or None,
         "dashscope_api_key": os.getenv("DASHSCOPE_API_KEY") or None,
         "event_embedding_model": os.getenv("COMPETITOR_EVENT_EMBEDDING_MODEL") or os.getenv("SEARCH_EMBEDDING_MODEL") or "text-embedding-v4",
         "event_embedding_base_url": (

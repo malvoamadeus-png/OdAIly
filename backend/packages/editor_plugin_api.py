@@ -64,7 +64,11 @@ from packages.pipeline_timing import (
 )
 from packages.x_capture.repository import create_x_capture_repository
 from packages.x_capture.client import FXTwitterClient
-from packages.x_processing.ai_client import OpenAIResponsesClient, TextGenerationClient
+from packages.x_processing.ai_client import (
+    OpenAIResponsesClient,
+    TextGenerationClient,
+    generate_text_with_fallback,
+)
 from packages.x_processing.formatter import format_brief, parse_draft_output
 from packages.x_processing.models import DraftBrief, PromptTemplateVersion, TaskRecord
 from packages.publisher import PushClient
@@ -1744,11 +1748,18 @@ class EditorPluginNewsGenService:
                     "分别归属每句话的作者，明确区分被引用者与当前发帖者，不得把前序观点写成当前作者所说。"
                     "只使用带入的原文能支持的信息，不补写推测。\n"
                 )
-            raw_output = self._build_writer_ai_client(model=writer_model).generate_text(
-                model=writer_model,
+            fallback_model = (os.getenv("EDITOR_PLUGIN_WRITER_FALLBACK_MODEL") or "").strip() or None
+            fallback_effort = (os.getenv("EDITOR_PLUGIN_WRITER_FALLBACK_REASONING_EFFORT") or "").strip() or None
+            generation_result = generate_text_with_fallback(
+                self._build_writer_ai_client(model=writer_model),
+                primary_model=writer_model,
                 prompt=writer_prompt,
                 reasoning_effort=writer_reasoning_effort,
+                fallback_model=fallback_model,
+                fallback_reasoning_effort=fallback_effort,
+                fallback_client=self._build_writer_ai_client(model=fallback_model) if fallback_model else None,
             )
+            raw_output = generation_result.raw_output
             final = format_brief(parse_draft_output(raw_output))
             result_payload = {
                 "kind": "generate",

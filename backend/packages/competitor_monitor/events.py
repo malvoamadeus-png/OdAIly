@@ -397,11 +397,14 @@ class NewsflashEventAggregator:
         if similarity < self.settings.event_ai_review_threshold or self.ai_client is None:
             return None
         try:
-            raw_output = self.ai_client.generate_text(
-                model=self.settings.event_review_model,
-                prompt=build_event_review_prompt(left=left, right=right),
-                text_format=EVENT_REVIEW_SCHEMA,
-            )
+            kwargs: dict[str, Any] = {
+                "model": self.settings.event_review_model,
+                "prompt": build_event_review_prompt(left=left, right=right),
+                "text_format": EVENT_REVIEW_SCHEMA,
+            }
+            if self.settings.event_review_reasoning_effort:
+                kwargs["reasoning_effort"] = self.settings.event_review_reasoning_effort
+            raw_output = self.ai_client.generate_text(**kwargs)
             payload = parse_ai_review_output(raw_output)
         except Exception as exc:
             print(

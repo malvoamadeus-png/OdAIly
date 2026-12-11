@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from dataclasses import dataclass
 from decimal import ROUND_FLOOR, Decimal
@@ -154,10 +155,12 @@ class StockThemeClassifier:
         client: TextGenerationClient | None,
         model: str | None,
         knowledge: dict[str, InstrumentKnowledge] | None = None,
+        reasoning_effort: str = _THEME_REASONING_EFFORT,
     ) -> None:
         self.client = client
         self.model = model
         self.knowledge = knowledge if knowledge is not None else load_instrument_knowledge()
+        self.reasoning_effort = reasoning_effort
 
     @classmethod
     def from_environment(cls) -> StockThemeClassifier:
@@ -168,19 +171,25 @@ class StockThemeClassifier:
             knowledge = {}
         try:
             settings = load_x_processing_settings()
-            if not settings.openai_api_key:
+            api_key = (os.getenv("STOCK_MARKET_THEME_OPENAI_API_KEY") or "").strip() or settings.openai_api_key
+            if not api_key:
                 return cls(client=None, model=None, knowledge=knowledge)
+            base_url = (os.getenv("STOCK_MARKET_THEME_OPENAI_BASE_URL") or "").strip() or str(settings.openai_base_url)
+            api_style = (os.getenv("STOCK_MARKET_THEME_OPENAI_API_STYLE") or "").strip() or settings.openai_api_style
+            model = (os.getenv("STOCK_MARKET_THEME_MODEL") or "").strip() or settings.writer_model
+            effort = (os.getenv("STOCK_MARKET_THEME_REASONING_EFFORT") or "").strip() or _THEME_REASONING_EFFORT
             return cls(
                 client=OpenAIResponsesClient(
-                    api_key=settings.openai_api_key,
-                    base_url=str(settings.openai_base_url),
-                    api_style=settings.openai_api_style,
+                    api_key=api_key,
+                    base_url=base_url,
+                    api_style=api_style,
                     timeout_seconds=min(_THEME_REQUEST_TIMEOUT_SECONDS, settings.writer_request_timeout_seconds),
                     max_attempts=1,
                     backoff_seconds=0,
                 ),
-                model=settings.writer_model,
+                model=model,
                 knowledge=knowledge,
+                reasoning_effort=effort,
             )
         except Exception as exc:
             print(f"[stock-market] theme classifier unavailable error={type(exc).__name__}")
@@ -231,7 +240,7 @@ class StockThemeClassifier:
                 model=self.model,
                 prompt=prompt,
                 text_format=THEME_CLASSIFICATION_SCHEMA,
-                reasoning_effort=_THEME_REASONING_EFFORT,
+                reasoning_effort=self.reasoning_effort,
             )
         except Exception as exc:
             print(f"[stock-market] headline generation fallback error={type(exc).__name__} detail={exc}")
