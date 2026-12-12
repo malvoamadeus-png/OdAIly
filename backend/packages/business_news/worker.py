@@ -53,10 +53,26 @@ _BARE_URL_PATTERN = re.compile(
 )
 _TRAILING_URL_PUNCTUATION = "。！？；，、：,.!?;:)]）】》」”’\"'"
 _LINK_ONLY_PUNCTUATION = " \t\r\n.,!?;:，。；：！？、()[]{}<>（）【】《》\"'“”‘’「」『』"
+_LEADING_AT_LINE_PATTERN = re.compile(r"^[ \t\u3000]*@\S+")
+
+
+def _strip_leading_at_lines(material: str) -> str:
+    lines = material.strip().splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip() or _LEADING_AT_LINE_PATTERN.match(line):
+            index += 1
+            continue
+        break
+    return "\n".join(lines[index:]).strip()
 
 
 def _extract_explicit_headline(material: str) -> str | None:
-    paragraphs = re.split(r"\r?\n[ \t]*\r?\n", material.strip(), maxsplit=1)
+    stripped = _strip_leading_at_lines(material)
+    if not stripped:
+        return None
+    paragraphs = re.split(r"\r?\n[ \t]*\r?\n", stripped, maxsplit=1)
     if len(paragraphs) != 2:
         return None
     headline = paragraphs[0].strip()
@@ -311,7 +327,9 @@ class BusinessNewsProcessor:
             "若一条同时提产品事件和活动，只要产品事件可独立报道就优先 newsflash。"
             "已结束活动的奖励发放结果和明确数据可以是 newsflash；正在邀请用户参与活动则是 activity。"
             "纯数据/APR 报道不因出现质押奖励自动成为 activity。\n\n"
-            "newsflash 还需判断 writing_style：plain 尽量保留客户原貌；若原文首段是单行标题，且空行后才开始正文，"
+            "newsflash 还需判断 writing_style：plain 尽量保留客户原貌；"
+            "以 @XXX 开头的点名或提醒行（如 @Leoandcrypto 辛苦发布）不算标题也不算正文，判断首段标题和整理正文时直接忽略该行；"
+            "若忽略此类开头行后的原文首段是单行标题，且空行后才开始正文，"
             "title 必须与该标题逐字一致，不得改写、缩短或省略主体、品牌和归属关系。只有原文没有明确标题时才可概括标题。"
             "plain 正文保留原文全部事实、数字、归属、限定和观点，只修正必要的错字、语病、标点和格式；不得删减、总结或扩写。"
             "promotional 才脱水夸张宣传语。夸张词按语境去掉或弱化‘领先、首个、首发’，"

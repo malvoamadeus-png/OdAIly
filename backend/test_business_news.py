@@ -6,6 +6,7 @@ from pathlib import Path
 from packages.business_news.repository import BusinessNewsRepository
 from packages.business_news.worker import (
     BusinessNewsProcessor,
+    _extract_explicit_headline,
     business_telegram_bot_token,
     count_non_whitespace_without_urls,
     extract_urls,
@@ -147,9 +148,11 @@ class _FakeAI:
     def __init__(self, payload: dict[str, str]) -> None:
         self.payload = payload
         self.calls = 0
+        self.prompts: list[str] = []
 
     def generate_text(self, **kwargs) -> str:
         self.calls += 1
+        self.prompts.append(str(kwargs.get("prompt") or ""))
         return json.dumps(self.payload, ensure_ascii=False)
 
 
@@ -289,3 +292,77 @@ def test_article_is_retained_without_push_or_plugin_notice(tmp_path: Path) -> No
     assert row["writer2_title"] is None
     assert push.calls == []
     assert feed.notices == []
+
+
+def test_extract_explicit_headline_ignores_leading_at_mention_lines() -> None:
+    assert (
+        _extract_explicit_headline(
+            "@Leoandcrypto 辛苦发布\n\n\n"
+            "GPT-6.3 Astra 正式登陆 B.AI，API 与 Chat 双端同步开放\n\n"
+            "12 月 12 日，B.AI 平台宣布 OpenAI 最新旗舰推理模型 GPT-6.3 Astra 正式上线。"
+        )
+        == "GPT-6.3 Astra 正式登陆 B.AI，API 与 Chat 双端同步开放"
+    )
+    assert (
+        _extract_explicit_headline(
+            "@Leoandcrypto\n"
+            "@BTC_BTC2021 老师来了\n"
+            "Bitget 本周动态概览（12/4）\n\n"
+            "升级私人财富管理服务"
+        )
+        == "Bitget 本周动态概览（12/4）"
+    )
+    assert (
+        _extract_explicit_headline(
+            "@Leoandcrypto 辛苦发布\n\n"
+            "第一行正文没有空行分隔标题\n"
+            "第二行继续补充正文内容"
+        )
+        is None
+    )
+    assert _extract_explicit_headline("@Harbour11 老师 我们分发完成并已开放交易了，辛苦也发一下：") is None
+
+
+def test_plain_newsflash_skips_leading_at_mention_line_for_headline(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+    raw_text = (
+        "@Leoandcrypto 辛苦发布\n\n\n"
+        "GPT-6.3 Astra 正式登陆 B.AI，API 与 Chat 双端同步开放\n\n"
+        "12 月 12 日，B.AI 平台宣布 OpenAI 最新旗舰推理模型 GPT-6.3 Astra 正式上线，API 与 Chat 双端同步开放。"
+        "欢迎登录 chat.b.ai/chat 即刻体验。\n\n"
+        "链接：https://x.com/BAI_AGI/status/2131631911965728875"
+    )
+    repository.ingest_update(
+        _message_update(2, 2, text=raw_text),
+        source_urls=["https://x.com/BAI_AGI/status/2131631911965728875"],
+        own_bot_id="999",
+    )
+    item = repository.claim_pending(1)[0]
+    ai = _FakeAI(
+        {
+            "classification": "newsflash",
+            "reason": "B.AI 平台上线 GPT-6.3 Astra 属于产品发布快讯。",
+            "writing_style": "plain",
+            "title": "@Leoandcrypto 辛苦发布",
+            "content": "12 月 12 日，B.AI 平台宣布 OpenAI 最新旗舰推理模型 GPT-6.3 Astra 正式上线，API 与 Chat 双端同步开放。",
+        }
+    )
+    push = _FakePush()
+    feed = _FakeFeed()
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=ai,
+        model="odaily-gpt-writer",
+        push_client=push,  # type: ignore[arg-type]
+        feed_writer=feed,  # type: ignore[arg-type]
+    )
+
+    processor.process(item)
+
+    row = repository.list_dashboard({})["items"][0]
+    assert row["status"] == "backgrounded"
+    assert row["writer4_title"] == "GPT-6.3 Astra 正式登陆 B.AI，API 与 Chat 双端同步开放"
+    assert row["writer2_title"] == "GPT-6.3 Astra 正式登陆 B.AI，API 与 Chat 双端同步开放"
+    assert row["source_url"] == "https://x.com/BAI_AGI/status/2131631911965728875"
+    assert "以 @XXX 开头的点名或提醒行" in ai.prompts[0]
