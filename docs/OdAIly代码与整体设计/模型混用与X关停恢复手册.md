@@ -50,6 +50,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **OAuth 刚需与终稿写手** | | | | |
 | `odaily-fact-auditor`（事实核查） | `:8317` 直连 `gpt-6-luna`（Responses `web_search`） | `high` | 无（DeepSeek 无对应 `web_search`） | `FACT_AUDITOR_MODEL` / `FACT_AUDITOR_OPENAI_BASE_URL` / `FACT_AUDITOR_OPENAI_API_KEY` |
+| `odaily-editor-plugin-api` 浮士德 | `:8317` 直连 `gpt-6.1-terra`（Responses） | 文本 `medium` / 事实与归纳 `high` | 失败按时槽 / 5 分钟重试 | `AI_TEXT_SELF_UPGRADE_MODEL` / `AI_TEXT_SELF_UPGRADE_OPENAI_*` / `OPENAI_BASE_URL` |
 | `local-pipeline` 写稿 `write` | `:4000` `odaily-gpt-writer` (`gpt-6-luna`) | `medium`（Hyperliquid `high`） | `odaily-deepseek-auditor` (`max`) | `X_PROCESS_WRITER_MODEL` / `X_PROCESS_WRITER_FALLBACK_MODEL` / `X_PROCESS_WRITER_FALLBACK_REASONING_EFFORT` |
 | `odaily-editor-plugin-api` 手动生成 | `:4000` `odaily-gpt-writer`（常速） / `odaily-deepseek-fast`（快速） | `medium` / `low` | `odaily-deepseek-auditor` (`max`) | `X_PROCESS_WRITER_MODEL` / `EDITOR_PLUGIN_QUICK_GENERATE_WRITER_MODEL` / `EDITOR_PLUGIN_WRITER_FALLBACK_MODEL` |
 | `odaily-business-telegram` | `:4000` 继承 `odaily-gpt-writer` | `low` | `odaily-deepseek-auditor` (`max`) | `BUSINESS_NEWS_MODEL` / `BUSINESS_NEWS_FALLBACK_MODEL` / `BUSINESS_NEWS_FALLBACK_REASONING_EFFORT` |

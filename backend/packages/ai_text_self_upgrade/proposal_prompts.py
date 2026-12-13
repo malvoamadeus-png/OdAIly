@@ -34,7 +34,6 @@ PROPOSAL_SCHEMA = {
             },
         },
         "required": ["proposals"],
-        "maxProperties": 1,
     },
     "strict": True,
 }

@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 
-MODEL = "gpt-6-luna"
+MODEL = "gpt-6.1-terra"
 PROMPT_VERSION = "faust_v6"
+
+
+def resolve_model(override: str | None = None) -> str:
+    """Resolve the model name for Faust analysis and proposal induction."""
+    return (override or os.getenv("AI_TEXT_SELF_UPGRADE_MODEL") or MODEL).strip()
 OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "json_schema",
     "name": "odaily_ai_text_self_upgrade",

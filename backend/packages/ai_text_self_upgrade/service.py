@@ -2,21 +2,69 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from packages.auditor.repository import calculate_content_hash
 from packages.common.storage import connect_sqlite_readonly, load_storage_settings
 from packages.common.text import normalize_multiline_text
-from packages.x_processing.ai_client import TextGenerationClient
+from packages.x_processing.ai_client import OpenAIResponsesClient, TextGenerationClient
 from packages.x_processing.formatter import ODAILY_PREFIX, _normalize_content_spaces
 
-from .prompts import MODEL, OUTPUT_SCHEMA, PROMPT_VERSION, build_prompt, parse_output
+from .prompts import MODEL, OUTPUT_SCHEMA, PROMPT_VERSION, build_prompt, parse_output, resolve_model
 from .proposal_prompts import PROPOSAL_SCHEMA, apply_patch, build_proposal_prompt, parse_proposals
 from .repository import AITextSelfUpgradeRepository
+
+if TYPE_CHECKING:
+    from packages.common.config import XProcessingSettings
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def create_ai_text_self_upgrade_client(
+    x_settings: XProcessingSettings, *, timeout_seconds: float | None = None
+) -> OpenAIResponsesClient:
+    """Build the OpenAI client for Faust case review and prompt induction without inheriting search-review DeepSeek routing."""
+    api_key = (
+        os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or x_settings.openai_api_key
+        or ""
+    ).strip()
+    if not api_key:
+        raise RuntimeError("Missing AI text self-upgrade OpenAI API key")
+    base_url = (
+        os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_BASE_URL")
+        or os.getenv("OPENAI_BASE_URL")
+        or str(x_settings.openai_base_url)
+    ).strip()
+    api_style = (
+        os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_STYLE")
+        or os.getenv("OPENAI_API_STYLE")
+        or ("responses" if os.getenv("OPENAI_BASE_URL") else x_settings.openai_api_style)
+    ).strip()
+    chat_mode = (os.getenv("AI_TEXT_SELF_UPGRADE_CHAT_RESPONSE_FORMAT_MODE") or "json_schema").strip()
+    return OpenAIResponsesClient(
+        api_key=api_key,
+        base_url=base_url,
+        api_style=api_style,
+        timeout_seconds=timeout_seconds or x_settings.request_timeout_seconds,
+        max_attempts=x_settings.retry.max_attempts,
+        backoff_seconds=x_settings.retry.backoff_seconds,
+        omit_reasoning_effort=_env_bool("AI_TEXT_SELF_UPGRADE_OMIT_REASONING_EFFORT", False),
+        omit_response_format=_env_bool("AI_TEXT_SELF_UPGRADE_OMIT_RESPONSE_FORMAT", False),
+        chat_response_format_mode=chat_mode,
+        append_json_schema_to_prompt=_env_bool("AI_TEXT_SELF_UPGRADE_APPEND_JSON_SCHEMA_TO_PROMPT", False),
+    )
 
 
 PROMPT_PROPOSAL_CASE_BATCH_SIZE = 40
@@ -168,14 +216,14 @@ class AITextSelfUpgradeService:
         repository: AITextSelfUpgradeRepository,
         ai_client: TextGenerationClient,
         *,
-        model: str = MODEL,
+        model: str | None = None,
         manual_rejection_outbox: Any | None = None,
         prompt_repository: Any | None = None,
     ) -> None:
         self.primary_database_path = primary_database_path
         self.repository = repository
         self.ai_client = ai_client
-        self.model = model
+        self.model = resolve_model(model)
         self.manual_rejection_outbox = manual_rejection_outbox
         self.prompt_repository = prompt_repository
         self._proposal_activation_lock = threading.Lock()

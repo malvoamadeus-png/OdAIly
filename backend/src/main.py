@@ -1096,11 +1096,15 @@ def local_pipeline_server_command(args: argparse.Namespace) -> int:
 
 
 def ai_text_self_upgrade_replay_command(args: argparse.Namespace) -> int:
-    from packages.ai_text_self_upgrade import AITextSelfUpgradeRepository, PostgresAITextSelfUpgradeRepository, AITextSelfUpgradeService
+    from packages.ai_text_self_upgrade import (
+        AITextSelfUpgradeRepository,
+        AITextSelfUpgradeService,
+        PostgresAITextSelfUpgradeRepository,
+        create_ai_text_self_upgrade_client,
+    )
     from packages.common.storage import load_storage_settings
     from packages.editor_plugin_api import load_editor_plugin_api_settings
     from packages.system_observability.runtime import system_observability_directory
-    from packages.x_processing.ai_client import OpenAIResponsesClient
 
     since = datetime.fromisoformat(args.since)
     until = datetime.fromisoformat(args.until)
@@ -1109,20 +1113,9 @@ def ai_text_self_upgrade_replay_command(args: argparse.Namespace) -> int:
 
     x_settings = load_x_processing_settings()
     api_settings = load_editor_plugin_api_settings()
-    api_key = x_settings.search_ai_review_openai_api_key or x_settings.openai_api_key
-    if not api_key:
-        raise RuntimeError("Missing search AI review OpenAI API key")
-    client = OpenAIResponsesClient(
-        api_key=api_key,
-        base_url=str(x_settings.search_ai_review_openai_base_url or x_settings.openai_base_url),
-        api_style=x_settings.search_ai_review_openai_api_style or x_settings.openai_api_style,
+    client = create_ai_text_self_upgrade_client(
+        x_settings,
         timeout_seconds=api_settings.generation_timeout_seconds,
-        max_attempts=x_settings.retry.max_attempts,
-        backoff_seconds=x_settings.retry.backoff_seconds,
-        omit_reasoning_effort=x_settings.search_ai_review_omit_reasoning_effort,
-        omit_response_format=x_settings.search_ai_review_omit_response_format,
-        chat_response_format_mode=x_settings.search_ai_review_chat_response_format_mode,
-        append_json_schema_to_prompt=x_settings.search_ai_review_append_json_schema_to_prompt,
     )
     storage = load_storage_settings()
     paths = get_paths()
