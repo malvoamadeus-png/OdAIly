@@ -247,7 +247,7 @@ def test_batch_uses_gpt6luna_and_records_decisions_as_history() -> None:
         result = worker.run_due(now=datetime(2026, 11, 9, 8, 0, tzinfo=ZoneInfo("Asia/Shanghai")))
         assert result == {"cases_found": 1, "cases_completed": 1, "cases_failed": 0, "cases_unlinked": 0}
         assert len(client.calls) == 1
-        assert client.calls[0]["model"] == "gpt-6.1-terra"
+        assert client.calls[0]["model"] == "odaily-deepseek-auditor"
         assert client.calls[0]["reasoning_effort"] == "high"
         item = repository.list_items({"status": "pending"})["items"][0]
         assert item["verdict"] == "writer1_error"
@@ -801,11 +801,15 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
     monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_MODEL", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "relay-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8317/v1")
+    monkeypatch.setenv("ODAILY_LLM_API_KEY", "litellm-key")
+    monkeypatch.setenv("ODAILY_LLM_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.delenv("OPENAI_API_STYLE", raising=False)
     monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_STYLE", raising=False)
     monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_OMIT_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_CHAT_RESPONSE_FORMAT_MODE", raising=False)
+    monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_APPEND_JSON_SCHEMA_TO_PROMPT", raising=False)
 
     x_settings = XProcessingSettings(
         openai_api_key="litellm-key",
@@ -816,11 +820,21 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
         search_ai_review_openai_api_style="chat_completions",
         search_ai_review_omit_reasoning_effort=True,
     )
-    client = create_ai_text_self_upgrade_client(x_settings, timeout_seconds=90)
-    assert client.api_key == "relay-key"
-    assert client.base_url == "http://127.0.0.1:8317/v1"
-    assert client.api_style == "responses"
-    assert client.omit_reasoning_effort is False
+    deepseek_client = create_ai_text_self_upgrade_client(x_settings, timeout_seconds=90)
+    assert deepseek_client.api_key == "litellm-key"
+    assert deepseek_client.base_url == "http://127.0.0.1:4000/v1"
+    assert deepseek_client.api_style == "chat_completions"
+    assert deepseek_client.chat_response_format_mode == "json_object"
+    assert deepseek_client.append_json_schema_to_prompt is True
+    assert deepseek_client.omit_reasoning_effort is False
+
+    monkeypatch.setenv("AI_TEXT_SELF_UPGRADE_MODEL", "gpt-6.1-terra")
+    gpt_client = create_ai_text_self_upgrade_client(x_settings, timeout_seconds=90)
+    assert gpt_client.api_key == "relay-key"
+    assert gpt_client.base_url == "http://127.0.0.1:8317/v1"
+    assert gpt_client.api_style == "responses"
+    assert gpt_client.omit_reasoning_effort is False
+    monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_MODEL", raising=False)
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -841,7 +855,7 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
         ])
         repository = AITextSelfUpgradeRepository(root / "review.sqlite")
         service = AITextSelfUpgradeService(root / "main.sqlite", repository, fake)
-        assert service.model == "gpt-6.1-terra"
+        assert service.model == "odaily-deepseek-auditor"
 
         service._analyze({
             "source_type": "text_auditor",
@@ -861,9 +875,9 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
             "draft_title": "标题",
             "draft_content": "正文",
         })
-        assert fake.calls[0]["model"] == "gpt-6.1-terra"
+        assert fake.calls[0]["model"] == "odaily-deepseek-auditor"
         assert fake.calls[0]["reasoning_effort"] == "medium"
-        assert fake.calls[1]["model"] == "gpt-6.1-terra"
+        assert fake.calls[1]["model"] == "odaily-deepseek-auditor"
         assert fake.calls[1]["reasoning_effort"] == "high"
 
         due_now = datetime.fromisoformat(repository.prompt_proposal_schedule()["next_at"])
@@ -881,7 +895,7 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
         })
         repository.complete_analysis(
             "case-1",
-            model="gpt-6.1-terra",
+            model="odaily-deepseek-auditor",
             prompt_version="faust_v6",
             result={
                 "verdict": "auditor_false_positive",
@@ -897,7 +911,7 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
             )
         result = service.run_prompt_proposals_due(now=due_now)
         assert result == {"proposal_cases": 1, "prompt_proposals": 0}
-        assert fake.calls[2]["model"] == "gpt-6.1-terra"
+        assert fake.calls[2]["model"] == "odaily-deepseek-auditor"
         assert fake.calls[2]["reasoning_effort"] == "high"
 
     monkeypatch.setenv("AI_TEXT_SELF_UPGRADE_MODEL", "gpt-5.6-terra")

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from packages.auditor.repository import calculate_content_hash
+from packages.common.llm_compat import uses_deepseek_chat_compat
 from packages.common.storage import connect_sqlite_readonly, load_storage_settings
 from packages.common.text import normalize_multiline_text
 from packages.x_processing.ai_client import OpenAIResponsesClient, TextGenerationClient
@@ -31,28 +32,51 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def create_ai_text_self_upgrade_client(
-    x_settings: XProcessingSettings, *, timeout_seconds: float | None = None
+    x_settings: XProcessingSettings,
+    *,
+    timeout_seconds: float | None = None,
+    model: str | None = None,
 ) -> OpenAIResponsesClient:
-    """Build the OpenAI client for Faust case review and prompt induction without inheriting search-review DeepSeek routing."""
-    api_key = (
-        os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
-        or x_settings.openai_api_key
-        or ""
-    ).strip()
+    """Build the LLM client for Faust case review and prompt induction matching the resolved model provider."""
+    resolved_model = resolve_model(model)
+    is_deepseek = uses_deepseek_chat_compat(resolved_model)
+    if is_deepseek:
+        api_key = (
+            os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_KEY")
+            or os.getenv("ODAILY_LLM_API_KEY")
+            or os.getenv("LITELLM_MASTER_KEY")
+            or x_settings.openai_api_key
+            or ""
+        ).strip()
+        base_url = (
+            os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_BASE_URL")
+            or os.getenv("ODAILY_LLM_BASE_URL")
+            or str(x_settings.openai_base_url)
+        ).strip()
+        api_style = (os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_STYLE") or "chat_completions").strip()
+        chat_mode = (os.getenv("AI_TEXT_SELF_UPGRADE_CHAT_RESPONSE_FORMAT_MODE") or "json_object").strip()
+        append_schema = _env_bool("AI_TEXT_SELF_UPGRADE_APPEND_JSON_SCHEMA_TO_PROMPT", True)
+    else:
+        api_key = (
+            os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_KEY")
+            or os.getenv("OPENAI_API_KEY")
+            or x_settings.openai_api_key
+            or ""
+        ).strip()
+        base_url = (
+            os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_BASE_URL")
+            or os.getenv("OPENAI_BASE_URL")
+            or str(x_settings.openai_base_url)
+        ).strip()
+        api_style = (
+            os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_STYLE")
+            or os.getenv("OPENAI_API_STYLE")
+            or ("responses" if os.getenv("OPENAI_BASE_URL") else x_settings.openai_api_style)
+        ).strip()
+        chat_mode = (os.getenv("AI_TEXT_SELF_UPGRADE_CHAT_RESPONSE_FORMAT_MODE") or "json_schema").strip()
+        append_schema = _env_bool("AI_TEXT_SELF_UPGRADE_APPEND_JSON_SCHEMA_TO_PROMPT", False)
     if not api_key:
         raise RuntimeError("Missing AI text self-upgrade OpenAI API key")
-    base_url = (
-        os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_BASE_URL")
-        or os.getenv("OPENAI_BASE_URL")
-        or str(x_settings.openai_base_url)
-    ).strip()
-    api_style = (
-        os.getenv("AI_TEXT_SELF_UPGRADE_OPENAI_API_STYLE")
-        or os.getenv("OPENAI_API_STYLE")
-        or ("responses" if os.getenv("OPENAI_BASE_URL") else x_settings.openai_api_style)
-    ).strip()
-    chat_mode = (os.getenv("AI_TEXT_SELF_UPGRADE_CHAT_RESPONSE_FORMAT_MODE") or "json_schema").strip()
     return OpenAIResponsesClient(
         api_key=api_key,
         base_url=base_url,
@@ -63,7 +87,7 @@ def create_ai_text_self_upgrade_client(
         omit_reasoning_effort=_env_bool("AI_TEXT_SELF_UPGRADE_OMIT_REASONING_EFFORT", False),
         omit_response_format=_env_bool("AI_TEXT_SELF_UPGRADE_OMIT_RESPONSE_FORMAT", False),
         chat_response_format_mode=chat_mode,
-        append_json_schema_to_prompt=_env_bool("AI_TEXT_SELF_UPGRADE_APPEND_JSON_SCHEMA_TO_PROMPT", False),
+        append_json_schema_to_prompt=append_schema,
     )
 
 

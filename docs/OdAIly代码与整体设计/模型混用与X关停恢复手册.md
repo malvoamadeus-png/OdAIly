@@ -49,14 +49,10 @@
 | 服务 / 环节 | 主路由 / 模型 | 思考等级 | 回退（Fallback） | 控制环境变量（`/opt/OdAIly/.env`） |
 | :--- | :--- | :--- | :--- | :--- |
 | **OAuth 刚需与终稿写手** | | | | |
-| `odaily-fact-auditor`（事实核查） | `:8317` 直连 `gpt-6-luna`（Responses `web_search`） | `high` | 无（DeepSeek 无对应 `web_search`） | `FACT_AUDITOR_MODEL` / `FACT_AUDITOR_OPENAI_BASE_URL` / `FACT_AUDITOR_OPENAI_API_KEY` |
-| `odaily-editor-plugin-api` 浮士德 | `:8317` 直连 `gpt-6.1-terra`（Responses） | 文本 `medium` / 事实与归纳 `high` | 失败按时槽 / 5 分钟重试 | `AI_TEXT_SELF_UPGRADE_MODEL` / `AI_TEXT_SELF_UPGRADE_OPENAI_*` / `OPENAI_BASE_URL` |
-| `local-pipeline` 写稿 `write` | `:4000` `odaily-gpt-writer` (`gpt-6-luna`) | `medium`（Hyperliquid `high`） | `odaily-deepseek-auditor` (`max`) | `X_PROCESS_WRITER_MODEL` / `X_PROCESS_WRITER_FALLBACK_MODEL` / `X_PROCESS_WRITER_FALLBACK_REASONING_EFFORT` |
-| `odaily-editor-plugin-api` 手动生成 | `:4000` `odaily-gpt-writer`（常速） / `odaily-deepseek-fast`（快速） | `medium` / `low` | `odaily-deepseek-auditor` (`max`) | `X_PROCESS_WRITER_MODEL` / `EDITOR_PLUGIN_QUICK_GENERATE_WRITER_MODEL` / `EDITOR_PLUGIN_WRITER_FALLBACK_MODEL` |
-| `odaily-business-telegram` | `:4000` 继承 `odaily-gpt-writer` | `low` | `odaily-deepseek-auditor` (`max`) | `BUSINESS_NEWS_MODEL` / `BUSINESS_NEWS_FALLBACK_MODEL` / `BUSINESS_NEWS_FALLBACK_REASONING_EFFORT` |
-| `odaily-meme-scanner` 终稿写作 | `:8317` `gpt-6-luna`（叙事调研另走 `:8318` `grok-4.5`） | `none` | `:4000` `odaily-deepseek-auditor` (`max`) | `MEME_FAST_WRITER_MODEL` / `MEME_FAST_WRITER_FALLBACK_*` |
+| `odaily-fact-auditor`（事实核查） | **已停用（`disabled`）**，原 `:8317` 直连 `gpt-6-luna`（Responses `web_search`） | `high` | 无（DeepSeek 无对应 `web_search`） | `FACT_AUDITOR_MODEL` / `FACT_AUDITOR_OPENAI_BASE_URL` / `FACT_AUDITOR_OPENAI_API_KEY` |
 | `odaily-predict-html` | `:4000` 继承 `odaily-gpt-writer` | `medium` | 若切 DeepSeek 同享 `X_PROCESS_OPENAI_BASE_URL` | 复用 `X_PROCESS_WRITER_MODEL` |
 | **DeepSeek-Flash 分层筛选与审查** | | | | |
+| `odaily-editor-plugin-api` 浮士德 | `:4000` `odaily-deepseek-auditor` (`deepseek-flash`) | 文本 `medium` / 事实与归纳 `high` | 失败按时槽 / 5 分钟重试；支持 `AI_TEXT_SELF_UPGRADE_MODEL` 切回 GPT | `AI_TEXT_SELF_UPGRADE_MODEL` / `AI_TEXT_SELF_UPGRADE_OPENAI_*` / `ODAILY_LLM_BASE_URL` |
 | `local-pipeline` 价值初判 `judge` | `:4000` `odaily-deepseek-review` (`deepseek-flash`) | `high` | LiteLLM 重试 | `X_PROCESS_JUDGE_MODEL` / `X_PROCESS_JUDGE_REASONING_EFFORT=high` / `X_PROCESS_JUDGE_OMIT_REASONING_EFFORT=false` |
 | `local-pipeline` & 插件 `search_ai_review` | `:4000` `odaily-deepseek-fast` (`deepseek-flash`) | 关思考（`none` -> `thinking: disabled`） | LiteLLM 重试 | `SEARCH_AI_REVIEW_MODEL` / `SEARCH_AI_REVIEW_OPENAI_BASE_URL` / `SEARCH_AI_REVIEW_OMIT_REASONING_EFFORT=false` / `SEARCH_AI_REVIEW_OMIT_RESPONSE_FORMAT=false` |
 | `local-pipeline` 发布判断 `publish` | `:4000` `odaily-deepseek-fast` (`deepseek-flash`) | 关思考（`none` -> `thinking: disabled`） | LiteLLM 重试（避免同条写完紧接打 OAuth） | `X_PROCESS_PUBLISHER_MODEL` / `X_PROCESS_PUBLISHER_REASONING_EFFORT=none` |

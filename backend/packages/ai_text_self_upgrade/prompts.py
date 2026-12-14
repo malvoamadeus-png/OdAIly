@@ -5,7 +5,7 @@ import os
 from typing import Any
 
 
-MODEL = "gpt-6.1-terra"
+MODEL = "odaily-deepseek-auditor"
 PROMPT_VERSION = "faust_v6"
 
 
