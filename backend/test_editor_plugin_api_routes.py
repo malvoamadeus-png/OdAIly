@@ -950,3 +950,71 @@ def test_system_health_limits_workers_and_external_errors(tmp_path, monkeypatch)
     assert telegram_workers[0]["worker_id"] == "non_mainstream_media_telegram-150"
     comp0 = next(w for w in health["workers"] if w["component"] == "comp_000")
     assert len(comp0["last_error"]) == 500
+
+
+def test_plugin_run_generate_uses_deepseek_low_for_x_and_keeps_external_media_writer(monkeypatch) -> None:
+    from packages.common.config import XProcessingSettings
+
+    monkeypatch.delenv("EDITOR_PLUGIN_X_GENERATE_WRITER_MODEL", raising=False)
+    monkeypatch.delenv("EDITOR_PLUGIN_X_GENERATE_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("EDITOR_PLUGIN_QUICK_GENERATE_WRITER_MODEL", raising=False)
+    monkeypatch.delenv("EDITOR_PLUGIN_WRITER_FALLBACK_MODEL", raising=False)
+
+    service = object.__new__(EditorPluginNewsGenService)
+    service.x_settings = XProcessingSettings(writer_model="odaily-gpt-writer")
+    service.x_capture_repository = SimpleNamespace(resolve_effective_author_name=lambda **_kwargs: "作者")
+    service.x_context_client = SimpleNamespace(fetch_detail=lambda *_args: None, fetch_profile=lambda *_args: {})
+    service.profile_executor = ThreadPoolExecutor(max_workers=1)
+    service.x_repository = SimpleNamespace(
+        get_active_prompt=lambda key: PromptTemplateVersion(
+            id=1, template_key=key, version_number=1, content="prompt"
+        )
+    )
+    logged: list[tuple[str, str, str | None]] = []
+    service.auth_repository = SimpleNamespace(
+        insert_generation_log=lambda entry: logged.append((entry.action, entry.status, entry.route))
+    )
+
+    calls: list[tuple[str, str | None]] = []
+
+    class FakeAI:
+        def generate_text(self, *, model: str, prompt: str, text_format=None, reasoning_effort=None) -> str:
+            del prompt, text_format
+            calls.append((model, reasoning_effort))
+            return "测试标题\nOdaily星球日报讯 测试正文。"
+
+    service._build_writer_ai_client = lambda *, model: FakeAI()  # type: ignore[method-assign]
+    actor = AuthenticatedEditor("editor", "editor@example.com", "editor")
+
+    try:
+        x_res = service.run_generate(
+            actor,
+            EditorPluginRequestModel(post_text="X 帖子原文", generation_mode="x", news_type="regular"),
+        )
+        ext_res = service.run_generate(
+            actor,
+            EditorPluginRequestModel(post_text="外媒原文", generation_mode="external_media"),
+        )
+        quick_res = service.run_quick_generate(
+            actor,
+            EditorPluginRequestModel(post_text="X 快速原文", generation_mode="x", news_type="regular"),
+        )
+        with pytest.raises(EditorPluginApiError, match="请选择 X 生成类型"):
+            service.run_generate(actor, EditorPluginRequestModel(post_text="缺少类型", generation_mode="x"))
+    finally:
+        service.profile_executor.shutdown(wait=True)
+
+    assert x_res["route"] == "regular"
+    assert ext_res["route"] == "external_media"
+    assert quick_res["route"] == "regular"
+    assert calls == [
+        ("odaily-deepseek-fast", "low"),
+        ("odaily-gpt-writer", "medium"),
+        ("odaily-deepseek-fast", "low"),
+    ]
+    assert logged == [
+        ("generate", "success", "regular"),
+        ("generate", "success", "external_media"),
+        ("quick_generate", "success", "regular"),
+        ("generate", "failed", None),
+    ]

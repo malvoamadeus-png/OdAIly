@@ -105,6 +105,8 @@ from packages.x_processing.worker import build_writer_prompt
 
 QUICK_GENERATE_WRITER_MODEL = DEFAULT_DEEPSEEK_FAST_MODEL
 QUICK_GENERATE_WRITER_REASONING_EFFORT = "low"
+X_GENERATE_WRITER_MODEL = DEFAULT_DEEPSEEK_FAST_MODEL
+X_GENERATE_WRITER_REASONING_EFFORT = "low"
 GENERATE_WRITER_REASONING_EFFORT = "medium"
 PluginNewsType = Literal["regular", "funding", "onchain"]
 PluginGenerationMode = Literal["x", "external_media"]
@@ -1701,12 +1703,24 @@ class EditorPluginNewsGenService:
             raise
 
     def run_generate(self, actor: AuthenticatedEditor, request: EditorPluginRequestModel) -> dict[str, Any]:
+        is_external_media = request.generation_mode == "external_media"
         return self._run_generate(
             actor,
             request,
             action="generate",
-            writer_model=self.x_settings.writer_model,
-            writer_reasoning_effort=GENERATE_WRITER_REASONING_EFFORT,
+            writer_model=(
+                self.x_settings.writer_model
+                if is_external_media
+                else (os.getenv("EDITOR_PLUGIN_X_GENERATE_WRITER_MODEL") or X_GENERATE_WRITER_MODEL)
+            ),
+            writer_reasoning_effort=(
+                GENERATE_WRITER_REASONING_EFFORT
+                if is_external_media
+                else (
+                    os.getenv("EDITOR_PLUGIN_X_GENERATE_REASONING_EFFORT")
+                    or X_GENERATE_WRITER_REASONING_EFFORT
+                )
+            ),
         )
 
     def run_quick_generate(self, actor: AuthenticatedEditor, request: EditorPluginRequestModel) -> dict[str, Any]:
