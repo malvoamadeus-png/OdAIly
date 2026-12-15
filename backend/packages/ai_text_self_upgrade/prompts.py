@@ -5,13 +5,36 @@ import os
 from typing import Any
 
 
-MODEL = "odaily-deepseek-auditor"
+MODEL = "gpt-6.1-terra"
+DEFAULT_FALLBACK_MODEL = "odaily-deepseek-auditor"
+DEFAULT_FALLBACK_REASONING_EFFORT = "max"
 PROMPT_VERSION = "faust_v6"
 
 
 def resolve_model(override: str | None = None) -> str:
-    """Resolve the model name for Faust analysis and proposal induction."""
+    """Resolve the primary model name for Faust analysis and proposal induction."""
     return (override or os.getenv("AI_TEXT_SELF_UPGRADE_MODEL") or MODEL).strip()
+
+
+def resolve_fallback_model(override: str | None = None, *, primary_model: str | None = None) -> str | None:
+    """Resolve the fallback model name for Faust when primary GPT calls fail."""
+    if override is not None:
+        return override.strip() or None
+    env_value = os.getenv("AI_TEXT_SELF_UPGRADE_FALLBACK_MODEL")
+    if env_value is not None:
+        return env_value.strip() or None
+    primary = resolve_model(primary_model)
+    return None if primary == DEFAULT_FALLBACK_MODEL else DEFAULT_FALLBACK_MODEL
+
+
+def resolve_fallback_reasoning_effort(override: str | None = None) -> str | None:
+    """Resolve the reasoning effort used when Faust falls back to DeepSeek."""
+    if override is not None:
+        return override.strip() or None
+    env_value = os.getenv("AI_TEXT_SELF_UPGRADE_FALLBACK_REASONING_EFFORT")
+    if env_value is not None:
+        return env_value.strip() or None
+    return DEFAULT_FALLBACK_REASONING_EFFORT
 OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "json_schema",
     "name": "odaily_ai_text_self_upgrade",

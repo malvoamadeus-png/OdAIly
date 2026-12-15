@@ -48,8 +48,8 @@
 
 | 服务 / 环节 | 主路由 / 模型 | 思考等级 | 回退（Fallback） | 控制环境变量（`/opt/OdAIly/.env`） |
 | :--- | :--- | :--- | :--- | :--- |
-| **已停用的 OAuth 环节** | | | | |
-| `cliproxyapi-codex.service`（`:8317`） | **已停用（`disabled`）**，释放个人 Codex OAuth 账号 | — | 需恢复 GPT 时先 `enable --now` | `/opt/cliproxyapi-codex/config.codex.yaml` |
+| **停用与夜间错峰 OAuth 环节** | | | | |
+| `cliproxyapi-codex.service`（`:8317`） | **夜间低峰专用（`enabled`）**，仅在 `04:30–08:30` 被低峰批处理调用；白天零调用 | — | 保留供离线 / 夜间批处理 | `/opt/cliproxyapi-codex/config.codex.yaml` |
 | `odaily-fact-auditor`（事实核查） | **已停用（`disabled`）**，原 `:8317` 直连 `gpt-6-luna`（Responses `web_search`） | `high` | 无（DeepSeek 无对应 `web_search`） | `FACT_AUDITOR_MODEL` / `FACT_AUDITOR_OPENAI_BASE_URL` / `FACT_AUDITOR_OPENAI_API_KEY` |
 | **DeepSeek-Flash 写稿与分层筛选/审查** | | | | |
 | `local-pipeline` 写稿 `write` | `:4000` `odaily-deepseek-auditor` (`deepseek-flash`，当前场景 C 切出) | `max` | LiteLLM 重试 | `X_PROCESS_WRITER_MODEL` / `X_PROCESS_WRITER_REASONING_EFFORT=max` |
@@ -57,7 +57,7 @@
 | `odaily-business-telegram` | `:4000` `odaily-deepseek-auditor` | `low` | LiteLLM 重试 | `BUSINESS_NEWS_MODEL` |
 | `odaily-meme-scanner` 终稿写作 | `:4000` `odaily-deepseek-auditor`（叙事调研另走 `:8318` `grok-4.5`） | `max` | LiteLLM 重试 | `MEME_FAST_WRITER_MODEL` / `MEME_FAST_WRITER_BASE_URL` / `MEME_FAST_WRITER_REASONING_EFFORT=max` |
 | `odaily-predict-html` | `:4000` 继承 `X_PROCESS_WRITER_MODEL` (`odaily-deepseek-auditor`) | `max` | LiteLLM 重试 | 复用 `X_PROCESS_WRITER_MODEL` |
-| `odaily-editor-plugin-api` 浮士德 | `:4000` `odaily-deepseek-auditor` (`deepseek-flash`) | 文本 `medium` / 事实与归纳 `high` | 失败按时槽 / 5 分钟重试；支持 `AI_TEXT_SELF_UPGRADE_MODEL` 切回 GPT | `AI_TEXT_SELF_UPGRADE_MODEL` / `AI_TEXT_SELF_UPGRADE_OPENAI_*` / `ODAILY_LLM_BASE_URL` |
+| `odaily-editor-plugin-api` 浮士德 | `:8317` `gpt-6.1-terra`（**仅 `04:30–08:30` 北京时间窗口执行**） | 文本 `medium` / 事实与归纳 `high` | 自动回退 `:4000` `odaily-deepseek-auditor` (`max`)；归纳下次锚定两天后 `05:00` | `AI_TEXT_SELF_UPGRADE_MODEL` / `AI_TEXT_SELF_UPGRADE_FALLBACK_*` / `AI_TEXT_SELF_UPGRADE_OPENAI_*` |
 | `local-pipeline` 价值初判 `judge` | `:4000` `odaily-deepseek-review` (`deepseek-flash`) | `high` | LiteLLM 重试 | `X_PROCESS_JUDGE_MODEL` / `X_PROCESS_JUDGE_REASONING_EFFORT=high` / `X_PROCESS_JUDGE_OMIT_REASONING_EFFORT=false` |
 | `local-pipeline` & 插件 `search_ai_review` | `:4000` `odaily-deepseek-fast` (`deepseek-flash`) | 关思考（`none` -> `thinking: disabled`） | LiteLLM 重试 | `SEARCH_AI_REVIEW_MODEL` / `SEARCH_AI_REVIEW_OPENAI_BASE_URL` / `SEARCH_AI_REVIEW_OMIT_REASONING_EFFORT=false` / `SEARCH_AI_REVIEW_OMIT_RESPONSE_FORMAT=false` |
 | `local-pipeline` 发布判断 `publish` | `:4000` `odaily-deepseek-fast` (`deepseek-flash`) | 关思考（`none` -> `thinking: disabled`） | LiteLLM 重试（避免同条写完紧接打 OAuth） | `X_PROCESS_PUBLISHER_MODEL` / `X_PROCESS_PUBLISHER_REASONING_EFFORT=none` |
@@ -67,7 +67,7 @@
 | `odaily-jin10-scheduled` 金十追踪判断 | `:4000` `odaily-deepseek-fast` | `low` | LiteLLM 重试 | `JIN10_SCHEDULED_MODEL` / `JIN10_SCHEDULED_REASONING_EFFORT=low` |
 | `odaily-stock-market-broadcast` 主题分类 | `:4000` `odaily-deepseek-fast` | `low` | 失败退回机械拼题 | `STOCK_MARKET_THEME_MODEL` / `STOCK_MARKET_THEME_REASONING_EFFORT=low` |
 | `odaily-hyperliquid-naming` 地址称谓 | `:4000` `odaily-deepseek-fast` | `low` | 延后 1h 重试 | `HYPERLIQUID_NAMING_MODEL` / `HYPERLIQUID_NAMING_REASONING_EFFORT=low` |
-| `AI 审阅` (`ai_review`) | `:4000` `odaily-deepseek-fast` | 关思考（`none`） | 失败重试最多 3 次 | `AI_REVIEW_MODEL` / `AI_REVIEW_REASONING_EFFORT=none` / `AI_REVIEW_OPENAI_BASE_URL` |
+| `AI 审阅` (`ai_review`) | `:4000` `gpt-6.1-terra`（**仅 `04:30–08:30` 北京时间窗口执行**，随 `odaily-hottopic` 停用待机） | `low` | 自动回退 `odaily-deepseek-fast` (`none`)；最多重试 3 次 | `AI_REVIEW_MODEL` / `AI_REVIEW_REASONING_EFFORT` / `AI_REVIEW_FALLBACK_*` |
 | `odaily-auditor`（已发文本审查） | `:4000` `odaily-deepseek-auditor` (`deepseek-flash`) | `max` | LiteLLM 重试 | `AUDITOR_MODEL` / `AUDITOR_REASONING_EFFORT=max` |
 
 > **关键 LiteLLM 别名说明**（位于 [deploy/litellm-config.yaml](../../deploy/litellm-config.yaml)）：

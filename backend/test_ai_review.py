@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from packages.ai_review import DAILY_TOKEN_LIMIT, AIReviewRepository, AIReviewService, _event_source_key
+from packages.ai_review import DAILY_TOKEN_LIMIT, EVENT_ANALYSIS_VERSION, EVENT_SCAN_VERSION, AIReviewRepository, AIReviewService, _event_source_key
 
 
 class FakeAnalyzer:
@@ -358,16 +358,20 @@ def test_daily_run_uses_three_day_window_and_continues_beyond_one_batch():
                     key=f"event:batch{index}:multiple_competitors_no_odaily",
                     category="multiple_competitors_no_odaily", title=f"batch{index}", evidence=[],
                 )
-            before_six = datetime(2026, 11, 2, 21, 59, tzinfo=UTC)
-            at_six = datetime(2026, 11, 2, 22, 0, tzinfo=UTC)
-            assert service.run_if_due(now=before_six)["status"] == "not_due"
-            first = service.run_if_due(now=at_six)
+            service.repository.set_state(f"last_event_scan_date_v{EVENT_SCAN_VERSION}", "2026-11-03")
+            service.repository.set_state("event_analysis_version", str(EVENT_ANALYSIS_VERSION))
+            before_window = datetime(2026, 11, 2, 20, 29, tzinfo=UTC)
+            at_window = datetime(2026, 11, 2, 20, 30, tzinfo=UTC)
+            after_window = datetime(2026, 11, 3, 0, 30, tzinfo=UTC)
+            assert service.run_if_due(now=before_window)["status"] == "not_due"
+            assert service.run_if_due(now=after_window)["status"] == "not_due"
+            first = service.run_if_due(now=at_window)
             assert first["status"] == "in_progress"
             assert first["analyzed"] == 50
-            second = service.run_if_due(now=at_six + timedelta(seconds=2))
+            second = service.run_if_due(now=at_window + timedelta(seconds=2))
             assert second["status"] == "completed"
             assert second["analyzed"] == 1
-            assert service.run_if_due(now=at_six + timedelta(hours=1))["status"] == "already_ran"
+            assert service.run_if_due(now=at_window + timedelta(hours=1))["status"] == "already_ran"
         finally:
             service.close()
 
@@ -401,3 +405,37 @@ def test_ai_review_analyzer_supports_deepseek_model_and_disabled_thinking(monkey
     assert captured["body"]["thinking"] == {"type": "disabled"}
     assert "reasoning_effort" not in captured["body"]
     assert result["recommendation"] == "priority"
+
+
+def test_ai_review_analyzer_falls_back_to_deepseek_when_gpt_fails(monkeypatch):
+    from packages.ai_review import AIReviewAnalyzer
+
+    monkeypatch.setenv("AI_REVIEW_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
+    monkeypatch.setenv("AI_REVIEW_OPENAI_API_KEY", "litellm-test-key")
+    monkeypatch.setenv("AI_REVIEW_MODEL", "gpt-6.1-terra")
+    monkeypatch.setenv("AI_REVIEW_REASONING_EFFORT", "low")
+    monkeypatch.setenv("AI_REVIEW_FALLBACK_MODEL", "odaily-deepseek-fast")
+    monkeypatch.setenv("AI_REVIEW_FALLBACK_REASONING_EFFORT", "none")
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_post(url: str, key: str, body: bytes, timeout: float) -> dict[str, object]:
+        payload = json.loads(body.decode("utf-8"))
+        calls.append(payload)
+        if payload["model"] == "gpt-6.1-terra":
+            raise RuntimeError("503 overloaded")
+        return {
+            "model": "odaily-deepseek-fast",
+            "choices": [{"message": {"content": '{"recommendation":"priority","reason":"持续一手披露"}'}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+        }
+
+    analyzer = AIReviewAnalyzer(post_json=_fake_post)
+    result = analyzer.analyze(
+        {"title": "Sample", "category": "competitor_first_ai", "evidence": [{"originSources": [{"url": "https://origin.example"}]}]},
+        [],
+    )
+    assert [call["model"] for call in calls] == ["gpt-6.1-terra", "odaily-deepseek-fast"]
+    assert calls[0]["reasoning_effort"] == "low"
+    assert calls[1]["thinking"] == {"type": "disabled"}
+    assert result["model"] == "odaily-deepseek-fast"

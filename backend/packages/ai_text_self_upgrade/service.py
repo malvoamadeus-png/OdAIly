@@ -5,23 +5,61 @@ import json
 import os
 import sqlite3
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from packages.auditor.repository import calculate_content_hash
 from packages.common.llm_compat import uses_deepseek_chat_compat
 from packages.common.storage import connect_sqlite_readonly, load_storage_settings
 from packages.common.text import normalize_multiline_text
-from packages.x_processing.ai_client import OpenAIResponsesClient, TextGenerationClient
+from packages.x_processing.ai_client import (
+    FallbackTextResult,
+    OpenAIResponsesClient,
+    TextGenerationClient,
+    generate_text_with_fallback,
+)
 from packages.x_processing.formatter import ODAILY_PREFIX, _normalize_content_spaces
 
-from .prompts import MODEL, OUTPUT_SCHEMA, PROMPT_VERSION, build_prompt, parse_output, resolve_model
+from .prompts import (
+    MODEL,
+    OUTPUT_SCHEMA,
+    PROMPT_VERSION,
+    build_prompt,
+    parse_output,
+    resolve_fallback_model,
+    resolve_fallback_reasoning_effort,
+    resolve_model,
+)
 from .proposal_prompts import PROPOSAL_SCHEMA, apply_patch, build_proposal_prompt, parse_proposals
 from .repository import AITextSelfUpgradeRepository
 
 if TYPE_CHECKING:
     from packages.common.config import XProcessingSettings
+
+
+BEIJING = ZoneInfo("Asia/Shanghai")
+OFFPEAK_START = time(4, 30)
+OFFPEAK_END = time(8, 30)
+PROPOSAL_ANCHOR_TIME = time(5, 0)
+
+
+def is_offpeak_window(now: datetime | None = None) -> bool:
+    """Return True during the 04:30-08:30 Asia/Shanghai off-peak batch window."""
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    local = current.astimezone(BEIJING)
+    return OFFPEAK_START <= local.time() < OFFPEAK_END
+
+
+def next_offpeak_proposal_at(now: datetime) -> datetime:
+    """Anchor the next 48-hour proposal induction to Beijing 05:00 two days after the current run date."""
+    current = now if now.tzinfo else now.replace(tzinfo=UTC)
+    local = current.astimezone(BEIJING)
+    target_date = local.date() + timedelta(days=2)
+    return datetime.combine(target_date, PROPOSAL_ANCHOR_TIME, tzinfo=BEIJING).astimezone(UTC)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -89,6 +127,28 @@ def create_ai_text_self_upgrade_client(
         chat_response_format_mode=chat_mode,
         append_json_schema_to_prompt=append_schema,
     )
+
+
+def build_ai_text_self_upgrade_clients(
+    x_settings: XProcessingSettings,
+    *,
+    timeout_seconds: float | None = None,
+) -> tuple[OpenAIResponsesClient, OpenAIResponsesClient | None, str | None, str | None]:
+    """Build primary and DeepSeek fallback clients for Faust."""
+    primary_model = resolve_model()
+    primary_client = create_ai_text_self_upgrade_client(
+        x_settings, timeout_seconds=timeout_seconds, model=primary_model,
+    )
+    fallback_model = resolve_fallback_model(primary_model=primary_model)
+    fallback_effort = resolve_fallback_reasoning_effort()
+    fallback_client = (
+        create_ai_text_self_upgrade_client(
+            x_settings, timeout_seconds=timeout_seconds, model=fallback_model,
+        )
+        if fallback_model and fallback_model != primary_model
+        else None
+    )
+    return primary_client, fallback_client, fallback_model, fallback_effort
 
 
 PROMPT_PROPOSAL_CASE_BATCH_SIZE = 40
@@ -241,6 +301,9 @@ class AITextSelfUpgradeService:
         ai_client: TextGenerationClient,
         *,
         model: str | None = None,
+        fallback_client: TextGenerationClient | None = None,
+        fallback_model: str | None = None,
+        fallback_reasoning_effort: str | None = None,
         manual_rejection_outbox: Any | None = None,
         prompt_repository: Any | None = None,
     ) -> None:
@@ -248,6 +311,9 @@ class AITextSelfUpgradeService:
         self.repository = repository
         self.ai_client = ai_client
         self.model = resolve_model(model)
+        self.fallback_client = fallback_client
+        self.fallback_model = (fallback_model or "").strip() or None
+        self.fallback_reasoning_effort = (fallback_reasoning_effort or "").strip() or None
         self.manual_rejection_outbox = manual_rejection_outbox
         self.prompt_repository = prompt_repository
         self._proposal_activation_lock = threading.Lock()
@@ -267,10 +333,10 @@ class AITextSelfUpgradeService:
                 break
             attempted.add(str(case["case_key"]))
             try:
-                result = self._analyze(case)
+                result, used_model = self._analyze_with_model(case)
                 self.repository.complete_analysis(
                     case["case_key"],
-                    model=self.model,
+                    model=used_model,
                     prompt_version=PROMPT_VERSION,
                     result=result,
                 )
@@ -299,10 +365,10 @@ class AITextSelfUpgradeService:
             if case is None:
                 continue
             try:
-                result = self._analyze(case)
+                result, used_model = self._analyze_with_model(case)
                 self.repository.complete_analysis(
                     key,
-                    model=self.model,
+                    model=used_model,
                     prompt_version=PROMPT_VERSION,
                     result=result,
                 )
@@ -541,20 +607,42 @@ class AITextSelfUpgradeService:
             cases.setdefault(key, case)
         return list(cases.values()), unlinked
 
-    def _analyze(self, case: dict[str, Any]) -> dict[str, Any]:
+    def _generate_text(
+        self,
+        *,
+        prompt: str,
+        text_format: dict[str, Any] | None,
+        reasoning_effort: str,
+    ) -> FallbackTextResult:
+        return generate_text_with_fallback(
+            self.ai_client,
+            primary_model=self.model,
+            prompt=prompt,
+            text_format=text_format,
+            reasoning_effort=reasoning_effort,
+            fallback_model=self.fallback_model,
+            fallback_reasoning_effort=self.fallback_reasoning_effort,
+            fallback_client=self.fallback_client,
+        )
+
+    def _analyze_with_model(self, case: dict[str, Any]) -> tuple[dict[str, Any], str]:
         reasoning_effort = "high" if case.get("source_type") == "fact_auditor" else "medium"
-        raw = self.ai_client.generate_text(
-            model=self.model,
+        generation = self._generate_text(
             prompt=build_prompt(case),
             text_format=OUTPUT_SCHEMA,
             reasoning_effort=reasoning_effort,
         )
-        return parse_output(raw, case)
+        return parse_output(generation.raw_output, case), generation.model
+
+    def _analyze(self, case: dict[str, Any]) -> dict[str, Any]:
+        return self._analyze_with_model(case)[0]
 
     def run_prompt_proposals_due(self, *, now: datetime | None = None) -> dict[str, int] | None:
         local_now = now or datetime.now(UTC)
         if local_now.tzinfo is None:
             local_now = local_now.replace(tzinfo=UTC)
+        if not is_offpeak_window(local_now):
+            return None
         schedule = self.repository.prompt_proposal_schedule()
         scheduled_at = _parse_datetime(schedule["next_at"])
         if local_now.astimezone(UTC) < scheduled_at.astimezone(UTC):
@@ -572,16 +660,18 @@ class AITextSelfUpgradeService:
             if prepared:
                 targets = sorted({target for values in case_targets.values() for target in values})
                 prompts = {target: self._active_prompt_for_target(target)[0] for target in targets}
-                raw = self.ai_client.generate_text(
-                    model=self.model,
+                generation = self._generate_text(
                     prompt=build_proposal_prompt(prepared, prompts),
                     text_format=PROPOSAL_SCHEMA,
                     reasoning_effort="high",
                 )
                 proposals = self._validate_proposals(
-                    parse_proposals(raw), case_targets=case_targets, prompts=prompts, source_cases=cases,
+                    parse_proposals(generation.raw_output),
+                    case_targets=case_targets,
+                    prompts=prompts,
+                    source_cases=cases,
                 )
-            next_at = scheduled_at + timedelta(hours=48)
+            next_at = next_offpeak_proposal_at(local_now)
             case_keys = [str(case["case_key"]) for case in cases]
             self.repository.complete_prompt_proposal_run(
                 run_key, case_keys=case_keys, proposals=proposals, next_at=next_at.isoformat(),

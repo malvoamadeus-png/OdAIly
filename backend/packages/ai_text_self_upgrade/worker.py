@@ -4,17 +4,13 @@ import threading
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
-from .service import AITextSelfUpgradeService
-
-
-BEIJING = ZoneInfo("Asia/Shanghai")
+from .service import AITextSelfUpgradeService, BEIJING, is_offpeak_window
 
 
 def current_run_key(now: datetime) -> str:
     local = now.astimezone(BEIJING)
-    bucket_hour = local.hour - local.hour % 4
-    bucket = local.replace(hour=bucket_hour, minute=0, second=0, microsecond=0)
-    return bucket.isoformat(timespec="minutes")
+    slot = local.replace(hour=4, minute=30, second=0, microsecond=0)
+    return slot.isoformat(timespec="minutes")
 
 
 class AITextSelfUpgradeWorker:
@@ -45,6 +41,7 @@ class AITextSelfUpgradeWorker:
 
     def run_due(self, *, now: datetime | None = None) -> dict[str, int] | None:
         effective_now = now or datetime.now(UTC)
+        offpeak = is_offpeak_window(effective_now)
         outbox_result = self._sync_manual_rejection_outbox()
         manual_result: dict[str, int] = {}
         process_manual = getattr(self.service.repository, "process_manual_rejection_queue", None)
@@ -52,10 +49,18 @@ class AITextSelfUpgradeWorker:
             manual_result = process_manual()
             if manual_result.get("processed"):
                 self._sync_manual_rejection_outbox()
-            manual_result.update(self.service.analyze_pending_manual_rejections(limit=10))
+            if offpeak:
+                manual_result.update(self.service.analyze_pending_manual_rejections(limit=10))
         manual_result.update(outbox_result)
         recover_proposals = getattr(self.service, "recover_approved_prompt_proposals", None)
         proposal_recovery = recover_proposals(limit=20) if recover_proposals is not None else {}
+        if not offpeak:
+            if not any(manual_result.values()) and not any(proposal_recovery.values()):
+                return None
+            return {
+                **{f"manual_rejections_{key}": value for key, value in manual_result.items()},
+                **proposal_recovery,
+            }
         run_key = current_run_key(effective_now)
         repository = self.service.repository
         if repository.has_run(run_key) or not repository.start_run(run_key):

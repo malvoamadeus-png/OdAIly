@@ -34,7 +34,7 @@ from packages.ai_text_self_upgrade import (
     AITextSelfUpgradeRepository,
     AITextSelfUpgradeService,
     AITextSelfUpgradeWorker,
-    create_ai_text_self_upgrade_client,
+    build_ai_text_self_upgrade_clients,
 )
 from packages.competitor_monitor.blockbeats_key_config import (
     BlockbeatsKeySaveRequest,
@@ -651,7 +651,12 @@ class EditorPluginNewsGenService:
         )
 
         self.search_ai_client = self._build_search_ai_client()
-        self.ai_text_self_upgrade_client = create_ai_text_self_upgrade_client(
+        (
+            self.ai_text_self_upgrade_client,
+            self.ai_text_self_upgrade_fallback_client,
+            faust_fallback_model,
+            faust_fallback_effort,
+        ) = build_ai_text_self_upgrade_clients(
             self.x_settings,
             timeout_seconds=self.api_settings.generation_timeout_seconds,
         )
@@ -659,6 +664,9 @@ class EditorPluginNewsGenService:
             storage_settings.sqlite_path,
             self.ai_text_self_upgrade_repository,
             self.ai_text_self_upgrade_client,
+            fallback_client=self.ai_text_self_upgrade_fallback_client,
+            fallback_model=faust_fallback_model,
+            fallback_reasoning_effort=faust_fallback_effort,
             manual_rejection_outbox=self.local_store,
             prompt_repository=self.x_repository,
         )

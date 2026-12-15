@@ -14,7 +14,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from packages.common.llm_compat import apply_chat_reasoning_params
+from packages.common.llm_compat import apply_chat_reasoning_params, uses_deepseek_chat_compat
 
 BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 DAILY_TOKEN_LIMIT = 50_000_000
@@ -491,6 +491,28 @@ class AIReviewAnalyzer:
         )
         self.model = (os.getenv("AI_REVIEW_MODEL") or "gpt-6-luna").strip()
         self.reasoning_effort = (os.getenv("AI_REVIEW_REASONING_EFFORT") or "none").strip()
+        env_fallback = os.getenv("AI_REVIEW_FALLBACK_MODEL")
+        if env_fallback is not None:
+            self.fallback_model = env_fallback.strip()
+        else:
+            self.fallback_model = "" if uses_deepseek_chat_compat(self.model) else "odaily-deepseek-fast"
+        self.fallback_reasoning_effort = (os.getenv("AI_REVIEW_FALLBACK_REASONING_EFFORT") or "none").strip()
+        self.fallback_base_url = (
+            os.getenv("AI_REVIEW_FALLBACK_OPENAI_BASE_URL")
+            or os.getenv("ODAILY_LLM_BASE_URL")
+            or self.base_url
+        ).rstrip("/")
+        fallback_local = self.fallback_base_url.startswith(
+            ("http://127.0.0.1:", "http://localhost:", "https://127.0.0.1:", "https://localhost:")
+        )
+        self.fallback_api_key = (
+            os.getenv("AI_REVIEW_FALLBACK_OPENAI_API_KEY")
+            or (
+                os.getenv("LITELLM_MASTER_KEY") or os.getenv("ODAILY_LLM_API_KEY") or self.api_key
+                if fallback_local
+                else self.api_key
+            )
+        )
         self.timeout = 60.0
         self.post_json = post_json or self._post_json
 
@@ -525,15 +547,50 @@ class AIReviewAnalyzer:
             "item": {"title": item["title"], "category": item["category"], "evidence": evidence},
             "similar_human_decisions": examples,
         })
+        try:
+            return self._request_analysis(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                model=self.model,
+                reasoning_effort=self.reasoning_effort,
+                system=system,
+                prompt=prompt,
+            )
+        except Exception:
+            if not self.fallback_model or (
+                self.fallback_model == self.model and self.fallback_base_url == self.base_url
+            ):
+                raise
+            return self._request_analysis(
+                base_url=self.fallback_base_url,
+                api_key=self.fallback_api_key,
+                model=self.fallback_model,
+                reasoning_effort=self.fallback_reasoning_effort,
+                system=system,
+                prompt=prompt,
+            )
+
+    def _request_analysis(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        reasoning_effort: str,
+        system: str,
+        prompt: str,
+    ) -> dict[str, Any]:
+        if not base_url or not api_key:
+            raise RuntimeError("AI 审阅需要配置 X Agent 兼容模型路由和 API key")
         request_body: dict[str, Any] = {
-            "model": self.model,
+            "model": model,
             "temperature": 0.1,
             "max_tokens": OUTPUT_TOKEN_RESERVE,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         }
-        apply_chat_reasoning_params(request_body, model=self.model, reasoning_effort=self.reasoning_effort)
+        apply_chat_reasoning_params(request_body, model=model, reasoning_effort=reasoning_effort)
         body = json.dumps(request_body, ensure_ascii=False).encode()
-        response = self.post_json(f"{self.base_url}/chat/completions", self.api_key, body, self.timeout)
+        response = self.post_json(f"{base_url}/chat/completions", api_key, body, self.timeout)
         content = str((((response.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
         match = re.search(r"\{[\s\S]*\}", content)
         if not match:
@@ -547,7 +604,7 @@ class AIReviewAnalyzer:
         output_tokens = _usage_int(usage, "output_tokens", "completion_tokens") or estimate_tokens(content)
         return {
             "recommendation": recommendation, "reason": str(parsed.get("reason") or "")[:1500],
-            "model": str(response.get("model") or self.model), "input_tokens": input_tokens, "output_tokens": output_tokens,
+            "model": str(response.get("model") or model), "input_tokens": input_tokens, "output_tokens": output_tokens,
         }
 
 
@@ -693,7 +750,7 @@ class AIReviewService:
     def run_if_due(self, *, now: datetime | None = None) -> dict[str, Any]:
         current = (now or datetime.now(UTC)).astimezone(UTC)
         local = current.astimezone(BEIJING_TZ)
-        if local.hour < 6:
+        if not ((4, 30) <= (local.hour, local.minute) < (8, 30)):
             return {"status": "not_due"}
         today = local.date().isoformat()
         event_scan_key = f"last_event_scan_date_v{EVENT_SCAN_VERSION}"

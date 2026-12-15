@@ -212,24 +212,41 @@ def test_empty_slot_skips_model_and_slot_is_idempotent() -> None:
         client = FakeAIClient()
         repository, service = _make_service(root, client)
         worker = AITextSelfUpgradeWorker(service)
-        slot = datetime(2026, 11, 9, 4, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+        daytime = datetime(2026, 11, 9, 4, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+        assert worker.run_due(now=daytime) is None
+        assert client.calls == []
 
+        slot = datetime(2026, 11, 9, 4, 35, tzinfo=ZoneInfo("Asia/Shanghai"))
         result = worker.run_due(now=slot)
-        assert result == {"cases_found": 0, "cases_completed": 0, "cases_failed": 0, "cases_unlinked": 0}
+        assert result is not None
+        assert {k: result[k] for k in ("cases_found", "cases_completed", "cases_failed", "cases_unlinked")} == {
+            "cases_found": 0, "cases_completed": 0, "cases_failed": 0, "cases_unlinked": 0,
+        }
         assert client.calls == []
         assert worker.run_due(now=slot + timedelta(minutes=10)) is None
         assert repository.recent_runs()[0]["cases_found"] == 0
 
 
-def test_schedule_uses_beijing_four_hour_slots():
+def test_schedule_uses_offpeak_beijing_window_and_daily_slot():
+    from packages.ai_text_self_upgrade import is_offpeak_window, next_offpeak_proposal_at
+
     beijing = ZoneInfo("Asia/Shanghai")
+    assert not is_offpeak_window(datetime(2026, 11, 9, 4, 29, tzinfo=beijing))
+    assert is_offpeak_window(datetime(2026, 11, 9, 4, 30, tzinfo=beijing))
+    assert is_offpeak_window(datetime(2026, 11, 9, 8, 29, tzinfo=beijing))
+    assert not is_offpeak_window(datetime(2026, 11, 9, 8, 30, tzinfo=beijing))
+    assert not is_offpeak_window(datetime(2026, 11, 9, 12, 0, tzinfo=beijing))
     assert [
-        current_run_key(datetime(2026, 11, 9, hour, 7, tzinfo=beijing))
-        for hour in (0, 4, 8, 12, 16, 20)
+        current_run_key(datetime(2026, 11, 9, hour, 35, tzinfo=beijing))
+        for hour in (4, 5, 8)
     ] == [
-        "2026-11-09T00:00+08:00", "2026-11-09T04:00+08:00", "2026-11-09T08:00+08:00",
-        "2026-11-09T12:00+08:00", "2026-11-09T16:00+08:00", "2026-11-09T20:00+08:00",
+        "2026-11-09T04:30+08:00",
+        "2026-11-09T04:30+08:00",
+        "2026-11-09T04:30+08:00",
     ]
+    assert next_offpeak_proposal_at(datetime(2026, 11, 9, 5, 25, tzinfo=beijing)).astimezone(beijing) == datetime(
+        2026, 11, 11, 5, 0, tzinfo=beijing
+    )
 
 
 def test_batch_uses_gpt6luna_and_records_decisions_as_history() -> None:
@@ -244,10 +261,13 @@ def test_batch_uses_gpt6luna_and_records_decisions_as_history() -> None:
         service = AITextSelfUpgradeService(primary, repository, client)
         worker = AITextSelfUpgradeWorker(service)
 
-        result = worker.run_due(now=datetime(2026, 11, 9, 8, 0, tzinfo=ZoneInfo("Asia/Shanghai")))
-        assert result == {"cases_found": 1, "cases_completed": 1, "cases_failed": 0, "cases_unlinked": 0}
+        result = worker.run_due(now=datetime(2026, 11, 9, 5, 0, tzinfo=ZoneInfo("Asia/Shanghai")))
+        assert result is not None
+        assert {k: result[k] for k in ("cases_found", "cases_completed", "cases_failed", "cases_unlinked")} == {
+            "cases_found": 1, "cases_completed": 1, "cases_failed": 0, "cases_unlinked": 0,
+        }
         assert len(client.calls) == 1
-        assert client.calls[0]["model"] == "odaily-deepseek-auditor"
+        assert client.calls[0]["model"] == "gpt-6.1-terra"
         assert client.calls[0]["reasoning_effort"] == "high"
         item = repository.list_items({"status": "pending"})["items"][0]
         assert item["verdict"] == "writer1_error"
@@ -548,7 +568,7 @@ def test_failed_case_is_retried_in_the_next_four_hour_slot() -> None:
         service = AITextSelfUpgradeService(primary, repository, client)
         worker = AITextSelfUpgradeWorker(service)
 
-        first = datetime(2026, 11, 9, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        first = datetime(2026, 11, 9, 5, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
         assert worker.run_due(now=first)["cases_failed"] == 1
         failed = repository.list_items({"status": "pending"})["items"][0]
         assert failed["analysis_status"] == "failed"
@@ -558,7 +578,7 @@ def test_failed_case_is_retried_in_the_next_four_hour_slot() -> None:
             "verdict": "fact_auditor_error", "confidence": "medium", "rationale": "原始材料支持稿件主张，事实疑点没有证据。",
             "evidence": [{"location": "published_text", "quote": "项目公布融资。", "explanation": "已发布主张可在原文中核对。"}],
         }, ensure_ascii=False))
-        second = first + timedelta(hours=4)
+        second = first + timedelta(days=1)
         assert worker.run_due(now=second)["cases_completed"] == 1
         completed = repository.detail(failed["case_key"])
         assert completed["analysis_status"] == "completed"
@@ -567,6 +587,8 @@ def test_failed_case_is_retried_in_the_next_four_hour_slot() -> None:
 
 
 def test_worker_processes_manual_rejections_even_when_analysis_slot_is_done() -> None:
+    analyzed_calls: list[int] = []
+
     class Repository:
         def process_manual_rejection_queue(self):
             return {"processed": 1, "completed": 1, "retrying": 0, "deleted": 0}
@@ -579,19 +601,34 @@ def test_worker_processes_manual_rejections_even_when_analysis_slot_is_done() ->
 
     service = type("Service", (), {
         "repository": Repository(),
-        "analyze_pending_manual_rejections": lambda self, *, limit: {
-            "analysis_completed": 0, "analysis_failed": 0,
-        },
+        "analyze_pending_manual_rejections": lambda self, *, limit: (
+            analyzed_calls.append(limit) or {"analysis_completed": 1, "analysis_failed": 0}
+        ),
+        "run_prompt_proposals_due": lambda self, *, now=None: None,
     })()
-    result = AITextSelfUpgradeWorker(service).run_due(now=datetime(2026, 11, 9, 12, tzinfo=ZoneInfo("Asia/Shanghai")))
-    assert result == {
+    daytime_result = AITextSelfUpgradeWorker(service).run_due(
+        now=datetime(2026, 11, 9, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+    )
+    assert daytime_result == {
         "manual_rejections_processed": 1,
         "manual_rejections_completed": 1,
         "manual_rejections_retrying": 0,
         "manual_rejections_deleted": 0,
-        "manual_rejections_analysis_completed": 0,
+    }
+    assert analyzed_calls == []
+
+    offpeak_result = AITextSelfUpgradeWorker(service).run_due(
+        now=datetime(2026, 11, 9, 5, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+    )
+    assert offpeak_result == {
+        "manual_rejections_processed": 1,
+        "manual_rejections_completed": 1,
+        "manual_rejections_retrying": 0,
+        "manual_rejections_deleted": 0,
+        "manual_rejections_analysis_completed": 1,
         "manual_rejections_analysis_failed": 0,
     }
+    assert analyzed_calls == [10]
 
 
 def test_manual_rejection_processing_rows_are_recovered_after_restart() -> None:
@@ -792,13 +829,15 @@ def test_parser_rejects_evidence_not_found_in_snapshot() -> None:
 
 
 def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) -> None:
-    from packages.ai_text_self_upgrade import create_ai_text_self_upgrade_client
+    from packages.ai_text_self_upgrade import build_ai_text_self_upgrade_clients
     from packages.ai_text_self_upgrade.proposal_prompts import PROPOSAL_SCHEMA
     from packages.common.config import XProcessingSettings
 
     assert "maxProperties" not in PROPOSAL_SCHEMA["schema"]
 
     monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_MODEL", raising=False)
+    monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_FALLBACK_MODEL", raising=False)
+    monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_FALLBACK_REASONING_EFFORT", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "relay-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8317/v1")
     monkeypatch.setenv("ODAILY_LLM_API_KEY", "litellm-key")
@@ -820,21 +859,21 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
         search_ai_review_openai_api_style="chat_completions",
         search_ai_review_omit_reasoning_effort=True,
     )
-    deepseek_client = create_ai_text_self_upgrade_client(x_settings, timeout_seconds=90)
-    assert deepseek_client.api_key == "litellm-key"
-    assert deepseek_client.base_url == "http://127.0.0.1:4000/v1"
-    assert deepseek_client.api_style == "chat_completions"
-    assert deepseek_client.chat_response_format_mode == "json_object"
-    assert deepseek_client.append_json_schema_to_prompt is True
-    assert deepseek_client.omit_reasoning_effort is False
-
-    monkeypatch.setenv("AI_TEXT_SELF_UPGRADE_MODEL", "gpt-6.1-terra")
-    gpt_client = create_ai_text_self_upgrade_client(x_settings, timeout_seconds=90)
+    gpt_client, fallback_client, fallback_model, fallback_effort = build_ai_text_self_upgrade_clients(
+        x_settings, timeout_seconds=90,
+    )
     assert gpt_client.api_key == "relay-key"
     assert gpt_client.base_url == "http://127.0.0.1:8317/v1"
     assert gpt_client.api_style == "responses"
     assert gpt_client.omit_reasoning_effort is False
-    monkeypatch.delenv("AI_TEXT_SELF_UPGRADE_MODEL", raising=False)
+    assert fallback_client is not None
+    assert fallback_client.api_key == "litellm-key"
+    assert fallback_client.base_url == "http://127.0.0.1:4000/v1"
+    assert fallback_client.api_style == "chat_completions"
+    assert fallback_client.chat_response_format_mode == "json_object"
+    assert fallback_client.append_json_schema_to_prompt is True
+    assert fallback_model == "odaily-deepseek-auditor"
+    assert fallback_effort == "max"
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -845,19 +884,29 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
                 "rationale": "草稿已有问题。",
                 "evidence": [{"location": "published_text", "quote": "正文", "explanation": "原句。"}],
             }, ensure_ascii=False),
+            RuntimeError("503 overloaded"),
+            json.dumps({"proposals": []}, ensure_ascii=False),
+        ])
+        fallback_fake = FakeAIClient([
             json.dumps({
                 "verdict": "writer1_error",
                 "confidence": "high",
-                "rationale": "草稿已有问题。",
+                "rationale": "DeepSeek fallback 完成。",
                 "evidence": [{"location": "published_text", "quote": "正文", "explanation": "原句。"}],
             }, ensure_ascii=False),
-            json.dumps({"proposals": []}, ensure_ascii=False),
         ])
         repository = AITextSelfUpgradeRepository(root / "review.sqlite")
-        service = AITextSelfUpgradeService(root / "main.sqlite", repository, fake)
-        assert service.model == "odaily-deepseek-auditor"
+        service = AITextSelfUpgradeService(
+            root / "main.sqlite",
+            repository,
+            fake,
+            fallback_client=fallback_fake,
+            fallback_model="odaily-deepseek-auditor",
+            fallback_reasoning_effort="max",
+        )
+        assert service.model == "gpt-6.1-terra"
 
-        service._analyze({
+        first_result, first_model = service._analyze_with_model({
             "source_type": "text_auditor",
             "audited_title": "标题",
             "audited_content": "正文",
@@ -866,7 +915,9 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
             "draft_title": "标题",
             "draft_content": "正文",
         })
-        service._analyze({
+        assert first_result["verdict"] == "writer1_error"
+        assert first_model == "gpt-6.1-terra"
+        second_result, second_model = service._analyze_with_model({
             "source_type": "fact_auditor",
             "audited_title": "标题",
             "audited_content": "正文",
@@ -875,12 +926,16 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
             "draft_title": "标题",
             "draft_content": "正文",
         })
-        assert fake.calls[0]["model"] == "odaily-deepseek-auditor"
+        assert second_result["rationale"] == "DeepSeek fallback 完成。"
+        assert second_model == "odaily-deepseek-auditor"
+        assert fake.calls[0]["model"] == "gpt-6.1-terra"
         assert fake.calls[0]["reasoning_effort"] == "medium"
-        assert fake.calls[1]["model"] == "odaily-deepseek-auditor"
+        assert fake.calls[1]["model"] == "gpt-6.1-terra"
         assert fake.calls[1]["reasoning_effort"] == "high"
+        assert fallback_fake.calls[0]["model"] == "odaily-deepseek-auditor"
+        assert fallback_fake.calls[0]["reasoning_effort"] == "max"
 
-        due_now = datetime.fromisoformat(repository.prompt_proposal_schedule()["next_at"])
+        beijing = ZoneInfo("Asia/Shanghai")
         repository.insert_case({
             "case_key": "case-1",
             "source_type": "text_auditor",
@@ -895,7 +950,7 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
         })
         repository.complete_analysis(
             "case-1",
-            model="odaily-deepseek-auditor",
+            model="gpt-6.1-terra",
             prompt_version="faust_v6",
             result={
                 "verdict": "auditor_false_positive",
@@ -904,15 +959,26 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
                 "evidence": [{"location": "published_text", "quote": "正文", "explanation": "原句。"}],
             },
         )
+        due_daytime = datetime.now(UTC).astimezone(beijing).replace(hour=12, minute=0, second=0, microsecond=0)
         with repository.connect() as conn:
             conn.execute(
-                "UPDATE ai_text_self_upgrade_items SET analysis_completed_at=? WHERE case_key='case-1'",
-                (due_now.isoformat(),),
+                "UPDATE ai_text_self_upgrade_state SET state_value=? WHERE state_key='prompt_proposal_next_at'",
+                ((due_daytime - timedelta(days=1)).astimezone(UTC).isoformat(),),
             )
-        result = service.run_prompt_proposals_due(now=due_now)
+            conn.execute(
+                "UPDATE ai_text_self_upgrade_items SET analysis_completed_at=? WHERE case_key='case-1'",
+                ((due_daytime - timedelta(days=1)).astimezone(UTC).isoformat(),),
+            )
+        assert service.run_prompt_proposals_due(now=due_daytime) is None
+
+        due_offpeak = due_daytime.replace(hour=5, minute=20)
+        result = service.run_prompt_proposals_due(now=due_offpeak)
         assert result == {"proposal_cases": 1, "prompt_proposals": 0}
-        assert fake.calls[2]["model"] == "odaily-deepseek-auditor"
+        assert fake.calls[2]["model"] == "gpt-6.1-terra"
         assert fake.calls[2]["reasoning_effort"] == "high"
+        next_at = datetime.fromisoformat(repository.prompt_proposal_schedule()["next_at"]).astimezone(beijing)
+        assert (next_at.hour, next_at.minute) == (5, 0)
+        assert next_at.date() == (due_offpeak.date() + timedelta(days=2))
 
     monkeypatch.setenv("AI_TEXT_SELF_UPGRADE_MODEL", "gpt-5.6-terra")
     with TemporaryDirectory() as directory:

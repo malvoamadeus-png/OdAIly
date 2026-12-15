@@ -1100,7 +1100,7 @@ def ai_text_self_upgrade_replay_command(args: argparse.Namespace) -> int:
         AITextSelfUpgradeRepository,
         AITextSelfUpgradeService,
         PostgresAITextSelfUpgradeRepository,
-        create_ai_text_self_upgrade_client,
+        build_ai_text_self_upgrade_clients,
     )
     from packages.common.storage import load_storage_settings
     from packages.editor_plugin_api import load_editor_plugin_api_settings
@@ -1113,7 +1113,7 @@ def ai_text_self_upgrade_replay_command(args: argparse.Namespace) -> int:
 
     x_settings = load_x_processing_settings()
     api_settings = load_editor_plugin_api_settings()
-    client = create_ai_text_self_upgrade_client(
+    client, fallback_client, fallback_model, fallback_effort = build_ai_text_self_upgrade_clients(
         x_settings,
         timeout_seconds=api_settings.generation_timeout_seconds,
     )
@@ -1128,7 +1128,14 @@ def ai_text_self_upgrade_replay_command(args: argparse.Namespace) -> int:
             recover_inflight=False,
         )
     )
-    service = AITextSelfUpgradeService(storage.sqlite_path, repository, client)
+    service = AITextSelfUpgradeService(
+        storage.sqlite_path,
+        repository,
+        client,
+        fallback_client=fallback_client,
+        fallback_model=fallback_model,
+        fallback_reasoning_effort=fallback_effort,
+    )
     run_key = f"replay:{since.isoformat()}:{until.isoformat()}:{datetime.now(UTC).isoformat()}"
     if not repository.start_run(run_key):
         raise RuntimeError("这个时间窗口的回放批次已经执行过")

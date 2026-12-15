@@ -8,7 +8,7 @@ SQLite 模式下，队列、证据快照、人工决定和用量记录保存在 
 
 ## 每日运行
 
-`odaily-hottopic.service` 的既有轮询在北京时间每天 06:00 后检查审阅任务，不增加常驻 worker。扫描回看最近 3 天；稳定项目键阻止重复入队。事件扫描策略和分析 Prompt 分别通过版本状态管理；分析每批最多 50 条，在后续轮询继续，直到队列完成或触及事件每日 token 上限。
+`odaily-hottopic.service` 的既有轮询在北京时间每天 `04:30–08:30` 低峰窗口内检查审阅任务，不增加常驻 worker。扫描回看最近 3 天；稳定项目键阻止重复入队。事件扫描策略和分析 Prompt 分别通过版本状态管理；分析每批最多 50 条，在后续轮询继续，直到队列完成或触及事件每日 token 上限。
 
 只保留以下两类已归并事件，Hyperbot 来源的事件全部跳过：
 
@@ -25,7 +25,7 @@ AI 判断原始信源是否值得持续关注，而不是判断竞品是否值�
 
 ## 用量与失败
 
-事件研究每日最多 **50,000,000 tokens**。分析前按本地 token 估算和输出上限预留预算；模型返回 usage 时按输入、输出 token 结算，缺失时估算。预算耗尽的队列顺延到下一北京时间日期。默认模型与路由由 `AI_REVIEW_MODEL`（默认 `gpt-6-luna`，可设为 `odaily-deepseek-fast`）、`AI_REVIEW_REASONING_EFFORT`（默认 `none`，DeepSeek 下自动转 `thinking: {"type": "disabled"}`）与 `AI_REVIEW_OPENAI_BASE_URL` / `AI_REVIEW_OPENAI_API_KEY` 控制；模型路由或返回失败时记录失败并最多重试三次。
+事件研究每日最多 **50,000,000 tokens**。分析前按本地 token 估算和输出上限预留预算；模型返回 usage 时按输入、输出 token 结算，缺失时估算。预算耗尽的队列顺延到下一北京时间日期。默认模型与路由由 `AI_REVIEW_MODEL`（默认 `gpt-6-luna`，可设为 `gpt-6.1-terra` 或 `odaily-deepseek-fast`）、`AI_REVIEW_REASONING_EFFORT`（默认 `none`，DeepSeek 下自动转 `thinking: {"type": "disabled"}`）、`AI_REVIEW_OPENAI_BASE_URL` / `AI_REVIEW_OPENAI_API_KEY` 以及自动兜底变量 `AI_REVIEW_FALLBACK_MODEL`（非 DeepSeek 主模型下默认 `odaily-deepseek-fast`）、`AI_REVIEW_FALLBACK_REASONING_EFFORT`（默认 `none`）与 `AI_REVIEW_FALLBACK_OPENAI_BASE_URL` / `AI_REVIEW_FALLBACK_OPENAI_API_KEY` 控制；主模型及兜底模型路由或返回失败时记录失败并最多重试三次。
 
 AI 不修改事件、账号配置或发布状态。人工决定只作为后续同类信源判断的有限示例，不自动改写规则或执行微调。
 
