@@ -132,7 +132,7 @@ def test_headline_generation_uses_business_knowledge_and_generates_single_concep
     prompt = str(client.calls[0]["prompt"])
     assert '"business_tags":["硬盘","数据存储","存储设备"]' in prompt
     assert '"knowledge_verified":true' in prompt
-    assert client.calls[0]["reasoning_effort"] == "low"
+    assert client.calls[0]["reasoning_effort"] == "none"
 
 
 def test_theme_classifier_from_environment_uses_relaxed_timeout(monkeypatch) -> None:
@@ -144,7 +144,7 @@ def test_theme_classifier_from_environment_uses_relaxed_timeout(monkeypatch) -> 
 
     assert classifier.model == "odaily-gpt-writer"
     assert classifier.client is not None
-    assert classifier.client.timeout_seconds == 30.0
+    assert classifier.client.timeout_seconds == 40.0
 
 
 def test_headline_generation_lists_multiple_concepts_in_deterministic_rank_order() -> None:

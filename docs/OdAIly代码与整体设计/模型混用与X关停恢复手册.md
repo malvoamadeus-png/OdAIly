@@ -65,7 +65,7 @@
 | `odaily-non-mainstream-media` 混合源分流 | `:4000` `odaily-deepseek-fast` | 关思考（`none`） | LiteLLM 重试 | `NON_MAINSTREAM_CLASSIFIER_MODEL` / `NON_MAINSTREAM_CLASSIFIER_REASONING_EFFORT=none` |
 | `odaily-competitor-monitor` 竞品事件复核 | `:4000` `odaily-deepseek-fast` | `low` | 若失败按规则跳过 AI 复核 | `COMPETITOR_EVENT_REVIEW_MODEL` / `COMPETITOR_EVENT_REVIEW_REASONING_EFFORT=low` |
 | `odaily-jin10-scheduled` 金十追踪判断 | `:4000` `odaily-deepseek-fast` | `low` | LiteLLM 重试 | `JIN10_SCHEDULED_MODEL` / `JIN10_SCHEDULED_REASONING_EFFORT=low` |
-| `odaily-stock-market-broadcast` 主题分类 | `:4000` `odaily-deepseek-fast` | `low` | 失败退回机械拼题 | `STOCK_MARKET_THEME_MODEL` / `STOCK_MARKET_THEME_REASONING_EFFORT=low` |
+| `odaily-stock-market-broadcast` 主题分类 | `:4000` `odaily-deepseek-fast` | 关思考（`none`） | 失败退回机械拼题 | `STOCK_MARKET_THEME_MODEL` / `STOCK_MARKET_THEME_REASONING_EFFORT=none` |
 | `odaily-hyperliquid-naming` 地址称谓 | `:4000` `odaily-deepseek-fast` | `low` | 延后 1h 重试 | `HYPERLIQUID_NAMING_MODEL` / `HYPERLIQUID_NAMING_REASONING_EFFORT=low` |
 | `AI 审阅` (`ai_review`) | `:4000` `gpt-6.1-terra`（**仅 `04:30–08:30` 北京时间窗口执行**，随 `odaily-hottopic` 停用待机） | `low` | 自动回退 `odaily-deepseek-fast` (`none`)；最多重试 3 次 | `AI_REVIEW_MODEL` / `AI_REVIEW_REASONING_EFFORT` / `AI_REVIEW_FALLBACK_*` |
 | `odaily-auditor`（已发文本审查） | `:4000` `odaily-deepseek-auditor` (`deepseek-flash`) | `max` | LiteLLM 重试 | `AUDITOR_MODEL` / `AUDITOR_REASONING_EFFORT=max` |
