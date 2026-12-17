@@ -15,11 +15,13 @@ from .analysis import (
     _parse_json_object,
     _retryable,
 )
+from .module_control import module_active
 
 
-ACCOUNT_AUDIT_PROMPT_VERSION = "x_agent_account_audit_v1"
+ACCOUNT_AUDIT_PROMPT_VERSION = "x_agent_account_audit_v2"
 ACCOUNT_AUDIT_MIN_CONTENT_COUNT = 10
-ACCOUNT_AUDIT_MAX_RATIO_PERCENT = 1
+ACCOUNT_AUDIT_MAX_RATIO_PERCENT = 6
+ACCOUNT_AUDIT_MIN_HOT_TOPICS = 16
 ACCOUNT_AUDIT_SAMPLE_MIN_POSTS = 5
 ACCOUNT_AUDIT_SAMPLE_MAX_POSTS = 20
 ACCOUNT_AUDIT_INTERVAL = timedelta(days=7)
@@ -57,6 +59,23 @@ VALID_AUDIT_FILTERS = {
     "dismissed",
     "unaudited",
 }
+
+
+def low_efficiency_pool_sql(alias: str) -> str:
+    posts = f"{alias}.cumulative_content_count"
+    hits = f"{alias}.cumulative_hot_topic_count"
+    scaled_hits = f"(CAST({hits} AS bigint) * 100)"
+    rate = ACCOUNT_AUDIT_MAX_RATIO_PERCENT
+    minimum = ACCOUNT_AUDIT_MIN_HOT_TOPICS
+    return (
+        f"{alias}.status='followed' AND {alias}.hot_topic_enabled=true "
+        f"AND {posts} >= {ACCOUNT_AUDIT_MIN_CONTENT_COUNT} AND ("
+        f"({scaled_hits} < {rate} * CAST({posts} AS bigint) AND ("
+        f"{hits} BETWEEN {minimum} AND {minimum + 1} "
+        f"OR ({hits} < {minimum} AND {alias}.market_sentiment_enabled=true))) "
+        f"OR ({hits} < {minimum} AND {scaled_hits} >= {rate} * CAST({posts} AS bigint) "
+        f"AND {scaled_hits} < {rate + 2} * CAST({posts} AS bigint)))"
+    )
 
 
 def audit_filter_sql_clause(audit_filter: str, *, alias: str = "au") -> str:
@@ -239,6 +258,8 @@ def subscription_patch_from_audit(
     """Convert normalized module recommendations into a subscription patch."""
     patch: dict[str, bool] = {}
     for module, column in MODULE_TO_SUBSCRIPTION_COLUMN.items():
+        if not module_active(module):
+            continue
         action = str(module_recommendations.get(module) or "keep").strip().lower()
         current = bool(current_switches.get(column))
         if action == "disable" and current:
@@ -447,7 +468,8 @@ class XAgentAccountAuditor:
             "evidence_tweet_ids": ["1234567890", "1234567891"],
         }
         return (
-            "你是 OdAIly X Agent 的账号内容质量审核员。当前账号已满足“热点命中率 < 1% 且 0 投资线索产出”，"
+            "你是 OdAIly X Agent 的账号内容质量审核员。当前账号接近热点订阅的 16 个热点或 6% 包含率保留门槛，"
+            "或因订阅市场情绪而保留。重点判断作者平时是否报道、转述或解读多起独立事件。"
             "请结合账号历史统计与最近最多 20 条发言，判断每个模块的订阅建议（仅给推荐，不直接改配置）。\n\n"
             "四个模块定义：\n"
             "1. hot_topic（热点话题）：关注行业公共事件、大项目进展、政策、安全事件或引发群体广泛讨论的议题；"
@@ -459,6 +481,7 @@ class XAgentAccountAuditor:
             "4. market_sentiment（市场情绪）：对大盘、BTC/ETH/主流 CEX 币或美股/指数/ETF 给出明确的看多/看空/谨慎/狂热态度判断"
             "（链上土狗/Meme 喊单不算）。\n\n"
             "判定规则：\n"
+            f"- 暂停模块：{', '.join(module for module in AUDIT_MODULES if not module_active(module)) or '无'}。暂停模块一律返回 keep。\n"
             "- 必须重点看 author_text 与转发/引用习惯，不能把 quoted_text 里原作者的高质量分析误算作本账号自己的输出"
             "（例如本账号只写 'Good take.' / '牛逼' / emoji 引用别人）。\n"
             "- 每个模块只能输出 'disable'（建议关闭）、'enable'（建议开启）或 'keep'（维持现状）。\n"
@@ -492,6 +515,9 @@ class XAgentAccountAuditor:
 
         normalized_actions: dict[str, str] = {}
         for module in AUDIT_MODULES:
+            if not module_active(module):
+                normalized_actions[module] = "keep"
+                continue
             raw_action = str(raw_actions.get(module) or "keep").strip().lower()
             if raw_action not in {"disable", "enable", "keep"}:
                 raw_action = "keep"

@@ -1126,6 +1126,25 @@ class EditorPluginNewsGenService:
         del actor
         return self.hottopic.x_agent_dashboard()
 
+    def hotspot_source_discovery(self):
+        from packages.hottopic.source_discovery import HotspotSourceDiscovery
+
+        repository = self.hottopic.postgres_repository
+        if repository is None:
+            raise EditorPluginApiError("热点信源发现需要 PostgreSQL", status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+        return HotspotSourceDiscovery(schema=repository.schema, settings=repository.settings)
+
+    def decide_hotspot_source(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> dict[str, Any]:
+        request_id = str(payload.get("request_id") or "")
+        handle = str(payload.get("handle") or "").lower()
+        try:
+            changed = self.hotspot_source_discovery().decide(request_id, handle, str(payload.get("action") or ""), actor.email)
+        except ValueError as exc:
+            raise EditorPluginApiError(str(exc)) from exc
+        if not changed:
+            raise EditorPluginApiError("候选已处理或状态发生变化", status_code=HTTPStatus.CONFLICT)
+        return {"updated": True}
+
     def get_x_agent_accounts(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> dict[str, Any]:
         del actor
         try:
@@ -2163,6 +2182,8 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
         "/console/auto-newsflash/dismiss",
         "/console/auto-newsflash/prompts",
         "/console/x-agent/dashboard",
+        "/console/x-agent/hotspot-sources",
+        "/console/x-agent/hotspot-sources/decide",
         "/console/x-agent/accounts",
         "/console/x-agent/account-audits/run",
         "/console/x-agent/account-audits/decide",
@@ -2401,6 +2422,27 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed_path = urlparse(self.path)
+        if parsed_path.path.startswith("/hooks/grok-hotspot-sources/"):
+            from packages.hottopic.source_discovery import CALLBACK_PATH, MAX_CALLBACK_BYTES
+
+            parts = parsed_path.path.removeprefix(CALLBACK_PATH).split("/")
+            if len(parts) != 2 or not re.fullmatch(r"[a-f0-9]{32}", parts[0]) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", parts[1]):
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False})
+                return
+            try:
+                size = int(self.headers.get("Content-Length") or "0")
+                if size <= 0 or size > MAX_CALLBACK_BYTES:
+                    raise ValueError("Invalid callback body size")
+                body = json.loads(self.rfile.read(size))
+                accepted = self.server.service.hotspot_source_discovery().accept_callback(parts[0], parts[1], body)
+            except (ValueError, UnicodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False}, no_store=True)
+                return
+            except Exception:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False}, no_store=True)
+                return
+            self._send_json(HTTPStatus.OK if accepted else HTTPStatus.NOT_FOUND, {"ok": accepted}, no_store=True)
+            return
         if parsed_path.path.startswith("/hooks/grok-meme-result/"):
             parts = parsed_path.path.split("/")
             if len(parts) != 5 or not parts[3] or not parts[4]:
@@ -2534,6 +2576,13 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
                     return
                 if self.path == "/console/x-agent/dashboard":
                     self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.get_x_agent_dashboard(actor)})
+                    return
+                if self.path == "/console/x-agent/hotspot-sources":
+                    self._send_json(HTTPStatus.OK, {"ok": True, "data": {"items": self.server.service.hotspot_source_discovery().list_candidates()}})
+                    return
+                if self.path == "/console/x-agent/hotspot-sources/decide":
+                    result = self.server.service.decide_hotspot_source(actor, self._read_json())
+                    self._send_json(HTTPStatus.OK, {"ok": True, "data": result})
                     return
                 if self.path == "/console/x-agent/accounts":
                     self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.service.get_x_agent_accounts(actor, self._read_json())})
@@ -2691,7 +2740,7 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": str(exc)})
 
     def log_message(self, format: str, *args: Any) -> None:
-        if urlparse(self.path).path.startswith("/hooks/grok-meme-result/"):
+        if urlparse(self.path).path.startswith(("/hooks/grok-meme-result/", "/hooks/grok-hotspot-sources/")):
             return
         print("[odaily] editor-plugin-api " + format % args)
 

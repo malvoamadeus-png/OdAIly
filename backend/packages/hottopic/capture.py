@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
 import sys
 import threading
@@ -25,6 +26,7 @@ from packages.common.fxtwitter_fallback import (
     XUserLookupResult,
     default_x_user_id_cache_path,
     extract_http_status,
+    filter_with_replies_results,
     recover_fxtwitter_timeline,
 )
 
@@ -596,7 +598,30 @@ def _fetch_profile_statuses_with_fallback(
     params = {"count": max(1, min(count, 100))}
 
     last_error: Exception | None = None
-    for attempt in range(max(0, retries) + 1):
+    primary_attempts = max(0, retries) + 1
+    if os.getenv("HOTTOPIC_FXTWITTER_TIMELINE_MODE", "").strip().lower() == "with_replies":
+        primary_attempts = 0
+        last_error = urllib.error.HTTPError(primary_url, 503, "FXTwitter default route bypassed", None, None)
+        if not cache.get(screen_name):
+            try:
+                if before_request is not None:
+                    before_request()
+                payload = fetch_json(primary_url, {**params, "with_replies": 1})
+                results = payload.get("results")
+                if payload.get("code", 200) == 200 and isinstance(results, list):
+                    raw = [item for item in results if isinstance(item, dict)]
+                    cache.learn_from_fxtwitter_results(screen_name, raw)
+                    return filter_with_replies_results(raw, screen_name=screen_name, include_reposts=include_reposts), raw, None
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                if exc.code == 429:
+                    return None, None, {
+                        "kind": "rate_limited", "error": str(exc), "http_status": 429,
+                        "retryable": False, "retry_after_seconds": retry_after_seconds(exc),
+                    }
+            except (OSError, ValueError):
+                pass
+    for attempt in range(primary_attempts):
         try:
             if before_request is not None:
                 before_request()

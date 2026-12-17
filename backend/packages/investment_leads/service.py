@@ -2563,6 +2563,11 @@ def _has_readable_material(material: dict[str, Any]) -> bool:
 
 
 def run_worker(database_path: Path, *, once: bool = False) -> int:
+    from packages.x_agent.module_control import module_active
+
+    if not module_active("investment_leads"):
+        print("[odaily] X Agent investment leads is paused")
+        return 0
     interval = max(1, _env_int("X_AGENT_INVESTMENT_LEADS_WORKER_INTERVAL_SECONDS", 10, 1, 60))
     from packages.common.storage import load_postgres_settings, load_storage_settings
 

@@ -2704,6 +2704,31 @@ export async function getXAgentDashboard(): Promise<XAgentDashboard> {
   return consoleApiPost<XAgentDashboard>('/console/x-agent/dashboard');
 }
 
+export type HotspotSourceCandidate = {
+  request_id: string;
+  handle_lower: string;
+  working_title: string;
+  state: 'review' | 'retry';
+  evidence_json: { handle: string; url: string; posted_at: string; reason: string };
+  profile_json: {
+    reason: string;
+    posts?: { url: string; posted_at: string; text: string }[];
+    sample_count?: number;
+    oldest_at?: string;
+    newest_at?: string;
+  } | null;
+};
+
+export async function listHotspotSources() {
+  return consoleApiPost<{ items: HotspotSourceCandidate[] }>('/console/x-agent/hotspot-sources');
+}
+
+export async function decideHotspotSource(item: HotspotSourceCandidate, action: 'approve' | 'reject' | 'retry') {
+  return consoleApiPost<{ updated: boolean }>('/console/x-agent/hotspot-sources/decide', {
+    request_id: item.request_id, handle: item.handle_lower, action,
+  });
+}
+
 export async function listXAgentAccounts({
   query = '',
   module,

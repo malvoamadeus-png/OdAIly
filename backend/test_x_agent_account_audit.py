@@ -211,7 +211,11 @@ def test_ratio_review_threshold_tiebreaker_audit_and_human_decisions(tmp_path: P
             service.db.execute(
                 "UPDATE hottopic_accounts SET cumulative_content_count=12,cumulative_hot_topic_count=0 WHERE screen_name_lower='sparse_posts'"
             )
-            # Give lead_winner a produced investment lead so it is excluded from low_efficiency_pool
+            service.db.execute(
+                "UPDATE hottopic_accounts SET market_sentiment_enabled=1 "
+                "WHERE screen_name_lower IN ('noise_heavy','noise_light','promo_switcher','sparse_posts')"
+            )
+            # Historical lead attribution remains available outside the recommendation pool.
             now = iso(utc_now())
             service.db.execute(
                 "INSERT INTO investment_lead_materials(material_id,content_hash,relation,payload_json,first_observed_at,last_observed_at,completeness) "
@@ -334,7 +338,8 @@ def test_account_audit_console_routes(tmp_path: Path) -> None:
     hottopic.add_x_agent_account("alpha")
     with hottopic.db:
         hottopic.db.execute(
-            "UPDATE hottopic_accounts SET cumulative_content_count=30,cumulative_hot_topic_count=0 WHERE screen_name_lower='alpha'"
+            "UPDATE hottopic_accounts SET cumulative_content_count=30,cumulative_hot_topic_count=0,"
+            "market_sentiment_enabled=1 WHERE screen_name_lower='alpha'"
         )
     for idx in range(6):
         _insert_inbox_post(hottopic, "alpha", f"a-{idx}", f"Meme fluff {idx}")
@@ -437,7 +442,8 @@ def test_scheduled_audit_cools_down_after_failure(tmp_path: Path) -> None:
         service.add_x_agent_account("alpha")
         with service.db:
             service.db.execute(
-                "UPDATE hottopic_accounts SET cumulative_content_count=20,cumulative_hot_topic_count=0 WHERE screen_name_lower='alpha'"
+                "UPDATE hottopic_accounts SET cumulative_content_count=20,cumulative_hot_topic_count=0,"
+                "market_sentiment_enabled=1 WHERE screen_name_lower='alpha'"
             )
         for idx in range(6):
             _insert_inbox_post(service, "alpha", f"c-{idx}", f"Fluff {idx}")

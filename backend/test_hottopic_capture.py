@@ -11,6 +11,24 @@ import pytest
 
 from packages.common.fxtwitter_fallback import XUserIdCache, XUserLookupResult
 from packages.hottopic import capture
+
+
+def test_with_replies_mode_skips_default_route_for_uncached_accounts(monkeypatch) -> None:
+    from packages.common.fxtwitter_fallback import XUserIdCache
+
+    monkeypatch.setenv("HOTTOPIC_FXTWITTER_TIMELINE_MODE", "with_replies")
+    requests = []
+
+    def fetch(url, params):
+        requests.append((url, params))
+        return {"code": 200, "results": []}
+
+    monkeypatch.setattr(capture, "fetch_json", fetch)
+    assert capture._fetch_profile_statuses_with_fallback(
+        "PublicWriter", count=20, retries=0, before_request=None, include_reposts=True,
+        user_id_cache=XUserIdCache(),
+    ) == ([], [], None)
+    assert requests == [("https://api.fxtwitter.com/2/profile/PublicWriter/statuses", {"count": 20, "with_replies": 1})]
 from packages.hottopic.capture import AccountRow
 from packages.hottopic.service import HotTopicService
 

@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 from packages.common.pg_native import connect_postgres
 from packages.common.storage import PostgresSettings
 from packages.investment_leads.freshness import fresh_capture_materials
+from packages.x_agent.module_control import module_active
 from packages.x_agent.account_audit import (
     ACCOUNT_AUDIT_DISMISS_COOLDOWN,
     ACCOUNT_AUDIT_INTERVAL,
@@ -23,6 +24,7 @@ from packages.x_agent.account_audit import (
     audit_payload_from_row,
     audit_run_payload_from_row,
     extract_raw_samples_from_sources,
+    low_efficiency_pool_sql,
     subscription_patch_from_audit,
 )
 
@@ -1001,15 +1003,7 @@ class HotTopicPostgresRepository:
         return rows
 
     def _low_efficiency_pool_sql(self, *, alias: str = "a") -> str:
-        return (
-            f"{alias}.status='followed' AND {alias}.hot_topic_enabled=true "
-            f"AND {alias}.cumulative_content_count >= {ACCOUNT_AUDIT_MIN_CONTENT_COUNT} "
-            f"AND ({alias}.cumulative_hot_topic_count * 100) < {alias}.cumulative_content_count "
-            f"AND NOT EXISTS ("
-            f"SELECT 1 FROM investment_lead_observations o "
-            f"JOIN investment_lead_sources s ON s.material_id=o.material_id AND s.content_hash=o.content_hash "
-            f"WHERE o.screen_name_lower={alias}.screen_name_lower)"
-        )
+        return low_efficiency_pool_sql(alias)
 
     def _account_audit_summary(self, connection: Any) -> dict[str, Any]:
         pool_predicate = self._low_efficiency_pool_sql(alias="a")
@@ -1017,7 +1011,7 @@ class HotTopicPostgresRepository:
             "SELECT COUNT(*) AS eligible_count,"
             "COUNT(*) FILTER (WHERE au.status='succeeded') AS audited_count,"
             "COUNT(*) FILTER (WHERE au.recommendation IN ('disable_modules','switch_modules') "
-            "AND COALESCE(au.human_decision,'pending')='pending') AS actionable_count,"
+                "AND COALESCE(au.human_decision,'pending')='pending') AS actionable_count,"
             "COUNT(*) FILTER (WHERE au.recommendation='disable_modules' "
             "AND COALESCE(au.human_decision,'pending')<>'dismissed') AS disable_count,"
             "COUNT(*) FILTER (WHERE au.recommendation='switch_modules' "
@@ -1262,6 +1256,8 @@ class HotTopicPostgresRepository:
     def backfill_x_agent_inbox(self, *, module: str, since: datetime, limit: int, apply: bool = False) -> dict[str, int]:
         if module not in {"market_sentiment", "project_promotion"}:
             raise ValueError("不支持的 X Agent 模块")
+        if not module_active(module):
+            raise ValueError("该 X Agent 模块已暂停")
         flag = "market_sentiment_enabled" if module == "market_sentiment" else "project_promotion_enabled"
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             rows = connection.execute(
@@ -1680,10 +1676,11 @@ class HotTopicPostgresRepository:
     def due_accounts(self, *, at: datetime | str, limit: int | None = None) -> list[dict[str, Any]]:
         sql = (
             "SELECT * FROM hottopic_accounts WHERE status='followed' AND "
-            "(hot_topic_enabled OR market_sentiment_enabled OR project_promotion_enabled OR investment_leads_enabled) "
+            "(hot_topic_enabled OR market_sentiment_enabled OR (%s AND project_promotion_enabled) "
+            "OR (%s AND investment_leads_enabled)) "
             "AND (next_due_at IS NULL OR next_due_at<=%s) ORDER BY next_due_at NULLS FIRST,screen_name_lower"
         )
-        params: tuple[Any, ...] = (_utc_datetime(at),)
+        params: tuple[Any, ...] = (module_active("project_promotion"), module_active("investment_leads"), _utc_datetime(at))
         if limit is not None:
             sql += " LIMIT %s"
             params += (max(1, limit),)
@@ -2130,10 +2127,14 @@ class HotTopicPostgresRepository:
                 ).fetchone()
                 if current is None or current["status"] != "followed":
                     return 0
+                promotion_enabled = current["project_promotion_enabled"] and module_active("project_promotion")
+                leads_enabled = current["investment_leads_enabled"] and module_active("investment_leads")
+                if not (current["hot_topic_enabled"] or current["market_sentiment_enabled"] or promotion_enabled or leads_enabled):
+                    return 0
                 visible_posts = 0
                 for post in posts:
                     created_at = _utc_datetime(post.get("created_at_iso"))
-                    if current["investment_leads_enabled"] and post.get("investment_materials"):
+                    if leads_enabled and post.get("investment_materials"):
                         self._persist_investment_materials(
                             connection, account_lower=account_lower, materials=post["investment_materials"],
                             observed_at=now_value, capture_started_at=current["capture_started_at"],
@@ -2155,7 +2156,7 @@ class HotTopicPostgresRepository:
                         continue
                     accepted += 1
                     for module, enabled in (("market_sentiment", current["market_sentiment_enabled"]),
-                                            ("project_promotion", current["project_promotion_enabled"])):
+                                            ("project_promotion", promotion_enabled)):
                         if enabled:
                             connection.execute(
                                 "INSERT INTO x_agent_analysis_jobs(tweet_id,module,status,created_at,updated_at) "
@@ -2220,10 +2221,10 @@ class HotTopicPostgresRepository:
                     "a.project_promotion_enabled FROM x_agent_analysis_jobs j "
                     "JOIN hottopic_inbox i ON i.tweet_id=j.tweet_id "
                     "JOIN hottopic_accounts a ON a.screen_name_lower=i.screen_name_lower "
-                    "WHERE j.status='pending' AND j.attempts<%s "
+                    "WHERE j.status='pending' AND j.attempts<%s AND (%s OR j.module='market_sentiment') "
                     "AND (j.next_attempt_at IS NULL OR j.next_attempt_at<=%s) "
                     "ORDER BY j.created_at,j.id LIMIT %s FOR UPDATE OF j SKIP LOCKED",
-                    (max_attempts, now_value, max(1, int(batch_size))),
+                    (max_attempts, module_active("project_promotion"), now_value, max(1, int(batch_size))),
                 ).fetchall()
                 for row in rows:
                     enabled = row["market_sentiment_enabled"] if row["module"] == "market_sentiment" else row["project_promotion_enabled"]

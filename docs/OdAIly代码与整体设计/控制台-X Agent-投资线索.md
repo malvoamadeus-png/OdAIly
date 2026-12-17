@@ -31,7 +31,7 @@ PostgreSQL 查询返回的 `date` / `datetime` 进入推导 Prompt 时统一序�
 
 ## 阶段与 Prompt
 
-模型路由沿用 `X_AGENT_MODEL` 和 `X_AGENT_FALLBACK_MODEL`，默认 `gpt-6-luna`。常规扫描与推导请求使用 `reasoning_effort=none`；深度发散剧本的公开关系检索使用 Responses API `web_search`，剧本推演使用 `reasoning_effort=high`。模型请求和 Web Search 均在数据库写事务之外执行。Worker 每轮在积压时最多连续领取 3 批扫描（由 `X_AGENT_INVESTMENT_LEADS_SCAN_ROUNDS` 控制）、最多 10 个推导任务、最多 2 个深度剧本任务（由 `X_AGENT_INVESTMENT_LEADS_PLAYBOOK_CONCURRENCY` 控制）、一个补充任务和一个身份搜索任务。推导的材料、关联事件和已有线索上下文由主线程读取；最多 10 个无状态模型请求并发运行，任务领取、预算记录、资格复核和结果写入仍由主线程串行完成，不在线程间共享连接。每个请求使用各自召回的旧卡快照。PostgreSQL 在提交前复查相关旧卡 ID 与修订号，发生变化时把任务放回队列重新判断，避免并发转述各自建卡。扫描、推导与深度剧本按任务创建时间全局排序，不按账号轮转；扫描批次可混合多个账号的帖子。身份搜索仍按账号轮转，轮转游标保存在 `investment_lead_scheduler_cursor`。
+模型路由使用 `X_AGENT_INVESTMENT_LEADS_MODEL` 及可选的 `X_AGENT_INVESTMENT_LEADS_FALLBACK_MODEL`，生产经 LiteLLM 使用 DeepSeek Flash。常规扫描、推导及身份判读关闭思考，剧本资料归纳和推演使用 `reasoning_effort=high`。Brave Search 负责返回外部证据，模型和搜索请求均在数据库写事务之外执行。Worker 每轮在积压时最多连续领取 3 批扫描（由 `X_AGENT_INVESTMENT_LEADS_SCAN_ROUNDS` 控制）、最多 10 个推导任务、最多 2 个深度剧本任务（由 `X_AGENT_INVESTMENT_LEADS_PLAYBOOK_CONCURRENCY` 控制）、一个补充任务和一个身份搜索任务。推导的材料、关联事件和已有线索上下文由主线程读取；最多 10 个无状态模型请求并发运行，任务领取、预算记录、资格复核和结果写入仍由主线程串行完成，不在线程间共享连接。每个请求使用各自召回的旧卡快照。PostgreSQL 在提交前复查相关旧卡 ID 与修订号，发生变化时把任务放回队列重新判断，避免并发转述各自建卡。扫描、推导与深度剧本按任务创建时间全局排序，不按账号轮转；扫描批次可混合多个账号的帖子。身份搜索仍按账号轮转，轮转游标保存在 `investment_lead_scheduler_cursor`。
 
 ### 第一阶段：扫描
 
@@ -99,7 +99,7 @@ Prompt 版本为 `investment_leads_playbook_v2`，通过独立 `stage='playbook'
 - 推导晋级：常规 `derive` 产出任一资产 `assessment.impact='high'` 时自动幂等入队。
 
 每个深度剧本任务在检索前先对照近 24 小时已有深度剧本及同批次待生成剧本检查同主体、共用引用原帖（`quoted_post` 且存在词重合）或高词重合度；若命中已有剧本，直接把该材料附挂到已有剧本的来源列表，不再重复检索和生成；若命中同批次首条待生成剧本，先暂缓生成并在首条落库后直接附挂到该剧本来源列表（首条失败或失去资格时立即释放同批其余任务回 `pending`）。未命中重复时串联执行两步纯文本处理，严禁链上地址追踪：
-1. **事件相关公开检索**：调用 Responses API `web_search`，按原始材料识别适用的行业、市场和直接交易对象。加密关系只在事件本身涉及加密资产时检索；政策、能源和上市公司事件优先检索法案进度、实施条件、直接项目、供应链及上市公司敞口。保留最多 8 条来源 URL，查不到相关事实时简短说明，不为固定分类补写无关的“未确认”项目。
+1. **事件相关公开检索**：以原始事件的主体、行为和对象请求 Brave Search，由 Flash 按返回结果识别行业、市场和直接交易对象。加密关系只在事件本身涉及加密资产时检索；政策、能源和上市公司事件优先检索法案进度、实施条件、直接项目、供应链及上市公司敞口。保留最多 8 条来源 URL，查不到相关事实时简短说明，不为固定分类补写无关的“未确认”项目。
 2. **短期交易推演**：将原始材料、关联事件与公开检索结果送入 `reasoning_effort=high` 推演，输出 `event_title`（主体和具体动作或结果构成的完整新闻标题）、`event_summary`（一至两句客观事件事实及未完成条件）、`headline_call`（唯一的一句主判断）、`primary_bet`（唯一主标的）、最多 3 个短期阶段的 `staged_playbook`（主标的即时重定价、关键确认信号、至多一个直接后续影响）。事件标题和摘要只依据触发原帖及其直接引用的消息；标题不可只列主体名称，摘要保留必要的来源归属、动作状态和已公告安排，计划仍写成计划，涉及指控时注明提出者。公开检索补充、核查过程和推演边界写入各自字段，不混入触发事件摘要。阶段标的须有材料或公开来源支持，阶段逻辑最多两句；不扩写无直接关系的远端资产或宏观传导。事实边界与 `risk_and_invalidation` 仍为完整分析字段，供网页展开详情查阅。
 
 网页和扩展优先以 `event_title` 作为深度剧本卡片标题，并单独显示 `event_summary`。旧剧本没有标题时，网页取摘要或原帖主张的首个分句作为标题；展开详情仍显示触发主体。
@@ -108,7 +108,7 @@ Prompt 版本为 `investment_leads_playbook_v2`，通过独立 `stage='playbook'
 
 ### 标的身份浅搜索
 
-Prompt 版本为 `investment_leads_identity_search_v1`。当线索含具体资产名但缺 ticker 时，独立 `investment_lead_identity_searches` 队列可启用一次 GPT Responses `web_search` 查询。查询只解决公司身份、交易代码和市场；每项最多保留三个搜索摘要及实际返回的来源 URL。搜索结果不能反向改变驱动方向，歧义、私营公司或无法确认的代码必须留空。
+Prompt 版本为 `investment_leads_identity_search_v1`。当线索含具体资产名但缺 ticker 时，独立 `investment_lead_identity_searches` 队列通过 Brave Search 取证，由 Flash 判读。查询只解决公司身份、交易代码和市场；每项最多保留三个搜索摘要及实际返回的来源 URL。搜索结果不能反向改变驱动方向，歧义、私营公司或无法确认的代码必须留空。
 
 身份任务状态为 `pending / processing / succeeded / unresolved / budget_paused / ignored / failed / expired`。其中 `budget_paused` 仅为旧数据兼容状态，worker 启动时会重新排队。找到代码时将代码和市场写入资产并生成线索修订，来源和搜索摘要保留在修订记录；未找到时状态为 `unresolved`，继续展示待定位资产。请求错误会按 15 分钟间隔自动重试，最多三次；可通过重试接口手动重新排队。搜索调用单独计入 `search` 用量，不设每日搜索次数或输入 token 额度。
 
@@ -168,6 +168,7 @@ Prompt 版本为 `investment_leads_identity_search_v1`。当线索含具体资�
 
 - `X_AGENT_OPENAI_BASE_URL` / `X_AGENT_OPENAI_API_KEY`：可选专用兼容 API 路由与凭据；为空时沿用现有 X Agent / ODAILY LLM 配置。
 - `X_AGENT_MODEL` / `X_AGENT_FALLBACK_MODEL`：文本分析主模型和回退模型，默认 `gpt-6-luna`。
+- `X_AGENT_INVESTMENT_LEADS_BASE_URL`、`X_AGENT_INVESTMENT_LEADS_API_KEY` 配置本模块模型路由。资产身份和剧本前置检索从 `X_AGENT_INVESTMENT_LEADS_SEARCH_API_KEY` 或 `BRAVE_SEARCH_API_KEY` 读取 Brave Search 凭证。缺凭证或请求失败按原任务失败机制处理。
 - `X_AGENT_INVESTMENT_LEADS_TIMEOUT_SECONDS`：单次模型或 Web Search 超时，默认 `180` 秒，范围 `5–300`。
 - `X_AGENT_INVESTMENT_LEADS_BATCH_SIZE`：扫描批次材料数，默认 `10`，范围 `1–20`。
 - `X_AGENT_INVESTMENT_LEADS_BATCH_WAIT_SECONDS`：低流量扫描批次等待上限，默认 `30` 秒，范围 `0–300`；凑满批次或队列有积压时不等待。

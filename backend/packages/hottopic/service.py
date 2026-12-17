@@ -25,6 +25,8 @@ from typing import Any, Iterable
 from packages.common.paths import ensure_runtime_dirs, get_paths
 from packages.common.storage import connect_sqlite_readonly, load_postgres_settings, load_storage_settings
 from packages.common.pg_native import connect_postgres
+from packages.x_agent.account_audit import low_efficiency_pool_sql
+from packages.x_agent.module_control import module_active
 from packages.x_agent import (
     ACCOUNT_AUDIT_DISMISS_COOLDOWN,
     ACCOUNT_AUDIT_INTERVAL,
@@ -909,15 +911,7 @@ class HotTopicService:
 
     @staticmethod
     def _sqlite_low_efficiency_pool_sql(*, alias: str = "a") -> str:
-        return (
-            f"{alias}.status='followed' AND {alias}.hot_topic_enabled=1 "
-            f"AND {alias}.cumulative_content_count >= {ACCOUNT_AUDIT_MIN_CONTENT_COUNT} "
-            f"AND ({alias}.cumulative_hot_topic_count * 100) < {alias}.cumulative_content_count "
-            f"AND NOT EXISTS ("
-            f"SELECT 1 FROM investment_lead_observations o "
-            f"JOIN investment_lead_sources s ON s.material_id=o.material_id AND s.content_hash=o.content_hash "
-            f"WHERE o.screen_name_lower={alias}.screen_name_lower)"
-        )
+        return low_efficiency_pool_sql(alias)
 
     def _sqlite_account_audit_summary(self) -> dict[str, Any]:
         pool_predicate = self._sqlite_low_efficiency_pool_sql(alias="a")
@@ -1290,6 +1284,8 @@ class HotTopicService:
         column = column_by_module.get(module)
         if column is None:
             raise ValueError("不支持的 X Agent 模块")
+        if not module_active(module):
+            raise ValueError("该 X Agent 模块已暂停")
         try:
             parsed_since = datetime.fromisoformat(since.strip().replace("Z", "+00:00"))
         except (AttributeError, ValueError) as exc:
@@ -1434,11 +1430,11 @@ class HotTopicService:
         query = (
             "SELECT screen_name,display_name,protected FROM hottopic_accounts "
             "WHERE status='followed' AND (hot_topic_enabled=1 OR market_sentiment_enabled=1 OR "
-            "project_promotion_enabled=1 OR investment_leads_enabled=1) "
+            "(? AND project_promotion_enabled=1) OR (? AND investment_leads_enabled=1)) "
             "AND (next_due_at IS NULL OR next_due_at<=?) "
             "ORDER BY COALESCE(next_due_at,''),screen_name_lower"
         )
-        parameters: tuple[Any, ...] = (iso(utc_now()),)
+        parameters: tuple[Any, ...] = (module_active("project_promotion"), module_active("investment_leads"), iso(utc_now()))
         if limit is not None:
             query += " LIMIT ?"
             parameters += (max(1, limit),)
@@ -1525,7 +1521,7 @@ class HotTopicService:
                     timeline_count=100,
                     retries=0,
                     before_request=self.collect_request_pacer.wait,
-                    include_investment_materials=True,
+                    include_investment_materials=module_active("investment_leads"),
                 )
                 futures[future] = (account, retry_count, reservation)
                 return True
@@ -1741,7 +1737,11 @@ class HotTopicService:
             ).fetchone()
             if current is None or current["status"] != "followed":
                 return 0
-            if current["investment_leads_enabled"]:
+            promotion_enabled = current["project_promotion_enabled"] and module_active("project_promotion")
+            leads_enabled = current["investment_leads_enabled"] and module_active("investment_leads")
+            if not (current["hot_topic_enabled"] or current["market_sentiment_enabled"] or promotion_enabled or leads_enabled):
+                return 0
+            if leads_enabled:
                 for item in items:
                     if item.investment_materials:
                         persist_capture_materials(
@@ -1764,7 +1764,7 @@ class HotTopicService:
                 if cursor.rowcount:
                     for module, enabled in (
                         ("market_sentiment", current["market_sentiment_enabled"]),
-                        ("project_promotion", current["project_promotion_enabled"]),
+                        ("project_promotion", promotion_enabled),
                     ):
                         if enabled:
                             db.execute(
@@ -1911,9 +1911,10 @@ class HotTopicService:
                     "SELECT j.id,j.tweet_id,j.module,j.attempts,i.payload_json,a.market_sentiment_enabled,a.project_promotion_enabled "
                     "FROM x_agent_analysis_jobs j JOIN hottopic_inbox i ON i.tweet_id=j.tweet_id "
                     "JOIN hottopic_accounts a ON a.screen_name_lower=i.screen_name_lower "
-                    "WHERE j.status='pending' AND j.attempts<? AND (j.next_attempt_at IS NULL OR j.next_attempt_at<=?) "
+                    "WHERE j.status='pending' AND j.attempts<? AND (? OR j.module='market_sentiment') "
+                    "AND (j.next_attempt_at IS NULL OR j.next_attempt_at<=?) "
                     "ORDER BY j.created_at LIMIT ?",
-                    (X_AGENT_ANALYSIS_MAX_ATTEMPTS, now, X_AGENT_ANALYSIS_BATCH_SIZE),
+                    (X_AGENT_ANALYSIS_MAX_ATTEMPTS, module_active("project_promotion"), now, X_AGENT_ANALYSIS_BATCH_SIZE),
                 ).fetchall()
                 claimed: list[dict[str, Any]] = []
                 for row in rows:
@@ -2025,8 +2026,8 @@ class HotTopicService:
                 "FROM x_agent_analysis_jobs j "
                 "JOIN hottopic_inbox i ON i.tweet_id=j.tweet_id "
                 "JOIN hottopic_accounts a ON a.screen_name_lower=i.screen_name_lower "
-                "WHERE j.status='pending' ORDER BY j.created_at LIMIT ?",
-                (X_AGENT_ANALYSIS_BATCH_SIZE,),
+                "WHERE j.status='pending' AND (? OR j.module='market_sentiment') ORDER BY j.created_at LIMIT ?",
+                (module_active("project_promotion"), X_AGENT_ANALYSIS_BATCH_SIZE),
             ).fetchall()
             for row in rows:
                 enabled = bool(
@@ -3574,10 +3575,27 @@ def run_worker(*, database_path: Path | None = None, seed_path: Path | None = No
                         print(f"X Agent account audit error: {exc}; log error: {log_exc}", flush=True)
                 stop_collector.wait(15)
 
+        def source_discovery_loop() -> None:
+            from .source_discovery import HotspotSourceDiscovery
+
+            repository = service.postgres_repository
+            if repository is None:
+                return
+            discovery = HotspotSourceDiscovery(schema=repository.schema, settings=repository.settings)
+            while not stop_collector.is_set():
+                try:
+                    discovery.dispatch_one()
+                    discovery.profile_one(service.collect_request_pacer.wait)
+                except Exception as exc:
+                    service._record_worker_failure("hotspot_source_discovery_error", RuntimeError(type(exc).__name__))
+                stop_collector.wait(15)
+
         collector = threading.Thread(target=collect_loop, name="hottopic-collector", daemon=True)
         auditor_thread = threading.Thread(target=audit_loop, name="x-agent-account-audit", daemon=True)
+        discovery_thread = threading.Thread(target=source_discovery_loop, name="hotspot-source-discovery", daemon=True)
         collector.start()
         auditor_thread.start()
+        discovery_thread.start()
         try:
             while True:
                 service.poll_once(collect_baseline_accounts=False)
@@ -3586,5 +3604,6 @@ def run_worker(*, database_path: Path | None = None, seed_path: Path | None = No
             stop_collector.set()
             collector.join()
             auditor_thread.join()
+            discovery_thread.join()
     finally:
         service.close()

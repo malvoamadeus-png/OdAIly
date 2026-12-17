@@ -5,6 +5,7 @@ import './investment-leads.css';
 import { AutoNewsflashPanel } from './AutoNewsflashPanel';
 import {
   addXAgentAccount,
+  decideHotspotSource,
   decideXAgentAccountAudit,
   getXAgentDashboard,
   getXAgentInvestmentLeadsStatus,
@@ -13,6 +14,7 @@ import {
   getXAgentInvestmentLeadDetail,
   getXAgentProjectPromotionDetail,
   listXAgentAccounts,
+  listHotspotSources,
   listXAgentMarketSentiment,
   listXAgentProjectPromotion,
   listXAgentInvestmentLeads,
@@ -21,6 +23,7 @@ import {
   setXAgentInvestmentLeadPlaybookFeedback,
   triggerXAgentAccountAudit,
   updateXAgentSubscriptions,
+  type HotspotSourceCandidate,
   type XAgentAccount,
   type XAgentAccountAudit,
   type XAgentAccountAuditSummary,
@@ -739,6 +742,71 @@ function InvestmentLeadDetail({
   );
 }
 
+function HotspotSourceReview({ onApproved }: { onApproved: () => void }) {
+  const [items, setItems] = useState<HotspotSourceCandidate[]>([]);
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function refresh() {
+    setNotice('');
+    setBusy(true);
+    try {
+      const result = await listHotspotSources();
+      setItems(result.items);
+      if (!result.items.length) setNotice('暂无待审核或待重试的候选账号');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '读取热点信源候选失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function decide(item: HotspotSourceCandidate, action: 'approve' | 'reject' | 'retry') {
+    setBusy(true);
+    setNotice('');
+    try {
+      await decideHotspotSource(item, action);
+      setItems((current) => current.filter((candidate) => (
+        candidate.request_id !== item.request_id || candidate.handle_lower !== item.handle_lower
+      )));
+      if (action === 'approve') onApproved();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '处理候选失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details onToggle={(event) => { if (event.currentTarget.open) void refresh(); }}>
+      <summary>热点信源待审核</summary>
+      <button type="button" disabled={busy} onClick={() => void refresh()}>刷新候选</button>
+      {notice && <p role="status">{notice}</p>}
+      {items.map((item) => (
+        <article key={`${item.request_id}:${item.handle_lower}`}>
+          <h4>@{item.evidence_json.handle} · {item.working_title}</h4>
+          <p>
+            <a href={item.evidence_json.url} target="_blank" rel="noreferrer">早期传播原帖</a>
+            {' · '}{formatTime(item.evidence_json.posted_at)}
+          </p>
+          {item.evidence_json.reason && <p>{item.evidence_json.reason}</p>}
+          <p>{item.profile_json?.reason}</p>
+          {item.profile_json?.sample_count && <p>
+            样本 {item.profile_json.sample_count} 条 · {formatTime(item.profile_json.oldest_at)} 至 {formatTime(item.profile_json.newest_at)}
+          </p>}
+          {item.profile_json?.posts?.slice(0, 5).map((post) => (
+            <p key={post.url}><a href={post.url} target="_blank" rel="noreferrer">{post.text}</a></p>
+          ))}
+          {item.state === 'review' ? <>
+            <button type="button" disabled={busy} onClick={() => void decide(item, 'approve')}>批准加入热点轮询</button>
+            <button type="button" disabled={busy} onClick={() => void decide(item, 'reject')}>驳回</button>
+          </> : <button type="button" disabled={busy} onClick={() => void decide(item, 'retry')}>重新取样</button>}
+        </article>
+      ))}
+    </details>
+  );
+}
+
 export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
   const initialTab = new URLSearchParams(window.location.search).get('x_agent_tab');
   const [tab, setTab] = useState<XAgentTab>(
@@ -1407,6 +1475,7 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
       {tab === 'auto_newsflash' && <AutoNewsflashPanel key={autoNewsflashRefreshToken} />}
 
       {tab === 'accounts' && <section className="xAgentTableSection">
+        <HotspotSourceReview onApproved={() => setAccountReload((value) => value + 1)} />
         <div className="sectionHeader">
           <div><h2>账号目录</h2><span>每次采集供已订阅模块共享使用</span></div>
           <span>{accountsLoading ? '加载中' : accountHotTopicRatioReview ? `${accountReviewScope === 'low_efficiency_pool' ? '低效推荐池' : '后 10%'} · ${accountsTotal.toLocaleString()} 个账号` : `${accountsTotal.toLocaleString()} 个账号`}</span>
@@ -1464,7 +1533,7 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
               type="button"
               className={accountReviewScope === 'low_efficiency_pool' ? 'active' : ''}
               onClick={() => { setAccountReviewScope('low_efficiency_pool'); setAccountOffset(0); }}
-            >低效推荐池（&lt;1% &amp; 0线索 · {(accountAuditSummary?.eligibleCount ?? 0).toLocaleString()}）</button>
+            >低效推荐池（{(accountAuditSummary?.eligibleCount ?? 0).toLocaleString()}）</button>
           </div>
           <div className="segmentedControl" aria-label="AI 推荐筛选">
             {([
@@ -1499,7 +1568,7 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
         </div>}
         {accountHotTopicRatioReview && <div className="xAgentRatioReviewNote">
           <div>
-            按已关注、已开启热点订阅且累计收录发言 ≥ {accountAuditSummary?.minContentCount ?? 10} 条筛选（共 {accountRatioReviewCohortCount.toLocaleString()} 个合格账号），同命中率按收录发言倒序排列。AI 体检自动扫描“热点命中率 &lt; 1% 且 0 投资线索产出”账号（取库内最近 15–20 条发言），每 7 天定时运行一次；所有推荐仅供人工复核，不会自动修改订阅。
+            已订阅热点且累计收录至少 {accountAuditSummary?.minContentCount ?? 10} 条发言的账号共有 {accountRatioReviewCohortCount.toLocaleString()} 个。推荐池每 7 天检查接近 16 个热点或 6% 包含率门槛的账号，以及因市场情绪订阅保留的双低账号。推荐由人工采纳。
           </div>
           {accountAuditSummary && <div className="xAgentAuditMetaRow">
             <span>已体检 {accountAuditSummary.auditedCount.toLocaleString()} / {accountAuditSummary.eligibleCount.toLocaleString()} 个低效候选</span>

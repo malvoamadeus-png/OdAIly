@@ -297,6 +297,37 @@ CREATE TABLE IF NOT EXISTS yesterday_hot_discussion_runs (
 """
 
 
+SOURCE_DISCOVERY_SQL = """
+CREATE TABLE IF NOT EXISTS hotspot_source_requests (
+  request_id text PRIMARY KEY,
+  topic_id text NOT NULL UNIQUE REFERENCES topics(topic_id) ON DELETE CASCADE,
+  state text NOT NULL CHECK(state IN ('waiting','complete','failed')),
+  token_digest text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  result_json jsonb,
+  error text
+);
+CREATE TABLE IF NOT EXISTS hotspot_source_candidates (
+  request_id text NOT NULL REFERENCES hotspot_source_requests(request_id) ON DELETE CASCADE,
+  handle_lower text NOT NULL,
+  user_id text,
+  evidence_json jsonb NOT NULL,
+  profile_json jsonb,
+  state text NOT NULL CHECK(state IN ('queued','review','skipped','retry','approved','rejected')),
+  attempts integer NOT NULL DEFAULT 0,
+  next_at timestamptz NOT NULL DEFAULT now(),
+  decided_by text,
+  decided_at timestamptz,
+  PRIMARY KEY (request_id, handle_lower)
+);
+CREATE INDEX IF NOT EXISTS idx_hotspot_source_candidates_due
+  ON hotspot_source_candidates(next_at) WHERE state='queued';
+CREATE INDEX IF NOT EXISTS idx_hotspot_source_candidates_id
+  ON hotspot_source_candidates(user_id) WHERE user_id IS NOT NULL;
+"""
+
+
 def initialize_hottopic_schema(*, schema: str = "hottopic", settings: PostgresSettings | None = None) -> tuple[int, ...]:
     migration = PostgresMigration(
         1,
@@ -382,9 +413,14 @@ def initialize_hottopic_schema(*, schema: str = "hottopic", settings: PostgresSe
             sha256(account_audit_sql.encode("utf-8")).hexdigest(),
             lambda conn: conn.execute(account_audit_sql),
         )
+        source_discovery_migration = PostgresMigration(
+            5, "hotspot_source_discovery",
+            sha256(SOURCE_DISCOVERY_SQL.encode("utf-8")).hexdigest(),
+            lambda conn: conn.execute(SOURCE_DISCOVERY_SQL),
+        )
         versions = apply_schema_migrations(
             connection, schema=schema, component="hottopic",
-            migrations=(migration, lease_migration, retention_indexes_migration, account_audit_migration),
+            migrations=(migration, lease_migration, retention_indexes_migration, account_audit_migration, source_discovery_migration),
             settings=settings,
         )
         return versions

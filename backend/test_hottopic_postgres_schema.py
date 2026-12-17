@@ -44,13 +44,13 @@ def test_hottopic_and_investment_schemas_apply_in_dependency_order(postgres_sett
     from packages.hottopic.postgres_schema import initialize_hottopic_schema
     from packages.investment_leads.postgres_schema import initialize_investment_leads_schema
 
-    assert initialize_hottopic_schema(schema=hottopic_schema, settings=postgres_settings) == (1, 2, 3, 4)
+    assert initialize_hottopic_schema(schema=hottopic_schema, settings=postgres_settings) == (1, 2, 3, 4, 5)
     assert initialize_hottopic_schema(schema=hottopic_schema, settings=postgres_settings) == ()
     assert initialize_investment_leads_schema(schema=hottopic_schema, settings=postgres_settings) == (1, 2, 3, 4, 5)
     assert initialize_investment_leads_schema(schema=hottopic_schema, settings=postgres_settings) == ()
     with connect_postgres(schema=hottopic_schema, application_name="odaily-hottopic-schema-test", settings=postgres_settings) as conn:
         tables = {row["tablename"] for row in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname=%s", (hottopic_schema,)).fetchall()}
-        assert {"hottopic_accounts", "hottopic_inbox", "topics", "claims", "investment_lead_tasks", "x_agent_account_audits", "x_agent_account_audit_runs"} <= tables
+        assert {"hottopic_accounts", "hottopic_inbox", "topics", "claims", "investment_lead_tasks", "x_agent_account_audits", "x_agent_account_audit_runs", "hotspot_source_requests", "hotspot_source_candidates"} <= tables
         indexes = {row["indexname"] for row in conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname=%s", (hottopic_schema,)).fetchall()}
         assert {"idx_membership_thread", "idx_topic_merge_source", "idx_topic_pair_reviews_right", "idx_topics_permanent_id", "idx_topics_transient_archived", "idx_hottopic_inbox_account_collected", "idx_x_agent_account_audits_rec"} <= indexes
         assert conn.execute("SELECT singleton_key FROM hottopic_meta").fetchone() is None
@@ -59,6 +59,52 @@ def test_hottopic_and_investment_schemas_apply_in_dependency_order(postgres_sett
             "WHERE contype='f' AND conrelid='investment_lead_observations'::regclass"
         ).fetchall()
         assert {row["referenced"] for row in foreign_keys} == {"investment_lead_materials"}
+
+
+def test_hotspot_source_callback_and_manual_approval(postgres_settings, hottopic_schema, monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from packages.common.pg_native import connect_postgres
+    from packages.hottopic.postgres_schema import initialize_hottopic_schema
+    from packages.hottopic import source_discovery as discovery
+
+    initialize_hottopic_schema(schema=hottopic_schema, settings=postgres_settings)
+    service = discovery.HotspotSourceDiscovery(schema=hottopic_schema, settings=postgres_settings)
+    monkeypatch.setenv("HOTTOPIC_GROK_SOURCE_WEBHOOK_URL", "https://routine.example.test/grok")
+    monkeypatch.setenv("HOTTOPIC_GROK_SOURCE_WEBHOOK_KEY", "test")
+    sent = []
+    monkeypatch.setattr(discovery.requests, "post", lambda *args, **kwargs: sent.append(kwargs["json"]) or SimpleNamespace(status_code=202))
+    with connect_postgres(schema=hottopic_schema, application_name="odaily-hotspot-source-test", settings=postgres_settings) as conn:
+        conn.execute(
+            "INSERT INTO topics(topic_id,working_title,canonical_subject,core_entities_json,event_or_issue,started_at,first_seen_at,"
+            "seed_expires_at,matching_status,visibility,brief_status,participant_count_24h) "
+            "VALUES('hot','Event','Event','[]','Event',now(),now(),now()+interval '24 hours','active','visible','ready',7)"
+        )
+        service.dispatch_one()
+        assert sent == []
+        conn.execute("UPDATE topics SET participant_count_24h=8 WHERE topic_id='hot'")
+        service.dispatch_one()
+        service.dispatch_one()
+        assert len(sent) == 1
+        request = sent[0]
+        token = request["callback_url"].rsplit("/", 1)[-1]
+        posted_at = datetime.now(UTC) - timedelta(hours=2)
+        evidence = {"handle": "NewsWriter", "url": "https://x.com/NewsWriter/status/123456", "posted_at": posted_at.isoformat()}
+        result = {"request_id": request["request_id"], "topic_id": "hot", "ok": True, "candidates": [evidence]}
+        assert not service.accept_callback(request["request_id"], "incorrect", result)
+        assert service.accept_callback(request["request_id"], token, result)
+        assert service.accept_callback(request["request_id"], token, result)
+        assert not service.decide(request["request_id"], "newswriter", "approve", "editor")
+        with conn.transaction():
+            conn.execute("UPDATE hotspot_source_candidates SET state='review',user_id='42'")
+        assert service.list_candidates()[0]["handle_lower"] == "newswriter"
+        assert service.decide(request["request_id"], "newswriter", "approve", "editor")
+        assert service.decide(request["request_id"], "newswriter", "approve", "editor")
+        account = conn.execute(
+            "SELECT hot_topic_enabled,investment_leads_enabled FROM hottopic_accounts WHERE screen_name_lower='newswriter'"
+        ).fetchone()
+        assert account == {"hot_topic_enabled": True, "investment_leads_enabled": False}
 
 
 def test_hottopic_postgres_repository_reads_optional_maintenance_timestamp(postgres_settings, hottopic_schema) -> None:

@@ -9,6 +9,8 @@ Type=simple
 WorkingDirectory=/opt/OdAIly
 EnvironmentFile=-/opt/OdAIly/.env
 Environment=PYTHONUNBUFFERED=1
+Environment=X_AGENT_PROJECT_PROMOTION_ACTIVE=false
+Environment=X_AGENT_INVESTMENT_LEADS_ACTIVE=false
 Environment=ODAILY_SYSTEM_OBSERVABILITY_DIR=/data/OdAIly/system-observability
 ExecStart=/opt/OdAIly/.venv/bin/python backend/src/main.py editor-plugin-api-server --host 127.0.0.1 --port 8765
 Restart=always
