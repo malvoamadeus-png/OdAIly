@@ -179,6 +179,11 @@ CREATE INDEX idx_investment_event_recall ON investment_lead_events USING gin(rec
   WHERE classification IN ('driver_candidate','composable');
 """
 
+INVESTMENT_OBSERVATION_HISTORY_SQL = """
+ALTER TABLE investment_lead_observations
+  DROP CONSTRAINT IF EXISTS investment_lead_observations_screen_name_lower_fkey;
+"""
+
 
 def _install_event_recall(connection) -> None:
     connection.execute(INVESTMENT_EVENT_RECALL_SQL)
@@ -223,6 +228,12 @@ def initialize_investment_leads_schema(
             "investment_event_recall",
             sha256(INVESTMENT_EVENT_RECALL_SQL.encode("utf-8")).hexdigest(),
             _install_event_recall,
+        ),
+        PostgresMigration(
+            5,
+            "investment_observations_outlive_active_accounts",
+            sha256(INVESTMENT_OBSERVATION_HISTORY_SQL.encode("utf-8")).hexdigest(),
+            lambda connection: connection.execute(INVESTMENT_OBSERVATION_HISTORY_SQL),
         ),
     )
     with connect_postgres(schema=schema, application_name="odaily-investment-leads-migrate", settings=settings) as connection:
