@@ -4557,6 +4557,9 @@ class TopicClaimReviewer:
         return [dict(row) for row in reviews if isinstance(row, dict)]
 
     def _call_response_json(self, model: str, prompt: str) -> dict[str, Any]:
+        controls: dict[str, Any] = {"reasoning_effort": self.reasoning_effort}
+        if model.startswith(("deepseek", "odaily-deepseek")) and self.reasoning_effort == "none":
+            controls = {"thinking": {"type": "disabled"}}
         request = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(
@@ -4564,7 +4567,7 @@ class TopicClaimReviewer:
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.0,
-                    "reasoning_effort": self.reasoning_effort,
+                    **controls,
                 },
                 ensure_ascii=False,
             ).encode("utf-8"),
@@ -4949,7 +4952,8 @@ class ModelBriefWriter:
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.2,
-                    "reasoning_effort": "none",
+                    **({"thinking": {"type": "disabled"}} if model.startswith(("deepseek", "odaily-deepseek"))
+                       else {"reasoning_effort": "none"}),
                 }
             ).encode("utf-8"),
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json", "Accept": "application/json"},
@@ -4983,7 +4987,8 @@ class ModelBriefWriter:
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0,
-                "reasoning_effort": "none",
+                **({"thinking": {"type": "disabled"}} if model.startswith(("deepseek", "odaily-deepseek"))
+                   else {"reasoning_effort": "none"}),
             }).encode("utf-8"),
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json", "Accept": "application/json"},
             method="POST",
