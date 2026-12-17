@@ -26,16 +26,19 @@ model_list:
   - model_name: odaily-deepseek-fast
     litellm_params:
       model: deepseek/deepseek-v4-flash
+      api_base: os.environ/DEEPSEEK_API_BASE
       api_key: os.environ/DEEPSEEK_API_KEY
 
   - model_name: odaily-deepseek-review
     litellm_params:
       model: deepseek/deepseek-v4-flash
+      api_base: os.environ/DEEPSEEK_API_BASE
       api_key: os.environ/DEEPSEEK_API_KEY
 
   - model_name: odaily-deepseek-auditor
     litellm_params:
       model: deepseek/deepseek-v4-flash
+      api_base: os.environ/DEEPSEEK_API_BASE
       api_key: os.environ/DEEPSEEK_API_KEY
 
 litellm_settings:
