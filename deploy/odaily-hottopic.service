@@ -10,6 +10,7 @@ EnvironmentFile=-/opt/OdAIly/.env
 Environment=PYTHONUNBUFFERED=1
 Environment=X_AGENT_PROJECT_PROMOTION_ACTIVE=false
 Environment=X_AGENT_INVESTMENT_LEADS_ACTIVE=false
+Environment=HOTTOPIC_EVENT_TRACKING_ENABLED=false
 Environment=HOTTOPIC_MODEL=odaily-deepseek-fast
 Environment=HOTTOPIC_FALLBACK_MODEL=odaily-deepseek-review
 Environment=HOTTOPIC_OPENAI_BASE_URL=http://127.0.0.1:4000/v1
