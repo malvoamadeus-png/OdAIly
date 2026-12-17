@@ -65,11 +65,11 @@ AI 首次将热点判定为 `track` 并创建事件后，后端会向 Chrome 信
 
 ## 大热话题发现信源
 
-普通热点仍按 24 小时内至少 5 个合格独立参与账号、主题一致性和摘要成功等条件判定。热点可见且 24 小时参与数首次达到 8 后，发现线程按话题去重，每次向 Grok 发送主题、摘要和起点，请求最多 3 个早期报道、转述或解读事件的账号。合并后沿用源话题已发出的请求。
+普通热点仍按 24 小时内至少 5 个合格独立参与账号、主题一致性和摘要成功等条件判定。热点可见且 24 小时参与数首次达到 8 后，发现线程按话题去重，每次向 Grok 发送主题、摘要和起点，请求最多 3 个早期报道、转述或解读事件的账号。最近一次参与须发生在过去 24 小时内，参与人数的生命周期刷新到期后须先更新数据。合并后沿用源话题已发出的请求。
 
 Grok 请求使用单独的 Webhook 和 `POST /hooks/grok-hotspot-sources/{request_id}/{token}`。请求类型为 `hotspot_source_discovery`，包含 `request_id`、`topic_id`、`title`、`brief`、`started_at`、`max_candidates` 及 `callback_url`。Grok 向该 URL 提交 `request_id`、`topic_id`、`ok` 和 `candidates`。候选项包含 `handle`、带相同用户名的 X 原帖 `url`、含时区的 `posted_at` 和 `reason`。外部查询要有可核验原帖，候选按可查到的发布时间排序。事件主体自己的单次公告用来溯源，日常事件传播能力是入选依据。回调十分钟有效，重复提交相同结果幂等。202 表示外部已收单。发送结果不确定时，保留已有登记等待回调。
 
-FxTwitter 最多读三页，取最近 30 天至多 30 条本人内容，按帖子 ID 去重，并独立核对 Grok 指出的原帖作者和时间。少于 8 条或不足 3 天时待重新取样。画像需引用至少 3 起独立事件的代表帖。通过后在账号目录的「热点信源待审核」展示，管理员批准才开启热点订阅。新账号从该入口只开热点，历史已有账号保留其现有订阅。
+发现线程跳过已订阅热点的账号，使用 FxTwitter 核对其他候选的原帖 ID、作者、时间和正文，再最多翻三页，取最近 30 天至多 30 条本人内容，按帖子 ID 去重。少于 8 条或不足 3 天时待重新取样。画像要确认原帖确实传播当前话题，并引用至少 3 起独立事件的代表帖。通过后在账号目录的「热点信源待审核」展示，管理员批准才开启热点订阅。新账号从该入口只开热点，历史已有账号保留其现有订阅。
 
 外部配置使用 `HOTTOPIC_GROK_SOURCE_WEBHOOK_URL`、`HOTTOPIC_GROK_SOURCE_WEBHOOK_KEY`，可用 `HOTTOPIC_GROK_SOURCE_CALLBACK_BASE` 覆盖公网回调基址。画像默认经本机 LiteLLM 调用 `odaily-deepseek-fast`，可用 `HOTTOPIC_SOURCE_PROFILE_MODEL`、`HOTTOPIC_SOURCE_PROFILE_BASE_URL` 配置。审核及回调存储使用 PostgreSQL。
 

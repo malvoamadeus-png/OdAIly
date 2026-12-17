@@ -78,12 +78,18 @@ def test_hotspot_source_callback_and_manual_approval(postgres_settings, hottopic
     with connect_postgres(schema=hottopic_schema, application_name="odaily-hotspot-source-test", settings=postgres_settings) as conn:
         conn.execute(
             "INSERT INTO topics(topic_id,working_title,canonical_subject,core_entities_json,event_or_issue,started_at,first_seen_at,"
-            "seed_expires_at,matching_status,visibility,brief_status,participant_count_24h) "
-            "VALUES('hot','Event','Event','[]','Event',now(),now(),now()+interval '24 hours','active','visible','ready',7)"
+            "seed_expires_at,matching_status,visibility,brief_status,participant_count_24h,last_participation_at,lifecycle_refresh_at) "
+            "VALUES('hot','Event','Event','[]','Event',now(),now(),now()+interval '24 hours','active','visible','ready',7,now(),now()+interval '1 hour')"
         )
         service.dispatch_one()
         assert sent == []
-        conn.execute("UPDATE topics SET participant_count_24h=8 WHERE topic_id='hot'")
+        conn.execute("UPDATE topics SET participant_count_24h=8,last_participation_at=now()-interval '2 days' WHERE topic_id='hot'")
+        service.dispatch_one()
+        assert sent == []
+        conn.execute("UPDATE topics SET last_participation_at=now(),lifecycle_refresh_at=now()-interval '1 minute' WHERE topic_id='hot'")
+        service.dispatch_one()
+        assert sent == []
+        conn.execute("UPDATE topics SET lifecycle_refresh_at=now()+interval '1 hour' WHERE topic_id='hot'")
         service.dispatch_one()
         service.dispatch_one()
         assert len(sent) == 1
@@ -96,8 +102,25 @@ def test_hotspot_source_callback_and_manual_approval(postgres_settings, hottopic
         assert service.accept_callback(request["request_id"], token, result)
         assert service.accept_callback(request["request_id"], token, result)
         assert not service.decide(request["request_id"], "newswriter", "approve", "editor")
-        with conn.transaction():
-            conn.execute("UPDATE hotspot_source_candidates SET state='review',user_id='42'")
+        def fetch_status(url, *, timeout):
+            assert url.endswith("/2/status/123456")
+            return {"code": 200, "status": {
+                "id": "123456", "author": {"screen_name": "NewsWriter"},
+                "created_at": posted_at.strftime("%a %b %d %H:%M:%S %z %Y"), "text": "Early reporting",
+            }}
+
+        def classify(evidence, posts, topic):
+            assert evidence["text"] == "Early reporting"
+            assert len(posts) == 8
+            assert topic["title"] == "Event"
+            return {"suitable": True, "reason": "Consistent reporting"}
+
+        monkeypatch.setattr(discovery, "fetch_json", fetch_status)
+        monkeypatch.setattr(discovery, "_timeline", lambda *_: ("42", [
+            {"posted_at": (posted_at - timedelta(days=day)).isoformat()} for day in range(8)
+        ]))
+        monkeypatch.setattr(discovery, "_classify_profile", classify)
+        service.profile_one(lambda: None)
         assert service.list_candidates()[0]["handle_lower"] == "newswriter"
         assert service.decide(request["request_id"], "newswriter", "approve", "editor")
         assert service.decide(request["request_id"], "newswriter", "approve", "editor")
