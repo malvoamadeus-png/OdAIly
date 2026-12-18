@@ -16,14 +16,14 @@ ALLOWED_TABLES = {
     "binance_square_accounts", "binance_square_attempts", "binance_square_settings",
     "console_admins", "jin10_settings",
     "newsflash_items", "non_mainstream_media_settings", "non_mainstream_media_sources",
-    "prompt_template_versions", "prompt_templates", "publisher_channels",
+    "prompt_template_versions", "prompt_templates", "proxy_pool_state", "publisher_channels",
     "publisher_rule_config", "publisher_settings", "source_exclusion_rule_groups", "tasks",
     "whale_watch_activities", "whale_watch_addresses", "whale_watch_chain_states",
     "x_capture_accounts", "x_capture_attempts", "x_capture_settings",
     "telegram_channel_names",
 }
 FILTER_OPERATORS = {"eq": "=", "neq": "!=", "gte": ">=", "lte": "<=", "gt": ">", "lt": "<"}
-READ_ONLY_TABLES = {"console_admins", "binance_square_attempts"}
+READ_ONLY_TABLES = {"console_admins", "binance_square_attempts", "proxy_pool_state"}
 CONSOLE_ADMIN_COLUMNS = {"email", "created_at", "updated_at"}
 POSTGRES_ARRAY_COLUMNS = {
     ("source_exclusion_rule_groups", "scopes"),

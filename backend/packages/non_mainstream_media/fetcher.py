@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qs, quote, urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup, Tag
+
+from packages.common.proxy_pool import ProxyPool
 
 from .models import (
     DISCOVERY_MODE_TELEGRAM_PRIMARY_DIRECT_FALLBACK,
@@ -597,6 +601,40 @@ def fetch_article(
     return apply_discovery_page_fallback(article, page)
 
 
+_PROXY_CTX = threading.local()
+
+
+@contextmanager
+def proxy_pool_context(pool: ProxyPool | None, *, enabled: bool = True) -> Iterator[None]:
+    prev_pool = getattr(_PROXY_CTX, "pool", None)
+    prev_enabled = getattr(_PROXY_CTX, "enabled", False)
+    prev_last = getattr(_PROXY_CTX, "last_proxy_used", None)
+    _PROXY_CTX.pool = pool
+    _PROXY_CTX.enabled = bool(enabled and pool is not None)
+    _PROXY_CTX.last_proxy_used = None
+    try:
+        yield
+    finally:
+        _PROXY_CTX.pool = prev_pool
+        _PROXY_CTX.enabled = prev_enabled
+        _PROXY_CTX.last_proxy_used = prev_last
+
+
+def get_last_proxy_used_in_context() -> str | None:
+    return getattr(_PROXY_CTX, "last_proxy_used", None)
+
+
+def _should_use_proxy_for_url(url: str) -> bool:
+    if not getattr(_PROXY_CTX, "enabled", False):
+        return False
+    if getattr(_PROXY_CTX, "pool", None) is None:
+        return False
+    host = urlparse(url).netloc.lower()
+    if host == "r.jina.ai" or host.endswith(".r.jina.ai"):
+        return False
+    return True
+
+
 def fetch_html(
     url: str,
     *,
@@ -605,6 +643,20 @@ def fetch_html(
     backoff_seconds: float = 1.0,
     encoding: str | None = None,
 ) -> str:
+    if _should_use_proxy_for_url(url):
+        pool: ProxyPool = _PROXY_CTX.pool
+        try:
+            response, proxy_used = pool.request_get(
+                url,
+                headers=request_headers_for_url(url),
+                timeout_seconds=timeout_seconds,
+            )
+            _PROXY_CTX.last_proxy_used = proxy_used
+            if encoding:
+                response.encoding = encoding
+            return response.text
+        except Exception as exc:
+            raise RuntimeError(f"proxy request failed url={url}: {exc}") from exc
     last_error: Exception | None = None
     for attempt in range(1, max(1, max_attempts) + 1):
         try:
@@ -628,6 +680,18 @@ def fetch_json(
     max_attempts: int = 3,
     backoff_seconds: float = 1.0,
 ) -> Any:
+    if _should_use_proxy_for_url(url):
+        pool: ProxyPool = _PROXY_CTX.pool
+        try:
+            response, proxy_used = pool.request_get(
+                url,
+                headers=request_headers_for_url(url),
+                timeout_seconds=timeout_seconds,
+            )
+            _PROXY_CTX.last_proxy_used = proxy_used
+            return response.json()
+        except Exception as exc:
+            raise RuntimeError(f"proxy request failed url={url}: {exc}") from exc
     last_error: Exception | None = None
     for attempt in range(1, max(1, max_attempts) + 1):
         try:

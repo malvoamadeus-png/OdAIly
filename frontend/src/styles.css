@@ -6954,3 +6954,17 @@ textarea:focus {
 .predictRules { margin-top: 16px; } .predictRules > summary { color: #607078; cursor: pointer; display: flex; gap: 6px; align-items: center; }
 @media (max-width: 900px) { .predictScans { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 480px) { .predictScans { grid-template-columns: 1fr 1fr; gap: 6px; } .predictScan { padding: 10px; } .predictItem > summary { gap: 8px; padding: 13px 4px; } .predictMeta { line-height: 1.6; } }
+
+.sourceIdentityMeta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.sourceProxyBadge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; color: #167150; background: #e5f5ed; }
+.sourceProxyBadge.warn { color: #a34f36; background: #fff0ea; }
+.warnText { color: #b14b39 !important; }
+.compactButton { padding: 5px 10px; font-size: 12px; }
+.sourceOverviewSummaryGrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.sourceOverviewCard { background: #fff; border: 1px solid #e1e6e8; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; }
+.sourceOverviewCard span { font-size: 12px; color: #6e7980; }
+.sourceOverviewCard strong { font-size: 22px; font-weight: 650; color: #26363d; }
+.sourceOverviewCard small { font-size: 11px; color: #758189; overflow-wrap: anywhere; }
+.sourceOverviewToolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.sourceOverviewFilters { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 900px) { .sourceOverviewSummaryGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

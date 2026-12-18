@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 from packages.common.pipeline_schema import CONSOLE_AUTH_SCHEMA_SQL, PIPELINE_MONITORING_SCHEMA_SQL
 from packages.common.pg_native import PostgresMigration, apply_schema_migrations, connect_postgres, postgres_transaction
+from packages.common.proxy_pool import ProxyPoolStatus
 from packages.common.storage import load_storage_settings
 from packages.x_capture.repository import utc_now
 from packages.system_observability.postgres_schema import SourceStateTriggerSpec, ensure_source_state_schema, install_source_state_trigger
@@ -74,6 +75,7 @@ class NonMainstreamMediaRepository(Protocol):
         *,
         enabled: bool | None = None,
         display_name: str | None = None,
+        proxy_enabled: bool | None = None,
     ) -> NonMainstreamMediaSource: ...
     def mark_source_seeded(self, source: NonMainstreamMediaSource, source_item_ids: list[str]) -> None: ...
     def mark_seen(self, source: NonMainstreamMediaSource, source_item_id: str, *, seeded: bool) -> bool: ...
@@ -94,6 +96,7 @@ class NonMainstreamMediaRepository(Protocol):
         classification_metadata: dict[str, Any] | None = None,
     ) -> int | None: ...
     def record_source_run(self, stats: SourceRunStats, *, started_at: datetime, finished_at: datetime) -> None: ...
+    def record_proxy_pool_status(self, status: ProxyPoolStatus) -> None: ...
     def record_worker_heartbeat(
         self,
         *,
@@ -130,6 +133,13 @@ def _row_to_source(row: dict[str, Any]) -> NonMainstreamMediaSource:
         last_polled_at=row.get("last_polled_at"),
         last_success_at=row.get("last_success_at"),
         last_error=row.get("last_error"),
+        total_runs=int(row.get("total_runs") or 0),
+        failed_runs=int(row.get("failed_runs") or 0),
+        consecutive_failures=int(row.get("consecutive_failures") or 0),
+        proxy_enabled=bool(row.get("proxy_enabled") or False),
+        proxy_recovered=row.get("proxy_recovered"),
+        last_proxy_used=row.get("last_proxy_used"),
+        last_proxy_at=row.get("last_proxy_at"),
         created_at=row.get("created_at"),
         updated_at=row.get("updated_at"),
     )
@@ -287,8 +297,9 @@ class PostgresNonMainstreamMediaRepository:
         *,
         enabled: bool | None = None,
         display_name: str | None = None,
+        proxy_enabled: bool | None = None,
     ) -> NonMainstreamMediaSource:
-        if enabled is None and display_name is None:
+        if enabled is None and display_name is None and proxy_enabled is None:
             raise ValueError("no fields to update")
         with self._connect() as conn:
             row = conn.execute(
@@ -296,11 +307,13 @@ class PostgresNonMainstreamMediaRepository:
                 UPDATE non_mainstream_media_sources
                 SET enabled = COALESCE(%s, enabled),
                     display_name = COALESCE(%s, display_name),
+                    proxy_enabled = COALESCE(%s, proxy_enabled),
+                    proxy_recovered = CASE WHEN %s IS FALSE THEN NULL ELSE proxy_recovered END,
                     updated_at = now()
                 WHERE id = %s
                 RETURNING *
                 """,
-                (enabled, display_name, source_id),
+                (enabled, display_name, proxy_enabled, proxy_enabled, source_id),
             ).fetchone()
             if row is None:
                 raise ValueError(f"non mainstream media source not found: {source_id}")
@@ -507,6 +520,16 @@ class PostgresNonMainstreamMediaRepository:
                 SET last_polled_at = %(finished_at)s,
                     last_success_at = CASE WHEN %(status)s = 'success' THEN %(finished_at)s ELSE last_success_at END,
                     last_error = CASE WHEN %(status)s = 'success' THEN NULL ELSE %(error)s END,
+                    total_runs = total_runs + 1,
+                    failed_runs = failed_runs + CASE WHEN %(status)s = 'success' THEN 0 ELSE 1 END,
+                    consecutive_failures = CASE WHEN %(status)s = 'success' THEN 0 ELSE consecutive_failures + 1 END,
+                    proxy_enabled = COALESCE(%(proxy_enabled)s, proxy_enabled),
+                    proxy_recovered = CASE
+                        WHEN COALESCE(%(proxy_enabled)s, proxy_enabled) THEN %(proxy_recovered)s
+                        ELSE NULL
+                    END,
+                    last_proxy_used = COALESCE(%(proxy_used)s, last_proxy_used),
+                    last_proxy_at = CASE WHEN %(proxy_used)s IS NOT NULL THEN %(finished_at)s ELSE last_proxy_at END,
                     updated_at = now()
                 WHERE id = %(source_id)s
                 """,
@@ -514,8 +537,39 @@ class PostgresNonMainstreamMediaRepository:
                     "finished_at": finished_at,
                     "status": stats.status,
                     "error": stats.error,
+                    "proxy_enabled": stats.proxy_enabled,
+                    "proxy_recovered": stats.proxy_recovered,
+                    "proxy_used": stats.proxy_used,
                     "source_id": stats.source.id,
                 },
+            )
+
+    def record_proxy_pool_status(self, status: ProxyPoolStatus) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO proxy_pool_state (
+                    singleton_key, source_url, total_count, healthy_count,
+                    refresh_interval_seconds, last_refreshed_at, last_refresh_error, updated_at
+                )
+                VALUES ('global', %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (singleton_key) DO UPDATE SET
+                    source_url = EXCLUDED.source_url,
+                    total_count = EXCLUDED.total_count,
+                    healthy_count = EXCLUDED.healthy_count,
+                    refresh_interval_seconds = EXCLUDED.refresh_interval_seconds,
+                    last_refreshed_at = EXCLUDED.last_refreshed_at,
+                    last_refresh_error = EXCLUDED.last_refresh_error,
+                    updated_at = now()
+                """,
+                (
+                    status.source_url,
+                    status.total_count,
+                    status.healthy_count,
+                    status.refresh_interval_seconds,
+                    status.last_refreshed_at,
+                    status.last_refresh_error,
+                ),
             )
 
     def record_worker_heartbeat(
@@ -641,15 +695,18 @@ class InMemoryNonMainstreamMediaRepository:
         *,
         enabled: bool | None = None,
         display_name: str | None = None,
+        proxy_enabled: bool | None = None,
     ) -> NonMainstreamMediaSource:
         source = self.sources[source_id]
-        if enabled is None and display_name is None:
+        if enabled is None and display_name is None and proxy_enabled is None:
             raise ValueError("no fields to update")
         updated = NonMainstreamMediaSource(
             **{
                 **asdict(source),
                 "enabled": source.enabled if enabled is None else enabled,
                 "display_name": source.display_name if display_name is None else display_name,
+                "proxy_enabled": source.proxy_enabled if proxy_enabled is None else proxy_enabled,
+                "proxy_recovered": None if proxy_enabled is False else source.proxy_recovered,
                 "updated_at": utc_now(),
             }
         )
@@ -800,15 +857,26 @@ class InMemoryNonMainstreamMediaRepository:
     def record_source_run(self, stats: SourceRunStats, *, started_at: datetime, finished_at: datetime) -> None:
         del started_at
         current = self.sources[stats.source.id]
+        next_proxy_enabled = current.proxy_enabled if stats.proxy_enabled is None else stats.proxy_enabled
         self.sources[stats.source.id] = NonMainstreamMediaSource(
             **{
                 **asdict(current),
                 "last_polled_at": finished_at,
                 "last_success_at": finished_at if stats.status == "success" else current.last_success_at,
                 "last_error": None if stats.status == "success" else stats.error,
+                "total_runs": current.total_runs + 1,
+                "failed_runs": current.failed_runs + (0 if stats.status == "success" else 1),
+                "consecutive_failures": 0 if stats.status == "success" else current.consecutive_failures + 1,
+                "proxy_enabled": next_proxy_enabled,
+                "proxy_recovered": stats.proxy_recovered if next_proxy_enabled else None,
+                "last_proxy_used": stats.proxy_used or current.last_proxy_used,
+                "last_proxy_at": finished_at if stats.proxy_used else current.last_proxy_at,
                 "updated_at": utc_now(),
             }
         )
+
+    def record_proxy_pool_status(self, status: ProxyPoolStatus) -> None:
+        self.proxy_pool_status = status
 
     def record_worker_heartbeat(
         self,
@@ -887,6 +955,38 @@ ADD COLUMN IF NOT EXISTS discovery_mode text NOT NULL DEFAULT 'direct';
 
 ALTER TABLE non_mainstream_media_sources
 ADD COLUMN IF NOT EXISTS interval_seconds integer;
+
+ALTER TABLE non_mainstream_media_sources
+ADD COLUMN IF NOT EXISTS total_runs integer NOT NULL DEFAULT 0;
+
+ALTER TABLE non_mainstream_media_sources
+ADD COLUMN IF NOT EXISTS failed_runs integer NOT NULL DEFAULT 0;
+
+ALTER TABLE non_mainstream_media_sources
+ADD COLUMN IF NOT EXISTS consecutive_failures integer NOT NULL DEFAULT 0;
+
+ALTER TABLE non_mainstream_media_sources
+ADD COLUMN IF NOT EXISTS proxy_enabled boolean NOT NULL DEFAULT false;
+
+ALTER TABLE non_mainstream_media_sources
+ADD COLUMN IF NOT EXISTS proxy_recovered boolean;
+
+ALTER TABLE non_mainstream_media_sources
+ADD COLUMN IF NOT EXISTS last_proxy_used text;
+
+ALTER TABLE non_mainstream_media_sources
+ADD COLUMN IF NOT EXISTS last_proxy_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS proxy_pool_state (
+    singleton_key text PRIMARY KEY CHECK (singleton_key = 'global'),
+    source_url text NOT NULL,
+    total_count integer NOT NULL DEFAULT 0,
+    healthy_count integer NOT NULL DEFAULT 0,
+    refresh_interval_seconds integer NOT NULL DEFAULT 1800,
+    last_refreshed_at timestamptz,
+    last_refresh_error text,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
 
 DO $$
 BEGIN

@@ -12,13 +12,20 @@ from urllib.parse import urlparse
 from packages.common.config import load_x_processing_settings
 from packages.common.freshness import DEFAULT_PROCESSING_FRESHNESS_WINDOW_SECONDS, evaluate_source_freshness
 from packages.common.heartbeat import HeartbeatThrottle
+from packages.common.proxy_pool import ProxyPool, get_default_proxy_pool
 from packages.common.source_exclusions import (
     SourceExclusionMatcher,
     media_source_exclusion_scopes,
 )
 from packages.local_pipeline.client import LocalPipelineClient
 from .classifier import MixedSourceClassifier, build_mixed_source_classifier
-from .fetcher import fetch_article, fetch_discovered_pages, get_site_registry
+from .fetcher import (
+    fetch_article,
+    fetch_discovered_pages,
+    get_last_proxy_used_in_context,
+    get_site_registry,
+    proxy_pool_context,
+)
 from .models import (
     NonMainstreamMediaSettings,
     NonMainstreamMediaSource,
@@ -55,6 +62,7 @@ class NonMainstreamMediaWorker:
         pipeline_client: LocalPipelineClient | None = None,
         mixed_classifier: MixedSourceClassifier | None = None,
         exclusion_matcher: SourceExclusionMatcher | None = None,
+        proxy_pool: ProxyPool | None = None,
     ) -> None:
         self.repository = repository
         self.site_registry = site_registry or get_site_registry()
@@ -65,6 +73,7 @@ class NonMainstreamMediaWorker:
         self.pipeline_client = pipeline_client
         self.mixed_classifier = mixed_classifier
         self.exclusion_matcher = exclusion_matcher
+        self.proxy_pool = proxy_pool if proxy_pool is not None else get_default_proxy_pool()
         self.processing_freshness_window_seconds = DEFAULT_PROCESSING_FRESHNESS_WINDOW_SECONDS
         self.worker_id = f"non_mainstream_media-{os.getpid()}"
         self._stop_event = threading.Event()
@@ -118,6 +127,12 @@ class NonMainstreamMediaWorker:
         now = time.monotonic()
         for source in sources:
             self._next_due.setdefault(source.site_key, now + random.uniform(0, settings.jitter_seconds))
+        if self.proxy_pool is not None and any(source.proxy_enabled for source in sources):
+            try:
+                self.proxy_pool.ensure_fresh()
+                self.repository.record_proxy_pool_status(self.proxy_pool.get_status())
+            except Exception:
+                pass
         return self._snapshot
 
     def run_once(self) -> list[SourceRunStats]:
@@ -194,12 +209,75 @@ class NonMainstreamMediaWorker:
 
     def process_source(self, source: NonMainstreamMediaSource) -> SourceRunStats:
         started_at = utc_now()
-        try:
-            stats = self._process_source_inner(source)
-        except Exception as exc:
-            stats = SourceRunStats(source=source, status="fetch_failed", error=str(exc))
+        if source.proxy_enabled and self.proxy_pool is not None:
+            with proxy_pool_context(self.proxy_pool, enabled=True):
+                try:
+                    inner = self._process_source_inner(source)
+                    proxy_used = get_last_proxy_used_in_context()
+                    stats = replace(
+                        inner,
+                        proxy_enabled=True,
+                        proxy_recovered=(inner.status == "success"),
+                        proxy_used=proxy_used,
+                    )
+                except Exception as exc:
+                    stats = SourceRunStats(
+                        source=source,
+                        status="fetch_failed",
+                        error=str(exc),
+                        proxy_enabled=True,
+                        proxy_recovered=False,
+                        proxy_used=get_last_proxy_used_in_context(),
+                    )
+        else:
+            direct_error: str | None = None
+            try:
+                inner = self._process_source_inner(source)
+                if inner.status != "fetch_failed":
+                    stats = replace(inner, proxy_enabled=False, proxy_recovered=None, proxy_used=None)
+                else:
+                    direct_error = inner.error or "fetch_failed"
+                    stats = inner
+            except Exception as exc:
+                direct_error = str(exc)
+                stats = SourceRunStats(source=source, status="fetch_failed", error=direct_error)
+
+            if direct_error is not None and self.proxy_pool is not None:
+                with proxy_pool_context(self.proxy_pool, enabled=True):
+                    try:
+                        proxy_inner = self._process_source_inner(source)
+                        proxy_used = get_last_proxy_used_in_context()
+                        if proxy_inner.status == "success":
+                            stats = replace(
+                                proxy_inner,
+                                proxy_enabled=True,
+                                proxy_recovered=True,
+                                proxy_used=proxy_used,
+                            )
+                        else:
+                            stats = replace(
+                                proxy_inner,
+                                error=f"{direct_error} | proxy_retry: {proxy_inner.error or proxy_inner.status}",
+                                proxy_enabled=True,
+                                proxy_recovered=False,
+                                proxy_used=proxy_used,
+                            )
+                    except Exception as proxy_exc:
+                        stats = SourceRunStats(
+                            source=source,
+                            status="fetch_failed",
+                            error=f"{direct_error} | proxy_retry: {proxy_exc}",
+                            proxy_enabled=True,
+                            proxy_recovered=False,
+                            proxy_used=get_last_proxy_used_in_context(),
+                        )
         finished_at = utc_now()
         self.repository.record_source_run(stats, started_at=started_at, finished_at=finished_at)
+        if self.proxy_pool is not None and stats.proxy_enabled:
+            try:
+                self.repository.record_proxy_pool_status(self.proxy_pool.get_status())
+            except Exception:
+                pass
         return stats
 
     def _process_source_inner(self, source: NonMainstreamMediaSource) -> SourceRunStats:

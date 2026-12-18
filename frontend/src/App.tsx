@@ -109,6 +109,7 @@ import {
   type PipelineTimingStage,
   type PipelineTimingWindow,
   type NonMainstreamSource,
+  type ProxyPoolState,
   type PublisherRule,
   type PublisherRuleConfig,
   type PublisherRuleProfile,
@@ -156,7 +157,7 @@ import {
   type WorkflowNode,
 } from './workflowCatalog';
 
-type SourceManagementView = 'x' | 'telegram' | 'binance_square' | 'non_mainstream' | 'ai_source' | 'mixed_source' | 'blockbeats_key';
+type SourceManagementView = 'source_health' | 'x' | 'telegram' | 'binance_square' | 'non_mainstream' | 'ai_source' | 'mixed_source' | 'blockbeats_key';
 
 type ConsoleView =
   | SourceManagementView
@@ -190,7 +191,7 @@ type ConsoleView =
 function resolveInitialView(value: string | null): ConsoleView {
   if (!value || value === 'tasks') return value === 'tasks' ? 'system_information' : 'x';
   const views: ConsoleView[] = [
-    'x', 'telegram', 'binance_square', 'non_mainstream', 'ai_source', 'mixed_source', 'blockbeats_key', 'system_information', 'system_health', 'scheduled_brief', 'macro_newsflash', 'jin10_scheduled',
+    'source_health', 'x', 'telegram', 'binance_square', 'non_mainstream', 'ai_source', 'mixed_source', 'blockbeats_key', 'system_information', 'system_health', 'scheduled_brief', 'macro_newsflash', 'jin10_scheduled',
     'tasks', 'dedupe', 'timing', 'gate_market', 'stock_market', 'meme', 'predict_market', 'publisher', 'workflow', 'whale',
     'hyperliquid_news', 'prompts', 'competitor', 'newsflash', 'business_news', 'jin10', 'x_agent', 'ai_review', 'emergency_publish', 'system_review', 'ai_text_self_upgrade',
   ];
@@ -212,7 +213,7 @@ function NavButton({
 }
 
 function isSourceManagementView(view: ConsoleView): view is SourceManagementView {
-  return view === 'x' || view === 'telegram' || view === 'binance_square' || view === 'non_mainstream' || view === 'ai_source' || view === 'mixed_source' || view === 'blockbeats_key';
+  return view === 'source_health' || view === 'x' || view === 'telegram' || view === 'binance_square' || view === 'non_mainstream' || view === 'ai_source' || view === 'mixed_source' || view === 'blockbeats_key';
 }
 
 const emptySettings: Settings = {
@@ -951,6 +952,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
   const [binanceSquareAccounts, setBinanceSquareAccounts] = useState<BinanceSquareAccount[]>([]);
   const [binanceSquareAttempts, setBinanceSquareAttempts] = useState<BinanceSquareAttempt[]>([]);
   const [nonMainstreamSources, setNonMainstreamSources] = useState<NonMainstreamSource[]>([]);
+  const [proxyPoolState, setProxyPoolState] = useState<ProxyPoolState | null>(null);
   const [attempts, setAttempts] = useState<Attempt[]>([]);
   const [processingTasks, setProcessingTasks] = useState<TaskItem[]>([]);
   const [processingTaskPage, setProcessingTaskPage] = useState(0);
@@ -1059,7 +1061,9 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
   const sourceManagementActive = isSourceManagementView(view);
   const sourceManagementView: SourceManagementView = isSourceManagementView(view) ? view : lastSourceManagementView;
   const sourceManagementLabel =
-    sourceManagementView === 'x'
+    sourceManagementView === 'source_health'
+      ? '失效一览表'
+      : sourceManagementView === 'x'
       ? 'X'
       : sourceManagementView === 'telegram' ? 'Telegram'
       : sourceManagementView === 'binance_square'
@@ -1071,8 +1075,17 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
           : sourceManagementView === 'mixed_source'
             ? '混合信源'
             : '律动key';
+  const failedSourcesOverviewCount = useMemo(
+    () =>
+      nonMainstreamSources.filter((s) => s.enabled && (Boolean(s.last_error) || Boolean(s.proxy_enabled))).length +
+      accounts.filter((a) => a.enabled && Boolean(a.last_error)).length +
+      binanceSquareAccounts.filter((a) => a.enabled && Boolean(a.last_error)).length,
+    [nonMainstreamSources, accounts, binanceSquareAccounts],
+  );
   const sourceManagementSummary =
-    sourceManagementView === 'x'
+    sourceManagementView === 'source_health'
+      ? `异常/代理中 ${failedSourcesOverviewCount} 个 · 网站 ${nonMainstreamSources.length} / X ${accounts.length} / 币安广场 ${binanceSquareAccounts.length}`
+      : sourceManagementView === 'x'
       ? `${enabledCount} 个启用 X 账号 · 全局 ${settings.global_interval_seconds}s · 抓取频率 / 写作名 / AI标签`
       : sourceManagementView === 'telegram' ? '个人频道 · 写作名'
       : sourceManagementView === 'binance_square'
@@ -1141,6 +1154,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
     const dashboard: NonMainstreamDashboardPayload = await loadNonMainstreamDashboard();
     setNonMainstreamSettings(dashboard.settings);
     setNonMainstreamSources(dashboard.sources);
+    setProxyPoolState(dashboard.proxyPool);
     setLoadingNonMainstream(false);
   }
 
@@ -1328,6 +1342,9 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
           return;
         case 'meme':
           await loadMemeDashboard();
+          return;
+        case 'source_health':
+          await Promise.all([loadAll(), loadBinanceSquareAll(), loadNonMainstreamAll()]);
           return;
         case 'non_mainstream':
         case 'ai_source':
@@ -1582,6 +1599,16 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
     setError('');
     try {
       await updateNonMainstreamSource(source.id, { display_name: displayName.trim() });
+      await loadNonMainstreamAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function resetNonMainstreamSourceProxy(source: NonMainstreamSource) {
+    setError('');
+    try {
+      await updateNonMainstreamSource(source.id, { proxy_enabled: false });
       await loadNonMainstreamAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1957,6 +1984,8 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
         ? loadMemeDashboard()
       : view === 'x_agent'
         ? (setXAgentRefreshToken((value) => value + 1), Promise.resolve())
+      : view === 'source_health'
+        ? Promise.all([loadAll(), loadBinanceSquareAll(), loadNonMainstreamAll()])
       : view === 'non_mainstream' || view === 'ai_source' || view === 'mixed_source'
         ? loadNonMainstreamAll()
       : view === 'blockbeats_key'
@@ -2083,6 +2112,11 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
         {sourceManagementActive && (
           <section className="sourceManagementTabsGrid" aria-label="信源管理子页">
             {[
+              {
+                key: 'source_health' as const,
+                label: '失效一览表',
+                summary: `异常/代理中 ${failedSourcesOverviewCount} 个 · 失败率与代理IP恢复状态`,
+              },
               {
                 key: 'x' as const,
                 label: 'X',
@@ -2382,6 +2416,17 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
           </>
         ) : view === 'predict_market' ? (
           <PredictMarketPanel />
+        ) : view === 'source_health' ? (
+          <SourceHealthOverviewPanel
+            nonMainstreamSources={nonMainstreamSources}
+            xAccounts={accounts}
+            binanceSquareAccounts={binanceSquareAccounts}
+            proxyPoolState={proxyPoolState}
+            loading={loadingNonMainstream}
+            onRefresh={() => void Promise.all([loadAll(), loadBinanceSquareAll(), loadNonMainstreamAll()])}
+            onResetProxy={resetNonMainstreamSourceProxy}
+            onOpenView={(next) => switchView(next)}
+          />
         ) : view === 'non_mainstream' ? (
           <NonMainstreamPanel
             settings={nonMainstreamSettings}
@@ -2394,6 +2439,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
             onSave={saveNonMainstreamSettings}
             onToggleSource={patchNonMainstreamSource}
             onRenameSource={renameNonMainstreamSource}
+            onResetProxy={resetNonMainstreamSourceProxy}
           />
         ) : view === 'ai_source' ? (
           <NonMainstreamPanel
@@ -2407,6 +2453,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
             onSave={saveNonMainstreamSettings}
             onToggleSource={patchNonMainstreamSource}
             onRenameSource={renameNonMainstreamSource}
+            onResetProxy={resetNonMainstreamSourceProxy}
           />
         ) : view === 'mixed_source' ? (
           <NonMainstreamPanel
@@ -2420,6 +2467,7 @@ function ConsoleApp({ adminEmail, onSignOut, signingOut }: ConsoleAppProps) {
             onSave={saveNonMainstreamSettings}
             onToggleSource={patchNonMainstreamSource}
             onRenameSource={renameNonMainstreamSource}
+            onResetProxy={resetNonMainstreamSourceProxy}
           />
         ) : view === 'blockbeats_key' ? (
           <BlockbeatsKeyPanel
@@ -3965,6 +4013,7 @@ function NonMainstreamPanel({
   onSave,
   onToggleSource,
   onRenameSource,
+  onResetProxy,
 }: {
   settings: NonMainstreamSettings;
   sources: NonMainstreamSource[];
@@ -3976,6 +4025,7 @@ function NonMainstreamPanel({
   onSave: (event: FormEvent<HTMLFormElement>) => Promise<void>;
   onToggleSource: (source: NonMainstreamSource, enabled: boolean) => Promise<void>;
   onRenameSource: (source: NonMainstreamSource, displayName: string) => Promise<void>;
+  onResetProxy: (source: NonMainstreamSource) => Promise<void>;
 }) {
   const writeFlowSources = sources.filter((source) => source.pipeline_mode !== 'alert_only');
   const alertOnlySources = sources.filter((source) => source.pipeline_mode === 'alert_only');
@@ -4023,7 +4073,7 @@ function NonMainstreamPanel({
               <span>{writeFlowSources.length} 个站点</span>
             </div>
             {writeFlowSources.map((source) => (
-              <NonMainstreamSourceRow key={source.id} source={source} settings={settings} onToggleSource={onToggleSource} onRenameSource={onRenameSource} />
+              <NonMainstreamSourceRow key={source.id} source={source} settings={settings} onToggleSource={onToggleSource} onRenameSource={onRenameSource} onResetProxy={onResetProxy} />
             ))}
           </>
         )}
@@ -4034,7 +4084,7 @@ function NonMainstreamPanel({
               <span>{alertOnlySources.length} 个站点</span>
             </div>
             {alertOnlySources.map((source) => (
-              <NonMainstreamSourceRow key={source.id} source={source} settings={settings} onToggleSource={onToggleSource} onRenameSource={onRenameSource} />
+              <NonMainstreamSourceRow key={source.id} source={source} settings={settings} onToggleSource={onToggleSource} onRenameSource={onRenameSource} onResetProxy={onResetProxy} />
             ))}
           </>
         )}
@@ -4336,21 +4386,40 @@ function PublisherRuleGroup({
   );
 }
 
+function formatFailureRateText(totalRuns?: number, failedRuns?: number, consecutiveFailures?: number): string | null {
+  const total = totalRuns ?? 0;
+  const failed = failedRuns ?? 0;
+  if (total <= 0) return null;
+  const pct = ((failed / total) * 100).toFixed(1);
+  const streak = consecutiveFailures ?? 0;
+  return streak > 0 ? `失败率 ${pct}% (${failed}/${total} · 连败 ${streak})` : `失败率 ${pct}% (${failed}/${total})`;
+}
+
 function NonMainstreamSourceRow({
   source,
   settings,
   onToggleSource,
   onRenameSource,
+  onResetProxy,
 }: {
   source: NonMainstreamSource;
   settings: NonMainstreamSettings;
   onToggleSource: (source: NonMainstreamSource, enabled: boolean) => Promise<void>;
   onRenameSource: (source: NonMainstreamSource, displayName: string) => Promise<void>;
+  onResetProxy: (source: NonMainstreamSource) => Promise<void>;
 }) {
   const [displayName, setDisplayName] = useState(source.display_name);
   const effectiveInterval = source.interval_seconds ?? settings.global_interval_seconds;
   const discoveryLabel =
     source.discovery_mode === 'telegram_primary_direct_fallback' ? 'Telegram 优先 · 直抓兜底' : '站点直抓';
+  const failureRateText = formatFailureRateText(source.total_runs, source.failed_runs, source.consecutive_failures);
+  const proxyBadgeText = source.proxy_enabled
+    ? source.proxy_recovered === true
+      ? '代理IP运行中 · 已恢复'
+      : source.proxy_recovered === false
+        ? '代理IP运行中 · 未恢复'
+        : '代理IP运行中'
+    : null;
 
   return (
     <article className={source.enabled ? 'sourceRow' : 'sourceRow disabled'}>
@@ -4369,21 +4438,42 @@ function NonMainstreamSourceRow({
               <Save size={15} />
             </button>
           </div>
-          <span>{source.site_key}</span>
+          <div className="sourceIdentityMeta">
+            <span>{source.site_key}</span>
+            {proxyBadgeText && (
+              <span className={source.proxy_recovered === false ? 'sourceProxyBadge warn' : 'sourceProxyBadge'}>
+                {proxyBadgeText}
+              </span>
+            )}
+          </div>
         </div>
       </div>
       <div className="sourceMeta">
         <strong>{source.capture_method === 'html_request' ? 'HTML 直抓' : '浏览器模拟'}</strong>
         <span>{source.seeded_at ? '已 seed' : '待 seed'} · {effectiveInterval}s · {discoveryLabel}</span>
+        {failureRateText && <span>{failureRateText}</span>}
       </div>
       <a className="sourceLink" href={source.homepage_url} target="_blank" rel="noreferrer">
         {source.homepage_url}
       </a>
       <div className="sourceStatus">
         <strong>{fmtTime(source.last_polled_at)}</strong>
-        <span>{source.last_error || (source.last_success_at ? `上次成功 ${fmtTime(source.last_success_at)}` : '暂无执行记录')}</span>
+        <span>
+          {source.last_error || (source.last_success_at ? `上次成功 ${fmtTime(source.last_success_at)}` : '暂无执行记录')}
+          {source.proxy_enabled && source.last_proxy_used ? ` · 代理 ${source.last_proxy_used}` : ''}
+        </span>
       </div>
       <div className="rowActions">
+        {source.proxy_enabled && (
+          <button
+            className="secondaryButton compactButton"
+            type="button"
+            onClick={() => void onResetProxy(source)}
+            title="重置为直连抓取"
+          >
+            切回直连
+          </button>
+        )}
         <button
           className="iconButton"
           type="button"
@@ -4394,6 +4484,250 @@ function NonMainstreamSourceRow({
         </button>
       </div>
     </article>
+  );
+}
+
+function SourceHealthOverviewPanel({
+  nonMainstreamSources,
+  xAccounts,
+  binanceSquareAccounts,
+  proxyPoolState,
+  loading,
+  onRefresh,
+  onResetProxy,
+  onOpenView,
+}: {
+  nonMainstreamSources: NonMainstreamSource[];
+  xAccounts: Account[];
+  binanceSquareAccounts: BinanceSquareAccount[];
+  proxyPoolState: ProxyPoolState | null;
+  loading: boolean;
+  onRefresh: () => void;
+  onResetProxy: (source: NonMainstreamSource) => Promise<void>;
+  onOpenView: (view: SourceManagementView) => void;
+}) {
+  const [scope, setScope] = useState<'all' | 'failed_or_proxy' | 'website' | 'x' | 'binance_square'>('failed_or_proxy');
+
+  type OverviewRow = {
+    key: string;
+    kind: 'website' | 'x' | 'binance_square';
+    kindLabel: string;
+    name: string;
+    identifier: string;
+    enabled: boolean;
+    hasError: boolean;
+    proxyEnabled: boolean;
+    proxyRecovered: boolean | null;
+    lastProxyUsed: string | null;
+    totalRuns: number;
+    failedRuns: number;
+    consecutiveFailures: number;
+    lastPolledAt: string | null;
+    lastSuccessAt: string | null;
+    lastError: string | null;
+    targetView: SourceManagementView;
+    websiteSource?: NonMainstreamSource;
+  };
+
+  const allRows: OverviewRow[] = [
+    ...nonMainstreamSources.map((s): OverviewRow => ({
+      key: `web-${s.id}`,
+      kind: 'website',
+      kindLabel: s.source_group === 'ai_source' ? 'AI网站' : s.source_group === 'mixed_source' ? '混合网站' : 'Crypto网站',
+      name: s.display_name,
+      identifier: s.site_key,
+      enabled: s.enabled,
+      hasError: Boolean(s.last_error),
+      proxyEnabled: Boolean(s.proxy_enabled),
+      proxyRecovered: s.proxy_recovered ?? null,
+      lastProxyUsed: s.last_proxy_used ?? null,
+      totalRuns: s.total_runs ?? 0,
+      failedRuns: s.failed_runs ?? 0,
+      consecutiveFailures: s.consecutive_failures ?? 0,
+      lastPolledAt: s.last_polled_at,
+      lastSuccessAt: s.last_success_at,
+      lastError: s.last_error,
+      targetView: s.source_group === 'ai_source' ? 'ai_source' : s.source_group === 'mixed_source' ? 'mixed_source' : 'non_mainstream',
+      websiteSource: s,
+    })),
+    ...xAccounts.map((a): OverviewRow => ({
+      key: `x-${a.id}`,
+      kind: 'x',
+      kindLabel: 'X 账号',
+      name: a.write_name || a.display_name || `@${a.username}`,
+      identifier: `@${a.username}`,
+      enabled: a.enabled,
+      hasError: Boolean(a.last_error),
+      proxyEnabled: false,
+      proxyRecovered: null,
+      lastProxyUsed: null,
+      totalRuns: 0,
+      failedRuns: 0,
+      consecutiveFailures: 0,
+      lastPolledAt: a.last_polled_at,
+      lastSuccessAt: a.last_success_at,
+      lastError: a.last_error,
+      targetView: 'x',
+    })),
+    ...binanceSquareAccounts.map((b): OverviewRow => ({
+      key: `bs-${b.id}`,
+      kind: 'binance_square',
+      kindLabel: '币安广场',
+      name: b.write_name || b.display_name || b.slug,
+      identifier: b.slug,
+      enabled: b.enabled,
+      hasError: Boolean(b.last_error),
+      proxyEnabled: false,
+      proxyRecovered: null,
+      lastProxyUsed: null,
+      totalRuns: 0,
+      failedRuns: 0,
+      consecutiveFailures: 0,
+      lastPolledAt: b.last_polled_at,
+      lastSuccessAt: b.last_success_at,
+      lastError: b.last_error,
+      targetView: 'binance_square',
+    })),
+  ];
+
+  const sortedRows = [...allRows].sort((a, b) => {
+    const score = (r: OverviewRow) => (r.hasError ? 4 : 0) + (r.proxyEnabled ? 2 : 0) + (r.enabled ? 1 : 0);
+    return score(b) - score(a) || b.failedRuns - a.failedRuns;
+  });
+
+  const filteredRows = sortedRows.filter((row) => {
+    if (scope === 'failed_or_proxy') return row.hasError || row.proxyEnabled || row.failedRuns > 0;
+    if (scope === 'website') return row.kind === 'website';
+    if (scope === 'x') return row.kind === 'x';
+    if (scope === 'binance_square') return row.kind === 'binance_square';
+    return true;
+  });
+
+  const enabledTotal = allRows.filter((r) => r.enabled).length;
+  const failingCount = allRows.filter((r) => r.enabled && r.hasError).length;
+  const proxyActiveCount = allRows.filter((r) => r.proxyEnabled).length;
+  const proxyRecoveredCount = allRows.filter((r) => r.proxyEnabled && r.proxyRecovered === true).length;
+
+  return (
+    <section className="nonMainstreamLayout">
+      <div className="sourceOverviewSummaryGrid">
+        <div className="sourceOverviewCard">
+          <span>启用信源总数</span>
+          <strong>{enabledTotal}</strong>
+          <small>网站 {nonMainstreamSources.length} · X {xAccounts.length} · 币安广场 {binanceSquareAccounts.length}</small>
+        </div>
+        <div className="sourceOverviewCard">
+          <span>当前失效信源</span>
+          <strong className={failingCount > 0 ? 'warnText' : ''}>{failingCount}</strong>
+          <small>最近一次轮询存在报错</small>
+        </div>
+        <div className="sourceOverviewCard">
+          <span>代理IP池接入中</span>
+          <strong>{proxyActiveCount}</strong>
+          <small>已恢复成功 {proxyRecoveredCount} 个</small>
+        </div>
+        <div className="sourceOverviewCard">
+          <span>代理IP池自动更新</span>
+          <strong>{proxyPoolState ? `${proxyPoolState.healthy_count}/${proxyPoolState.total_count}` : '待触发'}</strong>
+          <small>
+            {proxyPoolState?.last_refreshed_at
+              ? `上次更新 ${fmtTime(proxyPoolState.last_refreshed_at)} · 每 ${Math.round(proxyPoolState.refresh_interval_seconds / 60)} 分钟`
+              : '来源 proxifly/free-proxy-list · 失效时自动拉取并每 30 分钟刷新'}
+          </small>
+        </div>
+      </div>
+
+      <div className="sourceOverviewToolbar">
+        <div className="sourceOverviewFilters">
+          {[
+            { key: 'failed_or_proxy' as const, label: '仅看失效与代理' },
+            { key: 'all' as const, label: `全部 (${allRows.length})` },
+            { key: 'website' as const, label: `网站 (${nonMainstreamSources.length})` },
+            { key: 'x' as const, label: `X 账号 (${xAccounts.length})` },
+            { key: 'binance_square' as const, label: `币安广场 (${binanceSquareAccounts.length})` },
+          ].map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              className={scope === item.key ? 'promptTab active' : 'promptTab'}
+              onClick={() => setScope(item.key)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <button className="secondaryButton" type="button" onClick={onRefresh} disabled={loading}>
+          <RefreshCcw size={15} /> 刷新一览
+        </button>
+      </div>
+
+      <div className="nonMainstreamList">
+        {filteredRows.length === 0 ? (
+          <div className="emptyState">当前筛选条件下暂无失效或代理运行中的信源。</div>
+        ) : (
+          filteredRows.map((row) => {
+            const failureRate =
+              row.totalRuns > 0 ? `${((row.failedRuns / row.totalRuns) * 100).toFixed(1)}% (${row.failedRuns}/${row.totalRuns})` : '-';
+            const statusText = row.proxyEnabled
+              ? row.proxyRecovered === true
+                ? '代理IP已恢复'
+                : row.proxyRecovered === false
+                  ? '代理IP尝试失败'
+                  : '代理IP运行中'
+              : row.hasError
+                ? '抓取失效'
+                : row.enabled
+                  ? '正常'
+                  : '已停用';
+            return (
+              <article key={row.key} className={row.enabled ? 'sourceRow' : 'sourceRow disabled'}>
+                <div className="sourceIdentity">
+                  <div className="statusDot" />
+                  <div>
+                    <strong>{row.name}</strong>
+                    <div className="sourceIdentityMeta">
+                      <span>{row.kindLabel} · {row.identifier}</span>
+                      {row.proxyEnabled && (
+                        <span className={row.proxyRecovered === false ? 'sourceProxyBadge warn' : 'sourceProxyBadge'}>
+                          已启用代理IP
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div className="sourceMeta">
+                  <strong className={row.hasError && row.proxyRecovered !== true ? 'warnText' : ''}>{statusText}</strong>
+                  <span>失败率：{failureRate}{row.consecutiveFailures > 0 ? ` · 连败 ${row.consecutiveFailures}` : ''}</span>
+                  {row.lastProxyUsed && <span>代理节点：{row.lastProxyUsed}</span>}
+                </div>
+                <div className="sourceStatus">
+                  <strong>轮询 {fmtTime(row.lastPolledAt)}</strong>
+                  <span>{row.lastError || (row.lastSuccessAt ? `上次成功 ${fmtTime(row.lastSuccessAt)}` : '暂无执行记录')}</span>
+                </div>
+                <div className="rowActions">
+                  {row.websiteSource && row.proxyEnabled && (
+                    <button
+                      className="secondaryButton compactButton"
+                      type="button"
+                      onClick={() => void onResetProxy(row.websiteSource!)}
+                    >
+                      切回直连
+                    </button>
+                  )}
+                  <button
+                    className="secondaryButton compactButton"
+                    type="button"
+                    onClick={() => onOpenView(row.targetView)}
+                  >
+                    前往源表
+                  </button>
+                </div>
+              </article>
+            );
+          })
+        )}
+      </div>
+    </section>
   );
 }
 

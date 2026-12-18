@@ -49,6 +49,13 @@ class NonMainstreamMediaSource:
     last_polled_at: datetime | None = None
     last_success_at: datetime | None = None
     last_error: str | None = None
+    total_runs: int = 0
+    failed_runs: int = 0
+    consecutive_failures: int = 0
+    proxy_enabled: bool = False
+    proxy_recovered: bool | None = None
+    last_proxy_used: str | None = None
+    last_proxy_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -122,4 +129,7 @@ class SourceRunStats:
     new_count: int = 0
     saved_count: int = 0
     error: str | None = None
+    proxy_enabled: bool | None = None
+    proxy_recovered: bool | None = None
+    proxy_used: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)

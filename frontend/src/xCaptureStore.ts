@@ -905,6 +905,24 @@ export type NonMainstreamSource = {
   last_polled_at: string | null;
   last_success_at: string | null;
   last_error: string | null;
+  total_runs?: number;
+  failed_runs?: number;
+  consecutive_failures?: number;
+  proxy_enabled?: boolean;
+  proxy_recovered?: boolean | null;
+  last_proxy_used?: string | null;
+  last_proxy_at?: string | null;
+};
+
+export type ProxyPoolState = {
+  singleton_key: string;
+  source_url: string;
+  total_count: number;
+  healthy_count: number;
+  refresh_interval_seconds: number;
+  last_refreshed_at: string | null;
+  last_refresh_error: string | null;
+  updated_at: string;
 };
 
 export type WhaleWatchAddress = {
@@ -1160,6 +1178,7 @@ export type DashboardPayload = {
 export type NonMainstreamDashboardPayload = {
   settings: NonMainstreamSettings;
   sources: NonMainstreamSource[];
+  proxyPool: ProxyPoolState | null;
 };
 
 export type AccountPatch = {
@@ -1174,6 +1193,7 @@ export type AccountPatch = {
 export type NonMainstreamSourcePatch = {
   display_name?: string;
   enabled?: boolean;
+  proxy_enabled?: boolean;
 };
 
 type AccountCreateInput = {
@@ -2031,9 +2051,25 @@ export async function loadDashboard(): Promise<DashboardPayload> {
   return { settings, accounts, attempts };
 }
 
+export async function getProxyPoolState(): Promise<ProxyPoolState | null> {
+  const { data, error } = await localApi()
+    .from('proxy_pool_state')
+    .select('*')
+    .eq('singleton_key', 'global')
+    .maybeSingle();
+  if (error) {
+    return null;
+  }
+  return (data as ProxyPoolState | null) ?? null;
+}
+
 export async function loadNonMainstreamDashboard(): Promise<NonMainstreamDashboardPayload> {
-  const [settings, sources] = await Promise.all([getNonMainstreamSettings(), listNonMainstreamSources()]);
-  return { settings, sources };
+  const [settings, sources, proxyPool] = await Promise.all([
+    getNonMainstreamSettings(),
+    listNonMainstreamSources(),
+    getProxyPoolState(),
+  ]);
+  return { settings, sources, proxyPool };
 }
 
 export async function loadWhaleWatchDashboard(): Promise<WhaleWatchDashboardPayload> {
@@ -3119,6 +3155,13 @@ export async function listNonMainstreamSources(): Promise<NonMainstreamSource[]>
         'last_polled_at',
         'last_success_at',
         'last_error',
+        'total_runs',
+        'failed_runs',
+        'consecutive_failures',
+        'proxy_enabled',
+        'proxy_recovered',
+        'last_proxy_used',
+        'last_proxy_at',
       ].join(','),
     )
     .order('enabled', { ascending: false })
@@ -3186,7 +3229,7 @@ export async function updateNonMainstreamSource(
   sourceId: number,
   patch: NonMainstreamSourcePatch,
 ): Promise<NonMainstreamSource> {
-  const payload: Record<string, string | boolean> = {
+  const payload: Record<string, string | boolean | null> = {
     updated_at: nowIso(),
   };
   if ('display_name' in patch && patch.display_name !== undefined) {
@@ -3198,6 +3241,12 @@ export async function updateNonMainstreamSource(
   }
   if ('enabled' in patch && patch.enabled !== undefined) {
     payload.enabled = patch.enabled;
+  }
+  if ('proxy_enabled' in patch && patch.proxy_enabled !== undefined) {
+    payload.proxy_enabled = patch.proxy_enabled;
+    if (!patch.proxy_enabled) {
+      payload.proxy_recovered = null;
+    }
   }
   const { data, error } = await localApi()
     .from('non_mainstream_media_sources')
@@ -3219,6 +3268,13 @@ export async function updateNonMainstreamSource(
         'last_polled_at',
         'last_success_at',
         'last_error',
+        'total_runs',
+        'failed_runs',
+        'consecutive_failures',
+        'proxy_enabled',
+        'proxy_recovered',
+        'last_proxy_used',
+        'last_proxy_at',
       ].join(','),
     )
     .single();
