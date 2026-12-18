@@ -134,10 +134,10 @@ class ProxyPool:
         http_get: Callable[..., requests.Response] | None = None,
         allow_socks: bool | None = None,
         probe_url: str = DEFAULT_PROBE_URL,
-        probe_batch_size: int = 60,
+        probe_batch_size: int = 100,
         probe_target_live: int = 6,
         probe_workers: int = 25,
-        probe_timeout_seconds: float = 3.0,
+        probe_timeout_seconds: float = 4.0,
     ) -> None:
         self.source_url = (
             source_url
@@ -209,7 +209,7 @@ class ProxyPool:
                 result.append(normalized)
         return result
 
-    def _probe_live_candidates(self) -> list[str]:
+    def _probe_live_candidates(self, *, probe_url: str | None = None) -> list[str]:
         now = time.monotonic()
         with self._lock:
             pool_candidates = [
@@ -221,11 +221,12 @@ class ProxyPool:
             return []
         random.shuffle(pool_candidates)
         batch = pool_candidates[: self.probe_batch_size]
+        target_url = probe_url or self.probe_url
 
         def _probe_one(proxy_url: str) -> str | None:
             try:
                 resp = self._http_get(
-                    self.probe_url,
+                    target_url,
                     timeout=self.probe_timeout_seconds,
                     proxies={"http": proxy_url, "https": proxy_url},
                 )
@@ -252,7 +253,7 @@ class ProxyPool:
             executor.shutdown(wait=False, cancel_futures=True)
         return live
 
-    def select_candidates(self, *, limit: int = 8) -> list[str]:
+    def select_candidates(self, *, limit: int = 8, probe_url: str | None = None) -> list[str]:
         self.ensure_fresh()
         now = time.monotonic()
         with self._lock:
@@ -261,7 +262,7 @@ class ProxyPool:
                 for entry in self._entries.values()
             )
         if not has_proven:
-            self._probe_live_candidates()
+            self._probe_live_candidates(probe_url=probe_url)
         now = time.monotonic()
         with self._lock:
             available = [
@@ -325,7 +326,7 @@ class ProxyPool:
         timeout_seconds: float = 8.0,
         max_proxies: int = 5,
     ) -> tuple[Any, str]:
-        candidates = self.select_candidates(limit=max_proxies)
+        candidates = self.select_candidates(limit=max_proxies, probe_url=url)
         if not candidates:
             raise RuntimeError("proxy pool has no available proxies")
         last_error: Exception | None = None
