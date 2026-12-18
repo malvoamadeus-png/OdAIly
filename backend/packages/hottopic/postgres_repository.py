@@ -382,16 +382,31 @@ class HotTopicPostgresRepository:
                 yield HotTopicAggregationUnitOfWork(connection)
 
     def unreviewed_claim_targets(self, *, topic_ids: Iterable[str], limit: int,
-                                 exclude: set[tuple[str, str]] | None = None) -> set[tuple[str, str]]:
+                                 exclude: set[tuple[str, str]] | None = None,
+                                 max_age_hours: float | None = None,
+                                 at: datetime | str | None = None) -> set[tuple[str, str]]:
         ids = sorted(set(str(value) for value in topic_ids))
         if not ids or limit <= 0:
             return set()
+        ref_time = _utc_datetime(at) if at is not None else datetime.now(UTC)
+        clauses = [
+            "m.topic_id=ANY(%s)",
+            "t.matching_status IN ('seed','active')",
+            "(t.matching_status='active' OR t.seed_expires_at>%s)",
+            "m.superseded_by IS NULL",
+            "(r.claim_id IS NULL OR r.error IS NOT NULL)",
+        ]
+        params: list[Any] = [ids, ref_time]
+        if max_age_hours is not None and float(max_age_hours) > 0:
+            clauses.append("m.created_at>=%s")
+            params.append(ref_time - timedelta(hours=float(max_age_hours)))
+        params.append(int(limit))
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             rows = connection.execute(
-                "SELECT m.claim_id,m.topic_id FROM memberships m LEFT JOIN topic_claim_reviews r "
-                "ON r.claim_id=m.claim_id AND r.topic_id=m.topic_id WHERE m.topic_id=ANY(%s) "
-                "AND m.superseded_by IS NULL AND (r.claim_id IS NULL OR r.error IS NOT NULL) "
-                "ORDER BY m.created_at,m.claim_id LIMIT %s", (ids, int(limit)),
+                "SELECT m.claim_id,m.topic_id FROM memberships m JOIN topics t ON t.topic_id=m.topic_id "
+                "LEFT JOIN topic_claim_reviews r ON r.claim_id=m.claim_id AND r.topic_id=m.topic_id "
+                f"WHERE {' AND '.join(clauses)} "
+                "ORDER BY m.created_at DESC,m.claim_id DESC LIMIT %s", tuple(params),
             ).fetchall()
         excluded = exclude or set()
         return {(str(row["claim_id"]), str(row["topic_id"])) for row in rows
@@ -412,21 +427,40 @@ class HotTopicPostgresRepository:
             ).fetchone()
             return dict(row) if row else None
 
-    def count_pending_claim_reviews(self) -> int:
+    def count_pending_claim_reviews(self, *, max_age_hours: float | None = None,
+                                    at: datetime | str | None = None) -> int:
+        ref_time = _utc_datetime(at) if at is not None else datetime.now(UTC)
+        clauses = [
+            "t.matching_status IN ('seed','active')",
+            "(t.matching_status='active' OR t.seed_expires_at>%s)",
+            "m.superseded_by IS NULL",
+            "(r.claim_id IS NULL OR r.error IS NOT NULL)",
+        ]
+        params: list[Any] = [ref_time]
+        if max_age_hours is not None and float(max_age_hours) > 0:
+            clauses.append("m.created_at>=%s")
+            params.append(ref_time - timedelta(hours=float(max_age_hours)))
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             row = connection.execute(
                 "SELECT COUNT(*) AS n FROM memberships m JOIN topics t ON t.topic_id=m.topic_id "
                 "LEFT JOIN topic_claim_reviews r ON r.claim_id=m.claim_id AND r.topic_id=m.topic_id "
-                "WHERE t.matching_status IN ('seed','active') AND m.superseded_by IS NULL "
-                "AND (r.claim_id IS NULL OR r.error IS NOT NULL)"
+                f"WHERE {' AND '.join(clauses)}", tuple(params),
             ).fetchone()
             return int(row["n"] if row else 0)
 
-    def active_topic_ids(self) -> set[str]:
+    def active_topic_ids(self, *, at: datetime | str | None = None) -> set[str]:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
-            return {str(row["topic_id"]) for row in connection.execute(
-                "SELECT topic_id FROM topics WHERE matching_status IN ('seed','active') ORDER BY topic_id"
-            ).fetchall()}
+            if at is not None:
+                ref_time = _utc_datetime(at)
+                rows = connection.execute(
+                    "SELECT topic_id FROM topics WHERE matching_status='active' "
+                    "OR (matching_status='seed' AND seed_expires_at>%s) ORDER BY topic_id", (ref_time,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT topic_id FROM topics WHERE matching_status IN ('seed','active') ORDER BY topic_id"
+                ).fetchall()
+            return {str(row["topic_id"]) for row in rows}
 
     def topic_identity_candidate_ids(self, terms: Iterable[str]) -> set[str]:
         values = [str(value) for value in terms if str(value)]

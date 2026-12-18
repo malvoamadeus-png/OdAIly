@@ -446,7 +446,7 @@ class HotTopicService:
                 visible_merge_reviewer = TopicVisibleMergeReviewer(
                     os.getenv("HOTTOPIC_TOPIC_MERGE_MODEL") or configured_review_model,
                     fallback_model=configured_review_fallback,
-                    reasoning_effort="high",
+                    reasoning_effort=os.getenv("HOTTOPIC_TOPIC_MERGE_REASONING_EFFORT") or "high",
                     timeout=float(os.getenv("HOTTOPIC_TOPIC_MERGE_TIMEOUT_SECONDS") or "300"),
                 )
             except (RuntimeError, ValueError) as exc:
@@ -469,6 +469,10 @@ class HotTopicService:
                 visible_merge_reviewer=visible_merge_reviewer,
                 semantic_review_batch_size=configured_integer("HOTTOPIC_CLAIM_REVIEW_BATCH_SIZE", 40, minimum=1, maximum=100),
                 semantic_review_backfill_limit=configured_integer("HOTTOPIC_CLAIM_REVIEW_BACKFILL_LIMIT", 120, minimum=0, maximum=1000),
+                semantic_review_workers=configured_integer("HOTTOPIC_CLAIM_REVIEW_WORKERS", 4, minimum=1, maximum=16),
+                semantic_review_max_age_hours=configured_seconds("HOTTOPIC_CLAIM_REVIEW_MAX_AGE_HOURS", 24.0, minimum=0.0, maximum=168.0),
+                inline_semantic_review=configured_bool("HOTTOPIC_INLINE_SEMANTIC_REVIEW", True),
+                due_refresh_limit=configured_integer("HOTTOPIC_DUE_REFRESH_LIMIT", 200, minimum=1, maximum=1000),
                 load_retrieval_cache=load_retrieval_cache,
             )
         else:
@@ -484,6 +488,14 @@ class HotTopicService:
                 semantic_review_backfill_limit=configured_integer(
                     "HOTTOPIC_CLAIM_REVIEW_BACKFILL_LIMIT", 120, minimum=0, maximum=1000
                 ),
+                semantic_review_workers=configured_integer(
+                    "HOTTOPIC_CLAIM_REVIEW_WORKERS", 4, minimum=1, maximum=16
+                ),
+                semantic_review_max_age_hours=configured_seconds(
+                    "HOTTOPIC_CLAIM_REVIEW_MAX_AGE_HOURS", 24.0, minimum=0.0, maximum=168.0
+                ),
+                inline_semantic_review=configured_bool("HOTTOPIC_INLINE_SEMANTIC_REVIEW", True),
+                due_refresh_limit=configured_integer("HOTTOPIC_DUE_REFRESH_LIMIT", 200, minimum=1, maximum=1000),
                 load_retrieval_cache=load_retrieval_cache,
             )
         # The console HTTP server is threaded while this service intentionally
@@ -1647,7 +1659,7 @@ class HotTopicService:
             replayed += 1
         return replayed
 
-    def poll_once(self, *, collect_baseline_accounts: bool = True) -> dict[str, Any]:
+    def poll_once(self, *, collect_baseline_accounts: bool = True, inline_visible_merge_scan: bool = True) -> dict[str, Any]:
         if self.postgres_repository is not None and (
             self.aggregator is None or self.event_tracker is None or self.yesterday_hot_discussion is None
         ):
@@ -1660,10 +1672,11 @@ class HotTopicService:
         self.event_tracker.retry_pending_identity_discoveries()
         self.event_tracker.reverify_pending_account_bindings()
         event_before = self._advance_event_tracking(poll_accounts=True)
-        self.scan_visible_topic_merges()
+        if inline_visible_merge_scan:
+            self.scan_visible_topic_merges()
         accounts = self._due_accounts() if collect_baseline_accounts else []
         if not accounts:
-            self.aggregate()
+            self.aggregate(inline_visible_merge_scan=inline_visible_merge_scan)
             yesterday_hot_discussion = self.yesterday_hot_discussion.run_if_due()
             event_after = self._advance_event_tracking(poll_accounts=True)
             analyzed = self.process_x_agent_jobs()
@@ -1678,7 +1691,7 @@ class HotTopicService:
                 "ai_review": ai_review,
             }
         polling = self.poll_due_accounts_once()
-        self.aggregate()
+        self.aggregate(inline_visible_merge_scan=inline_visible_merge_scan)
         yesterday_hot_discussion = self.yesterday_hot_discussion.run_if_due()
         event_after = self._advance_event_tracking(poll_accounts=True)
         analyzed = self.process_x_agent_jobs()
@@ -1832,7 +1845,7 @@ class HotTopicService:
             max(float(POLL_INTERVAL_SECONDS), backoff),
         )
 
-    def aggregate(self) -> dict[str, Any] | None:
+    def aggregate(self, *, inline_visible_merge_scan: bool = True) -> dict[str, Any] | None:
         if self.aggregator is None:
             raise RuntimeError("PostgreSQL HotTopic aggregation repository is not initialized")
         with self.lock:
@@ -1857,7 +1870,8 @@ class HotTopicService:
                 payload = row["payload_json"]
                 payloads.append(payload if isinstance(payload, dict) else json.loads(payload))
             result = self.aggregator.process_batch(payloads, now)
-            self.scan_visible_topic_merges()
+            if inline_visible_merge_scan:
+                self.scan_visible_topic_merges()
             if self.event_tracker is not None:
                 self.event_tracker.reconcile_topic_merges()
             with self.lock:
@@ -1876,6 +1890,18 @@ class HotTopicService:
             return result
         except Exception as exc:
             self._record_worker_failure("aggregate_error", exc)
+            return None
+
+    def run_semantic_review_once(self) -> dict[str, Any] | None:
+        if self.aggregator is None:
+            return None
+        try:
+            result = self.aggregator.run_semantic_review_once(utc_now())
+            if result.get("requested"):
+                self.event("semantic_review_ok", result)
+            return result
+        except Exception as exc:
+            self._record_worker_failure("semantic_review_error", exc)
             return None
 
     @staticmethod
@@ -3590,20 +3616,49 @@ def run_worker(*, database_path: Path | None = None, seed_path: Path | None = No
                     service._record_worker_failure("hotspot_source_discovery_error", RuntimeError(type(exc).__name__))
                 stop_collector.wait(15)
 
+        def semantic_review_loop() -> None:
+            while not stop_collector.is_set():
+                result = service.run_semantic_review_once()
+                if result and result.get("requested"):
+                    stop_collector.wait(2)
+                else:
+                    stop_collector.wait(10)
+
+        def visible_merge_loop() -> None:
+            while not stop_collector.is_set():
+                try:
+                    service.scan_visible_topic_merges()
+                except Exception as exc:
+                    service._record_worker_failure("topic_merge_scan_loop_error", exc)
+                stop_collector.wait(30)
+
         collector = threading.Thread(target=collect_loop, name="hottopic-collector", daemon=True)
         auditor_thread = threading.Thread(target=audit_loop, name="x-agent-account-audit", daemon=True)
         discovery_thread = threading.Thread(target=source_discovery_loop, name="hotspot-source-discovery", daemon=True)
+        extra_threads: list[threading.Thread] = []
+        use_bg_slow_path = service.postgres_repository is not None
+        if use_bg_slow_path:
+            if service.aggregator is not None and not service.aggregator.inline_semantic_review:
+                extra_threads.append(threading.Thread(target=semantic_review_loop, name="hottopic-semantic-review", daemon=True))
+            extra_threads.append(threading.Thread(target=visible_merge_loop, name="hottopic-visible-merge", daemon=True))
         collector.start()
         auditor_thread.start()
         discovery_thread.start()
+        for thread in extra_threads:
+            thread.start()
         try:
             while True:
-                service.poll_once(collect_baseline_accounts=False)
+                service.poll_once(
+                    collect_baseline_accounts=False,
+                    inline_visible_merge_scan=not use_bg_slow_path,
+                )
                 time.sleep(2)
         finally:
             stop_collector.set()
             collector.join()
             auditor_thread.join()
             discovery_thread.join()
+            for thread in extra_threads:
+                thread.join()
     finally:
         service.close()

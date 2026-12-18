@@ -1063,3 +1063,124 @@ def test_lifecycle_refresh_schema_migrates_existing_topic_table(tmp_path: Path) 
         assert "idx_topic_lifecycle_due" in indexes
     finally:
         migrated.close()
+
+
+def test_unreviewed_review_targets_filters_expired_and_old_claims_newest_first(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 18, 8, 0, tzinfo=UTC)
+    aggregator = TopicAggregator(tmp_path / "topics.sqlite", semantic_review_max_age_hours=24.0)
+    try:
+        with aggregator.connection:
+            aggregator.connection.executemany(
+                "INSERT INTO content_items(content_item_id,tweet_id,activity_account,author,activity_type,"
+                "content_text,expanded_text,created_at,source_url,metrics_json,references_json,raw_payload_json,fingerprint) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (f"ci:{i}", str(i), f"u{i}", f"u{i}", "original", f"t{i}", f"t{i}", ts, f"https://x.com/u{i}/status/{i}", "{}", "{}", "{}", f"fp{i}")
+                    for i, ts in (
+                        (1, (now - timedelta(hours=30)).isoformat()),
+                        (2, (now - timedelta(hours=3)).isoformat()),
+                        (3, (now - timedelta(hours=1)).isoformat()),
+                        (4, (now - timedelta(hours=2)).isoformat()),
+                    )
+                ],
+            )
+            aggregator.connection.executemany(
+                "INSERT INTO claims(claim_id,content_item_id,claim_text,claim_kind,entities_json,action_or_issue,"
+                "stance,evidence_span,confidence,information_value,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (f"cl:{i}", f"ci:{i}", f"claim {i}", "fact", "[]", "evt", "neutral", f"claim {i}", 1.0, 1.0, ts)
+                    for i, ts in (
+                        (1, (now - timedelta(hours=30)).isoformat()),
+                        (2, (now - timedelta(hours=3)).isoformat()),
+                        (3, (now - timedelta(hours=1)).isoformat()),
+                        (4, (now - timedelta(hours=2)).isoformat()),
+                    )
+                ],
+            )
+            aggregator.connection.executemany(
+                "INSERT INTO topics(topic_id,working_title,canonical_subject,core_entities_json,event_or_issue,"
+                "started_at,first_seen_at,seed_expires_at,matching_status,visibility) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                [
+                    ("topic:expired", "Expired", "Expired", "[]", "evt", (now - timedelta(hours=30)).isoformat(),
+                     (now - timedelta(hours=30)).isoformat(), (now - timedelta(hours=1)).isoformat(), "seed", "hidden"),
+                    ("topic:fresh", "Fresh", "Fresh", "[]", "evt", (now - timedelta(hours=3)).isoformat(),
+                     (now - timedelta(hours=3)).isoformat(), (now + timedelta(hours=21)).isoformat(), "seed", "hidden"),
+                ],
+            )
+            aggregator.connection.executemany(
+                "INSERT INTO memberships(membership_id,claim_id,topic_id,topic_role,role,match_score,decision_source,decision_reason,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                [
+                    ("m:1", "cl:1", "topic:fresh", "primary", "new_fact", 1.0, "test", "old claim", (now - timedelta(hours=30)).isoformat()),
+                    ("m:2", "cl:2", "topic:fresh", "primary", "new_fact", 1.0, "test", "fresh 3h", (now - timedelta(hours=3)).isoformat()),
+                    ("m:3", "cl:3", "topic:fresh", "primary", "new_fact", 1.0, "test", "fresh 1h", (now - timedelta(hours=1)).isoformat()),
+                    ("m:4", "cl:4", "topic:expired", "primary", "new_fact", 1.0, "test", "expired topic", (now - timedelta(hours=2)).isoformat()),
+                ],
+            )
+
+        targets = aggregator._unreviewed_review_targets({"topic:expired", "topic:fresh"}, limit=1, at=now)
+        assert targets == {("cl:3", "topic:fresh")}
+        assert aggregator._count_pending_claim_reviews(at=now) == 2
+    finally:
+        aggregator.close()
+
+
+def test_review_memberships_runs_chunks_in_parallel_and_isolates_errors(tmp_path: Path) -> None:
+    import threading
+
+    now = datetime(2026, 12, 18, 8, 0, tzinfo=UTC)
+    barrier = threading.Barrier(2, timeout=3.0)
+
+    def reviewer(cases):
+        barrier.wait()
+        if any(case["claim_id"] == "cl:1" for case in cases):
+            raise RuntimeError("simulated timeout")
+        return [
+            {"case_id": case["case_id"], "decision": "context", "confidence": 0.8, "reason": "ok"}
+            for case in cases
+        ]
+
+    aggregator = TopicAggregator(
+        tmp_path / "topics.sqlite",
+        semantic_reviewer=reviewer,
+        semantic_review_batch_size=1,
+        semantic_review_workers=2,
+        inline_semantic_review=False,
+    )
+    try:
+        with aggregator.connection:
+            aggregator.connection.execute(
+                "INSERT INTO topics(topic_id,working_title,canonical_subject,core_entities_json,event_or_issue,"
+                "started_at,first_seen_at,seed_expires_at,matching_status,visibility) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("topic:1", "Fresh", "Fresh", "[]", "evt", now.isoformat(), now.isoformat(), (now + timedelta(hours=24)).isoformat(), "seed", "hidden"),
+            )
+            for idx in (1, 2):
+                aggregator.connection.execute(
+                    "INSERT INTO content_items(content_item_id,tweet_id,activity_account,author,activity_type,"
+                    "content_text,expanded_text,created_at,source_url,metrics_json,references_json,raw_payload_json,fingerprint) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f"ci:{idx}", str(idx), f"u{idx}", f"u{idx}", "original", f"t{idx}", f"t{idx}", now.isoformat(), f"https://x.com/u{idx}/status/{idx}", "{}", "{}", "{}", f"fp{idx}"),
+                )
+                aggregator.connection.execute(
+                    "INSERT INTO claims(claim_id,content_item_id,claim_text,claim_kind,entities_json,action_or_issue,"
+                    "stance,evidence_span,confidence,information_value,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (f"cl:{idx}", f"ci:{idx}", f"claim {idx}", "fact", "[]", "evt", "neutral", f"claim {idx}", 1.0, 1.0, now.isoformat()),
+                )
+                aggregator.connection.execute(
+                    "INSERT INTO memberships(membership_id,claim_id,topic_id,topic_role,role,match_score,decision_source,decision_reason,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (f"m:{idx}", f"cl:{idx}", "topic:1", "primary", "new_fact", 1.0, "test", "test", now.isoformat()),
+                )
+
+        result = aggregator.run_semantic_review_once(now)
+        assert result["model_calls"] == 2
+        assert result["fallback"] == 1
+        assert result["context"] == 1
+        rows = {
+            row["claim_id"]: (row["decision"], row["error"])
+            for row in aggregator.connection.execute("SELECT claim_id, decision, error FROM topic_claim_reviews")
+        }
+        assert rows["cl:1"][0] == "support" and "simulated timeout" in rows["cl:1"][1]
+        assert rows["cl:2"] == ("context", None)
+    finally:
+        aggregator.close()

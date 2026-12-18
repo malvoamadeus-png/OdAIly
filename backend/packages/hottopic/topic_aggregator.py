@@ -16,7 +16,9 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 import urllib.error
 import urllib.request
@@ -34,6 +36,9 @@ BRIEF_RETRY_BASE_MINUTES = 5
 BRIEF_RETRY_MAX_MINUTES = 60
 SEMANTIC_REVIEW_BATCH_SIZE = 40
 SEMANTIC_REVIEW_BACKFILL_LIMIT = 120
+SEMANTIC_REVIEW_WORKERS = 4
+SEMANTIC_REVIEW_MAX_AGE_HOURS = 24.0
+DEFAULT_DUE_REFRESH_LIMIT = 200
 SEMANTIC_REVIEW_DECISIONS = frozenset({"support", "context", "unrelated"})
 
 RE_CASHTAG = re.compile(r"\$[A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff]{1,30}")
@@ -588,9 +593,14 @@ class TopicAggregator:
         visible_merge_reviewer: Any | None = None,
         semantic_review_batch_size: int = SEMANTIC_REVIEW_BATCH_SIZE,
         semantic_review_backfill_limit: int = SEMANTIC_REVIEW_BACKFILL_LIMIT,
+        semantic_review_workers: int = SEMANTIC_REVIEW_WORKERS,
+        semantic_review_max_age_hours: float = SEMANTIC_REVIEW_MAX_AGE_HOURS,
+        inline_semantic_review: bool = True,
+        due_refresh_limit: int = DEFAULT_DUE_REFRESH_LIMIT,
         postgres_repository: Any | None = None,
         load_retrieval_cache: bool = True,
     ) -> None:
+        self._state_lock = threading.RLock()
         self.postgres_repository = postgres_repository
         self.database = str(database)
         # The live dashboard reads the state from separate connections, while
@@ -631,6 +641,10 @@ class TopicAggregator:
         self.visible_merge_reviewer = visible_merge_reviewer
         self.semantic_review_batch_size = max(1, int(semantic_review_batch_size))
         self.semantic_review_backfill_limit = max(0, int(semantic_review_backfill_limit))
+        self.semantic_review_workers = max(1, int(semantic_review_workers))
+        self.semantic_review_max_age_hours = max(0.0, float(semantic_review_max_age_hours))
+        self.inline_semantic_review = bool(inline_semantic_review)
+        self.due_refresh_limit = max(1, min(1000, int(due_refresh_limit)))
         self._aggregation_uow: Any | None = None
 
     def _migrate_single_brief_schema(self) -> None:
@@ -1460,7 +1474,7 @@ class TopicAggregator:
                     continue
                 for case_id, response in responses.items():
                     prepared_resolutions[case_id] = {"payload":next(case for case in cases if case["case_id"] == case_id),"response":response}
-        with self.postgres_repository.aggregation_transaction() as unit:
+        with self._state_lock, self.postgres_repository.aggregation_transaction() as unit:
             self._aggregation_uow = unit
             try:
                 existing = unit.batch_result(batch_id)
@@ -1589,11 +1603,10 @@ class TopicAggregator:
         """Run review/model work between short native transactions after durable batch writes."""
         metrics = result["metrics"]
         affected = set(metrics.get("affected_topic_ids") or [])
-        review_topics = set(affected)
-        if self.semantic_reviewer:
-            review_topics.update(self.postgres_repository.active_topic_ids())
+        if self.semantic_reviewer and self.inline_semantic_review:
+            review_topics = set(affected) | self.postgres_repository.active_topic_ids(at=at)
             targets = self._unreviewed_review_targets(
-                review_topics, limit=max(self.semantic_review_backfill_limit, len(affected) * 100),
+                review_topics, limit=self.semantic_review_backfill_limit, at=at,
             )
             review_result = self._review_memberships(targets, at)
             self._rebuild_topic_participations({topic_id for _claim_id, topic_id in targets}, at)
@@ -1617,11 +1630,53 @@ class TopicAggregator:
                                   "error_message": row["error_message"], "retryable": row["retryable"]}
                                  for row in brief_requests if row.get("brief_status") == "error")
         metrics["affected_topic_ids"] = sorted(affected)
-        metrics["pending_semantic_reviews"] = self._count_pending_claim_reviews()
+        metrics["pending_semantic_reviews"] = self._count_pending_claim_reviews(at=at)
         self.postgres_repository.replace_batch_result(
             batch_id=metrics["batch_id"], result=result,
         )
         return result
+
+    def run_semantic_review_once(self, at: datetime | str) -> dict[str, Any]:
+        """Run one bounded, freshness-filtered semantic review pass off the inbox fast path."""
+        batch_iso = iso(at)
+        if not self.semantic_reviewer:
+            return {"enabled": False, "requested": 0, "support": 0, "context": 0, "unrelated": 0, "fallback": 0, "model_calls": 0, "pending": self._count_pending_claim_reviews(at=batch_iso), "refreshed_topics": 0}
+        if self.postgres_repository is not None:
+            self._refresh_all_topics(batch_iso, due_limit=self.due_refresh_limit)
+            active_ids = self.postgres_repository.active_topic_ids(at=batch_iso)
+        else:
+            active_ids = {
+                row["topic_id"] for row in self.connection.execute(
+                    "SELECT topic_id FROM topics WHERE matching_status='active' "
+                    "OR (matching_status='seed' AND julianday(seed_expires_at)>julianday(?))",
+                    (batch_iso,),
+                ).fetchall()
+            }
+        targets = self._unreviewed_review_targets(
+            active_ids, limit=self.semantic_review_backfill_limit, at=batch_iso,
+        )
+        if not targets:
+            return {"enabled": True, "requested": 0, "support": 0, "context": 0, "unrelated": 0, "fallback": 0, "model_calls": 0, "pending": self._count_pending_claim_reviews(at=batch_iso), "refreshed_topics": 0}
+        review_result = self._review_memberships(targets, batch_iso)
+        reviewed_topics = {topic_id for _claim_id, topic_id in targets}
+        if self.postgres_repository is not None:
+            self._rebuild_topic_participations(reviewed_topics, batch_iso)
+            transitions = self._refresh_all_topics(batch_iso, topic_ids=reviewed_topics)
+            refresh_ids = set(transitions["affected_topic_ids"])
+            if refresh_ids:
+                briefs = self._refresh_briefs(refresh_ids, batch_iso, transitions["transitions"])
+                newly_visible = {
+                    row["topic_id"] for row in briefs
+                    if row.get("brief_status") == "ready" and row.get("visibility") == "visible"
+                    and row.get("reason") in {"became_visible", "visibility_or_lifecycle_change"}
+                }
+                if newly_visible and self.visible_merge_reviewer:
+                    self.queue_visible_merge_scan()
+        else:
+            with self.connection:
+                self._rebuild_topic_participations(reviewed_topics, batch_iso)
+                self._refresh_all_topics(batch_iso, topic_ids=reviewed_topics)
+        return {**review_result, "pending": self._count_pending_claim_reviews(at=batch_iso), "refreshed_topics": len(reviewed_topics)}
 
     def reconcile_recent_topics(self, at: datetime | str) -> dict[str, Any]:
         """Reapply topic merge identity to every visible open topic."""
@@ -1644,7 +1699,7 @@ class TopicAggregator:
                         "SELECT topic_id FROM topics WHERE matching_status IN ('seed','active')"
                     )
                 }
-                review_targets = self._unreviewed_review_targets(review_topic_ids, limit=self.semantic_review_backfill_limit)
+                review_targets = self._unreviewed_review_targets(review_topic_ids, limit=self.semantic_review_backfill_limit, at=batch_iso)
                 self.connection.commit()
                 review_result = self._review_memberships(review_targets, batch_iso)
                 self.connection.execute("BEGIN IMMEDIATE")
@@ -1701,35 +1756,38 @@ class TopicAggregator:
                         )
                     )
                 merge_requests.extend(visible_merges)
-            pending_reviews = self._count_pending_claim_reviews()
+            pending_reviews = self._count_pending_claim_reviews(at=batch_iso)
             return {"topic_merges": merge_requests, "brief_refresh_requests": brief_requests, "semantic_review": {**review_result, "pending": pending_reviews}}
         except Exception:
             self.connection.rollback()
             raise
 
     def _reconcile_recent_topics_postgres(self, at: str) -> dict[str, Any]:
-        topic_ids = self.postgres_repository.visible_open_topic_ids(self.postgres_repository.active_topic_ids())
-        affected = set(topic_ids)
-        if self.semantic_reviewer:
+        topic_ids = self.postgres_repository.visible_open_topic_ids(self.postgres_repository.active_topic_ids(at=at))
+        status = self._refresh_all_topics(at, topic_ids=topic_ids)
+        affected = set(topic_ids) | set(status["affected_topic_ids"])
+        if self.semantic_reviewer and self.inline_semantic_review:
             targets = self._unreviewed_review_targets(
-                self.postgres_repository.active_topic_ids(), limit=self.semantic_review_backfill_limit,
+                self.postgres_repository.active_topic_ids(at=at), limit=self.semantic_review_backfill_limit, at=at,
             )
             review_result = self._review_memberships(targets, at)
             reviewed = {topic_id for _claim_id, topic_id in targets}
             self._rebuild_topic_participations(reviewed, at)
             topic_ids.update(reviewed)
             affected.update(reviewed)
+            status = self._refresh_all_topics(at, topic_ids=topic_ids)
+            affected.update(status["affected_topic_ids"])
         else:
-            review_result = {"enabled":False,"requested":0,"support":0,"context":0,"unrelated":0,"fallback":0,"model_calls":0}
+            review_result = {"enabled":bool(self.semantic_reviewer),"requested":0,"support":0,"context":0,"unrelated":0,"fallback":0,"model_calls":0}
         merges = self._consolidate_dirty_topics(topic_ids, at) if not (self.topic_merge_reviewer or self.visible_merge_reviewer) else []
         if self.topic_merge_reviewer and not self.visible_merge_reviewer:
             merges.extend(self._review_topic_pairs(topic_ids, at))
         for merge in merges:
             affected.update((merge["source_topic_id"], merge["target_topic_id"]))
-        status = self._refresh_all_topics(at, topic_ids=topic_ids)
-        affected.update(status["affected_topic_ids"])
+        status_after_merge = self._refresh_all_topics(at, topic_ids=affected) if merges else status
+        affected.update(status_after_merge["affected_topic_ids"])
         brief_ids = affected | self.postgres_repository.pending_brief_topic_ids()
-        briefs = self._refresh_briefs(brief_ids, at, status["transitions"])
+        briefs = self._refresh_briefs(brief_ids, at, status_after_merge["transitions"])
         newly_visible = {row["topic_id"] for row in briefs if row.get("brief_status")=="ready" and row.get("visibility")=="visible"
                          and row.get("reason") in {"became_visible","visibility_or_lifecycle_change"}}
         if newly_visible and self.visible_merge_reviewer:
@@ -1742,7 +1800,7 @@ class TopicAggregator:
             if targets:
                 briefs.extend(self._refresh_briefs(targets, at, {}, force_topic_ids=targets))
         return {"topic_merges":merges,"brief_refresh_requests":briefs,
-                "semantic_review":{**review_result,"pending":self._count_pending_claim_reviews()}}
+                "semantic_review":{**review_result,"pending":self._count_pending_claim_reviews(at=at)}}
 
     def _merge_visible_topics(self, topic_ids: set[str], at: str) -> list[dict[str, str]]:
         """Run the configured merge path after topics become visible."""
@@ -1964,12 +2022,16 @@ class TopicAggregator:
                     target_id=min(ids,key=lambda topic_id:(iso(by_id[topic_id]["first_seen_at"]),topic_id))
                     cited={claim_id for topic_id in ids for claim_id in json_loads(by_id[topic_id]["source_claim_ids_json"],[])}
                     cited.update(claim_id for values in evidence.values() for claim_id in values)
-                    for source_id in ids:
-                        if source_id!=target_id:
-                            merges.append(self.postgres_repository.consolidate_topic_pair(source_topic_id=source_id,target_topic_id=target_id,at=dt(scan_at),reason=f"editorial: {compact(decision.get('reason'))}"))
-                    self.postgres_repository.refresh_topic_identity(topic_id=target_id,at=scan_at)
-                    self._update_retrieval(target_id,scan_at)
-                    self._refresh_all_topics(scan_at,topic_ids={target_id})
+                    with self._state_lock:
+                        for source_id in ids:
+                            if source_id!=target_id:
+                                merges.append(self.postgres_repository.consolidate_topic_pair(source_topic_id=source_id,target_topic_id=target_id,at=dt(scan_at),reason=f"editorial: {compact(decision.get('reason'))}"))
+                                cached = self._retrieval_cache.get(source_id)
+                                if cached:
+                                    cached["matching_status"] = "archived"
+                        self.postgres_repository.refresh_topic_identity(topic_id=target_id,at=scan_at)
+                        self._update_retrieval(target_id,scan_at)
+                        self._refresh_all_topics(scan_at,topic_ids={target_id})
                     brief_requests=self._refresh_briefs({target_id},scan_at,{},force_topic_ids={target_id},evidence_claim_ids=cited,editorial_guidance=decision)
                     if any(row.get("brief_status") in {"error","deferred"} for row in brief_requests):
                         raise RuntimeError("merged topic brief refresh failed")
@@ -2113,27 +2175,28 @@ class TopicAggregator:
         )
 
     def _retrieve_candidates(self, claim: Claim, item: ContentItem, at: str) -> list[Candidate]:
-        self._ensure_retrieval_cache_loaded()
-        claim_tokens = tokens(claim.claim_text)
-        claim_keys = hard_keys(item, claim.claim_text)
-        # A long original can be split into several claims.  A later claim
-        # may contain the subject cashtag while the first claim contains the
-        # mechanism or event description.  Use the full content as recall
-        # context, but only promote that context to a hard relation when the
-        # claim itself also shares lexical/entity evidence with the topic.
-        item_keys = hard_keys(item, item.expanded_text)
-        item_keys.add(f"content:{item.tweet_id}")
-        claim_entities = set(claim.entities)
-        candidate_ids: set[str] = set()
-        for feature in item_keys:
-            candidate_ids.update(self._feature_index.get(f"k:{feature}", set()))
-        for feature in claim_entities:
-            candidate_ids.update(self._feature_index.get(f"e:{feature}", set()))
-        for feature in claim_tokens:
-            candidate_ids.update(self._feature_index.get(f"t:{feature}", set()))
-        # No exact feature means there is no useful local neighbourhood.  Do
-        # not compare against every historical topic; it is a new-seed case.
-        rows = [self._retrieval_cache[topic_id] for topic_id in candidate_ids if topic_id in self._retrieval_cache]
+        with self._state_lock:
+            self._ensure_retrieval_cache_loaded()
+            claim_tokens = tokens(claim.claim_text)
+            claim_keys = hard_keys(item, claim.claim_text)
+            # A long original can be split into several claims.  A later claim
+            # may contain the subject cashtag while the first claim contains the
+            # mechanism or event description.  Use the full content as recall
+            # context, but only promote that context to a hard relation when the
+            # claim itself also shares lexical/entity evidence with the topic.
+            item_keys = hard_keys(item, item.expanded_text)
+            item_keys.add(f"content:{item.tweet_id}")
+            claim_entities = set(claim.entities)
+            candidate_ids: set[str] = set()
+            for feature in item_keys:
+                candidate_ids.update(self._feature_index.get(f"k:{feature}", set()))
+            for feature in claim_entities:
+                candidate_ids.update(self._feature_index.get(f"e:{feature}", set()))
+            for feature in claim_tokens:
+                candidate_ids.update(self._feature_index.get(f"t:{feature}", set()))
+            # No exact feature means there is no useful local neighbourhood.  Do
+            # not compare against every historical topic; it is a new-seed case.
+            rows = [dict(self._retrieval_cache[topic_id]) for topic_id in candidate_ids if topic_id in self._retrieval_cache]
         candidates: list[Candidate] = []
         claim_time = dt(item.created_at)
         for row in rows:
@@ -2507,23 +2570,38 @@ class TopicAggregator:
         *,
         limit: int,
         exclude: set[tuple[str, str]] | None = None,
+        at: datetime | str | None = None,
     ) -> set[tuple[str, str]]:
-        """Return a bounded queue for old links that predate semantic review."""
+        """Return a bounded, freshness-filtered queue for unreviewed or errored links."""
         topic_ids = sorted(set(topic_ids))
         if not topic_ids or limit <= 0:
             return set()
         if self.postgres_repository is not None:
             return self.postgres_repository.unreviewed_claim_targets(
                 topic_ids=topic_ids, limit=limit, exclude=exclude,
+                max_age_hours=self.semantic_review_max_age_hours or None,
+                at=at,
             )
+        ref_time = dt(iso(at)) if at is not None else UTC_NOW()
         marks = ",".join("?" for _ in topic_ids)
+        clauses = [
+            f"m.topic_id IN ({marks})",
+            "t.matching_status IN ('seed','active')",
+            "(t.matching_status='active' OR julianday(t.seed_expires_at)>julianday(?))",
+            "m.superseded_by IS NULL",
+            "(r.claim_id IS NULL OR r.error IS NOT NULL)",
+        ]
+        params: list[Any] = [*topic_ids, ref_time.isoformat()]
+        if self.semantic_review_max_age_hours > 0:
+            clauses.append("julianday(m.created_at)>=julianday(?)")
+            params.append((ref_time - timedelta(hours=self.semantic_review_max_age_hours)).isoformat())
+        params.append(int(limit))
         rows = self.connection.execute(
-            "SELECT m.claim_id,m.topic_id FROM memberships m "
+            "SELECT m.claim_id,m.topic_id FROM memberships m JOIN topics t ON t.topic_id=m.topic_id "
             "LEFT JOIN topic_claim_reviews r ON r.claim_id=m.claim_id AND r.topic_id=m.topic_id "
-            f"WHERE m.topic_id IN ({marks}) AND m.superseded_by IS NULL "
-            "AND (r.claim_id IS NULL OR r.error IS NOT NULL) "
-            "ORDER BY m.created_at,m.claim_id LIMIT ?",
-            [*topic_ids, int(limit)],
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY m.created_at DESC,m.claim_id DESC LIMIT ?",
+            params,
         ).fetchall()
         excluded = exclude or set()
         return {
@@ -2560,75 +2638,92 @@ class TopicAggregator:
                 continue
             decision = str(cached["decision"])
             result[decision] = result.get(decision, 0) + 1
-        for start in range(0, len(misses), self.semantic_review_batch_size):
-            chunk = misses[start : start + self.semantic_review_batch_size]
-            response_by_case: dict[str, dict[str, Any]] = {}
-            error_message = ""
+        chunks = [
+            misses[start : start + self.semantic_review_batch_size]
+            for start in range(0, len(misses), self.semantic_review_batch_size)
+        ]
+
+        def _invoke_chunk(chunk: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str]:
             try:
-                result["model_calls"] += 1
                 raw_response = self.semantic_reviewer(chunk)
-                response_by_case = {
+                return chunk, {
                     str(row.get("case_id")): dict(row)
                     for row in raw_response
                     if isinstance(row, dict) and row.get("case_id")
-                }
+                }, ""
             except Exception as exc:
-                error_message = f"{type(exc).__name__}: {str(exc).strip() or 'semantic reviewer failed'}"
-            write_context = self.postgres_repository.aggregation_transaction() if self.postgres_repository is not None else nullcontext(None)
-            with write_context as unit:
-                previous_uow = self._aggregation_uow
-                if self.postgres_repository is not None:
-                    self._aggregation_uow = unit
-                try:
-                    for case in chunk:
-                        if unit is not None:
-                            current_case = unit.semantic_review_case(
-                                claim_id=case["claim_id"], topic_id=case["topic_id"], pending=pending,
-                            )
-                            if not current_case or current_case["input_hash"] != case["input_hash"]:
-                                continue
-                        response = response_by_case.get(case["case_id"], {})
-                        decision = compact(response.get("decision"))
-                        fallback = not error_message and decision not in SEMANTIC_REVIEW_DECISIONS
-                        if error_message or fallback:
-                            decision = "support"
-                            result["fallback"] += 1
-                            reason = "AI复核失败，沿用确定性聚合结果" if error_message else "AI复核返回了无效分类，沿用确定性聚合结果"
-                            error = error_message or "invalid_decision"
-                            confidence = 0.0
-                        else:
-                            reason = compact(response.get("reason")) or "AI语义复核"
-                            error = None
-                            try:
-                                confidence = min(1.0, max(0.0, float(response.get("confidence", 0.0))))
-                            except (TypeError, ValueError):
+                return chunk, {}, f"{type(exc).__name__}: {str(exc).strip() or 'semantic reviewer failed'}"
+
+        outcomes: list[tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str]] = []
+        if len(chunks) > 1 and self.semantic_review_workers > 1:
+            result["model_calls"] += len(chunks)
+            with ThreadPoolExecutor(max_workers=min(self.semantic_review_workers, len(chunks))) as pool:
+                futures = [pool.submit(_invoke_chunk, chunk) for chunk in chunks]
+                for future in as_completed(futures):
+                    outcomes.append(future.result())
+        else:
+            for chunk in chunks:
+                result["model_calls"] += 1
+                outcomes.append(_invoke_chunk(chunk))
+
+        for chunk, response_by_case, error_message in outcomes:
+            with self._state_lock:
+                write_context = self.postgres_repository.aggregation_transaction() if self.postgres_repository is not None else nullcontext(None)
+                with write_context as unit:
+                    previous_uow = self._aggregation_uow
+                    if self.postgres_repository is not None:
+                        self._aggregation_uow = unit
+                    try:
+                        for case in chunk:
+                            if unit is not None:
+                                current_case = unit.semantic_review_case(
+                                    claim_id=case["claim_id"], topic_id=case["topic_id"], pending=pending,
+                                )
+                                if not current_case or current_case["input_hash"] != case["input_hash"]:
+                                    continue
+                            response = response_by_case.get(case["case_id"], {})
+                            decision = compact(response.get("decision"))
+                            fallback = not error_message and decision not in SEMANTIC_REVIEW_DECISIONS
+                            if error_message or fallback:
+                                decision = "support"
+                                result["fallback"] += 1
+                                reason = "AI复核失败，沿用确定性聚合结果" if error_message else "AI复核返回了无效分类，沿用确定性聚合结果"
+                                error = error_message or "invalid_decision"
                                 confidence = 0.0
-                        result[decision] = result.get(decision, 0) + 1
-                        self._store_topic_claim_review(
-                            case["claim_id"], case["topic_id"], decision, reason,
-                            confidence=confidence,
-                            model=compact(response.get("model")) or getattr(self.semantic_reviewer, "model", ""),
-                            reasoning_effort=compact(response.get("reasoning_effort")) or getattr(self.semantic_reviewer, "reasoning_effort", ""),
-                            input_hash=case["input_hash"], reviewed_at=at, error=error,
-                        )
-                finally:
-                    self._aggregation_uow = previous_uow
-            if self.postgres_repository is None:
-                self.connection.commit()
+                            else:
+                                reason = compact(response.get("reason")) or "AI语义复核"
+                                error = None
+                                try:
+                                    confidence = min(1.0, max(0.0, float(response.get("confidence", 0.0))))
+                                except (TypeError, ValueError):
+                                    confidence = 0.0
+                            result[decision] = result.get(decision, 0) + 1
+                            self._store_topic_claim_review(
+                                case["claim_id"], case["topic_id"], decision, reason,
+                                confidence=confidence,
+                                model=compact(response.get("model")) or getattr(self.semantic_reviewer, "model", ""),
+                                reasoning_effort=compact(response.get("reasoning_effort")) or getattr(self.semantic_reviewer, "reasoning_effort", ""),
+                                input_hash=case["input_hash"], reviewed_at=at, error=error,
+                            )
+                    finally:
+                        self._aggregation_uow = previous_uow
+                if self.postgres_repository is None:
+                    self.connection.commit()
         return result
 
     def _rebuild_topic_participations(self, topic_ids: set[str], at: str) -> None:
         """Recompute participants from support claims, excluding context-only links."""
         if self.postgres_repository is not None:
-            with self.postgres_repository.aggregation_transaction() as unit:
-                unit.rebuild_topic_participations(topic_ids=topic_ids)
-                previous_uow = self._aggregation_uow
-                self._aggregation_uow = unit
-                try:
-                    for topic_id in sorted(topic_ids):
-                        self._update_retrieval(topic_id, at)
-                finally:
-                    self._aggregation_uow = previous_uow
+            with self._state_lock:
+                with self.postgres_repository.aggregation_transaction() as unit:
+                    unit.rebuild_topic_participations(topic_ids=topic_ids)
+                    previous_uow = self._aggregation_uow
+                    self._aggregation_uow = unit
+                    try:
+                        for topic_id in sorted(topic_ids):
+                            self._update_retrieval(topic_id, at)
+                    finally:
+                        self._aggregation_uow = previous_uow
             return
         for topic_id in sorted(topic_ids):
             topic = self.connection.execute("SELECT topic_id FROM topics WHERE topic_id=?", (topic_id,)).fetchone()
@@ -3133,14 +3228,27 @@ class TopicAggregator:
             "reason": reason,
         }
 
-    def _count_pending_claim_reviews(self) -> int:
+    def _count_pending_claim_reviews(self, *, at: datetime | str | None = None) -> int:
         if self.postgres_repository is not None:
-            return self.postgres_repository.count_pending_claim_reviews()
+            return self.postgres_repository.count_pending_claim_reviews(
+                max_age_hours=self.semantic_review_max_age_hours or None,
+                at=at,
+            )
+        ref_time = dt(iso(at)) if at is not None else UTC_NOW()
+        clauses = [
+            "t.matching_status IN ('seed','active')",
+            "(t.matching_status='active' OR julianday(t.seed_expires_at)>julianday(?))",
+            "m.superseded_by IS NULL",
+            "(r.claim_id IS NULL OR r.error IS NOT NULL)",
+        ]
+        params: list[Any] = [ref_time.isoformat()]
+        if self.semantic_review_max_age_hours > 0:
+            clauses.append("julianday(m.created_at)>=julianday(?)")
+            params.append((ref_time - timedelta(hours=self.semantic_review_max_age_hours)).isoformat())
         return self.connection.execute(
             "SELECT COUNT(*) FROM memberships m JOIN topics t ON t.topic_id=m.topic_id "
             "LEFT JOIN topic_claim_reviews r ON r.claim_id=m.claim_id AND r.topic_id=m.topic_id "
-            "WHERE t.matching_status IN ('seed','active') AND m.superseded_by IS NULL "
-            "AND (r.claim_id IS NULL OR r.error IS NOT NULL)"
+            f"WHERE {' AND '.join(clauses)}", params,
         ).fetchone()[0]
 
     def _review_topic_pairs(self, dirty_topic_ids: set[str], at: str) -> list[dict[str, str]]:
@@ -3613,32 +3721,34 @@ class TopicAggregator:
         self._load_retrieval_cache()
 
     def _cache_topic(self, topic_id: str, value: dict[str, Any]) -> None:
-        if not self._retrieval_cache_loaded:
-            return
-        old = self._retrieval_cache.get(topic_id)
-        if old:
-            for feature in old["tokens"]:
-                self._feature_index[f"t:{feature}"].discard(topic_id)
-            for feature in old["hard_keys"]:
-                self._feature_index[f"k:{feature}"].discard(topic_id)
-            for feature in old["entities"]:
-                self._feature_index[f"e:{feature}"].discard(topic_id)
-        self._retrieval_cache[topic_id] = value
-        for feature in value["tokens"]:
-            self._feature_index[f"t:{feature}"].add(topic_id)
-        for feature in value["hard_keys"]:
-            self._feature_index[f"k:{feature}"].add(topic_id)
-        for feature in value["entities"]:
-            self._feature_index[f"e:{feature}"].add(topic_id)
+        with self._state_lock:
+            if not self._retrieval_cache_loaded:
+                return
+            old = self._retrieval_cache.get(topic_id)
+            if old:
+                for feature in old["tokens"]:
+                    self._feature_index[f"t:{feature}"].discard(topic_id)
+                for feature in old["hard_keys"]:
+                    self._feature_index[f"k:{feature}"].discard(topic_id)
+                for feature in old["entities"]:
+                    self._feature_index[f"e:{feature}"].discard(topic_id)
+            self._retrieval_cache[topic_id] = value
+            for feature in value["tokens"]:
+                self._feature_index[f"t:{feature}"].add(topic_id)
+            for feature in value["hard_keys"]:
+                self._feature_index[f"k:{feature}"].add(topic_id)
+            for feature in value["entities"]:
+                self._feature_index[f"e:{feature}"].add(topic_id)
 
-    def _due_topic_ids(self, at: str, *, limit: int = 200) -> set[str]:
+    def _due_topic_ids(self, at: str, *, limit: int | None = None) -> set[str]:
+        effective_limit = self.due_refresh_limit if limit is None else max(1, min(1000, int(limit)))
         if self.postgres_repository is not None:
-            return self.postgres_repository.due_topic_ids(at=dt(at), limit=limit)
+            return self.postgres_repository.due_topic_ids(at=dt(at), limit=effective_limit)
         rows = self.connection.execute(
             "SELECT topic_id FROM topics WHERE matching_status IN ('seed','active') "
             "AND (lifecycle_refresh_at IS NULL OR lifecycle_refresh_at<=?) "
             "ORDER BY lifecycle_refresh_at,topic_id LIMIT ?",
-            (at, max(1, min(1000, int(limit)))),
+            (at, effective_limit),
         ).fetchall()
         return {str(row["topic_id"]) for row in rows}
 
@@ -3646,7 +3756,7 @@ class TopicAggregator:
         return bool(self._due_topic_ids(iso(at), limit=1))
 
     def _refresh_all_topics(
-        self, at: str, *, topic_ids: Iterable[str] | None = None, due_limit: int = 200,
+        self, at: str, *, topic_ids: Iterable[str] | None = None, due_limit: int | None = None,
     ) -> dict[str, Any]:
         current = dt(at)
         selected = set(topic_ids or ()) | self._due_topic_ids(at, limit=due_limit)
@@ -3655,46 +3765,47 @@ class TopicAggregator:
         if self.postgres_repository is not None:
             transitions: dict[str, dict[str, str]] = {}
             affected: set[str] = set()
-            transaction = nullcontext(self._aggregation_uow) if self._aggregation_uow is not None else self.postgres_repository.aggregation_transaction()
-            with transaction as unit:
-                rows = unit.topic_state_rows(selected)
-                for row in rows:
-                    old_status, old_visibility = row["matching_status"], row["visibility"]
-                    topic_id = row["topic_id"]
-                    events = unit.topic_participation_rows(topic_id)
-                    assessment_rows = unit.lifecycle_assessment_rows(topic_id=topic_id, cutoff=current-timedelta(hours=24))
-                    assessment = self._assess_topic_from_rows(assessment_rows)
-                    count_events = [event for event in events if event["activity_account"] in assessment.qualified_accounts] if assessment.qualified_accounts else events
-                    counts = [sum(1 for event in count_events if dt(iso(event["last_participation_at"])) >= current-timedelta(hours=hours)) for hours in (1,6,24)]
-                    latest = max((event["last_participation_at"] for event in events), default=None)
-                    status, visibility = old_status, old_visibility
-                    if old_status == "seed":
-                        if counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies:
-                            status, visibility = "active", "hidden"
-                        elif current >= dt(iso(row["seed_expires_at"])):
+            with self._state_lock:
+                transaction = nullcontext(self._aggregation_uow) if self._aggregation_uow is not None else self.postgres_repository.aggregation_transaction()
+                with transaction as unit:
+                    rows = unit.topic_state_rows(selected)
+                    for row in rows:
+                        old_status, old_visibility = row["matching_status"], row["visibility"]
+                        topic_id = row["topic_id"]
+                        events = unit.topic_participation_rows(topic_id)
+                        assessment_rows = unit.lifecycle_assessment_rows(topic_id=topic_id, cutoff=current-timedelta(hours=24))
+                        assessment = self._assess_topic_from_rows(assessment_rows)
+                        count_events = [event for event in events if event["activity_account"] in assessment.qualified_accounts] if assessment.qualified_accounts else events
+                        counts = [sum(1 for event in count_events if dt(iso(event["last_participation_at"])) >= current-timedelta(hours=hours)) for hours in (1,6,24)]
+                        latest = max((event["last_participation_at"] for event in events), default=None)
+                        status, visibility = old_status, old_visibility
+                        if old_status == "seed":
+                            if counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies:
+                                status, visibility = "active", "hidden"
+                            elif current >= dt(iso(row["seed_expires_at"])):
+                                status, visibility = "archived", "hidden"
+                        elif old_status == "active" and counts[2] < MIN_VISIBLE_PARTICIPANTS:
                             status, visibility = "archived", "hidden"
-                    elif old_status == "active" and counts[2] < MIN_VISIBLE_PARTICIPANTS:
-                        status, visibility = "archived", "hidden"
-                    velocity = counts[0] / 1.0
-                    hotness = round(counts[0] + counts[1]*0.5 + counts[2]*0.25 + velocity*0.1, 4)
-                    became_hotspot = counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies
-                    archived_at = at if status == "archived" and old_status != "archived" else row["archived_at"]
-                    edges = [dt(iso(event["last_participation_at"]))+timedelta(hours=hours,microseconds=1) for event in events for hours in (1,6,24)]
-                    edges = [edge for edge in edges if edge > current]
-                    if status == "seed" and dt(iso(row["seed_expires_at"])) > current:
-                        edges.append(dt(iso(row["seed_expires_at"])))
-                    next_refresh = min(edges).isoformat() if status in {"seed","active"} and edges else None
-                    unit.update_topic_lifecycle(topic_id=topic_id,matching_status=status,visibility=visibility,archived_at=archived_at,
-                                                retention_tier="permanent" if became_hotspot else row["retention_tier"],
-                                                lifecycle_refresh_at=next_refresh,refreshed_at=at)
-                    unit.update_topic_metrics(topic_id=topic_id,last_participation_at=latest,counts=counts,velocity=velocity,hotness=hotness)
-                    if status != old_status or visibility != old_visibility:
-                        transitions[topic_id] = {"from":f"{old_status}+{old_visibility}","to":f"{status}+{visibility}"}
-                        affected.add(topic_id)
-                    cached = self._retrieval_cache.get(topic_id)
-                    if cached:
-                        cached["matching_status"] = status
-            return {"transitions":transitions,"affected_topic_ids":sorted(affected),"refreshed_count":len(rows)}
+                        velocity = counts[0] / 1.0
+                        hotness = round(counts[0] + counts[1]*0.5 + counts[2]*0.25 + velocity*0.1, 4)
+                        became_hotspot = counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies
+                        archived_at = at if status == "archived" and old_status != "archived" else row["archived_at"]
+                        edges = [dt(iso(event["last_participation_at"]))+timedelta(hours=hours,microseconds=1) for event in events for hours in (1,6,24)]
+                        edges = [edge for edge in edges if edge > current]
+                        if status == "seed" and dt(iso(row["seed_expires_at"])) > current:
+                            edges.append(dt(iso(row["seed_expires_at"])))
+                        next_refresh = min(edges).isoformat() if status in {"seed","active"} and edges else None
+                        unit.update_topic_lifecycle(topic_id=topic_id,matching_status=status,visibility=visibility,archived_at=archived_at,
+                                                    retention_tier="permanent" if became_hotspot else row["retention_tier"],
+                                                    lifecycle_refresh_at=next_refresh,refreshed_at=at)
+                        unit.update_topic_metrics(topic_id=topic_id,last_participation_at=latest,counts=counts,velocity=velocity,hotness=hotness)
+                        if status != old_status or visibility != old_visibility:
+                            transitions[topic_id] = {"from":f"{old_status}+{old_visibility}","to":f"{status}+{visibility}"}
+                            affected.add(topic_id)
+                        cached = self._retrieval_cache.get(topic_id)
+                        if cached:
+                            cached["matching_status"] = status
+                return {"transitions":transitions,"affected_topic_ids":sorted(affected),"refreshed_count":len(rows)}
         marks = ",".join("?" for _ in selected)
         rows = self.connection.execute(
             f"SELECT * FROM topics WHERE matching_status IN ('seed','active') AND topic_id IN ({marks})",
