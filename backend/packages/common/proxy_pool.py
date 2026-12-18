@@ -80,10 +80,10 @@ class ProxyPool:
         http_get: Callable[..., requests.Response] | None = None,
         allow_socks: bool | None = None,
         probe_url: str = DEFAULT_PROBE_URL,
-        probe_batch_size: int = 120,
+        probe_batch_size: int = 60,
         probe_target_live: int = 6,
         probe_workers: int = 25,
-        probe_timeout_seconds: float = 4.0,
+        probe_timeout_seconds: float = 3.0,
     ) -> None:
         self.source_url = (
             source_url
@@ -181,7 +181,8 @@ class ProxyPool:
                 return None
 
         live: list[str] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.probe_workers) as executor:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.probe_workers)
+        try:
             futures = {executor.submit(_probe_one, p): p for p in batch}
             for fut in concurrent.futures.as_completed(futures):
                 proxy_url = futures[fut]
@@ -193,6 +194,8 @@ class ProxyPool:
                         break
                 else:
                     self.mark_failure(proxy_url)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
         return live
 
     def select_candidates(self, *, limit: int = 8) -> list[str]:
