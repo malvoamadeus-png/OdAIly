@@ -1278,6 +1278,7 @@ def non_mainstream_media_init_db_command(args: argparse.Namespace) -> int:
 
     repository = create_non_mainstream_media_repository(None)
     repository.init_schema()
+    repository.init_schema()
     repository.sync_sources(list(get_site_registry().values()))
     print("[odaily] non-mainstream media database schema initialized")
     return 0
@@ -1289,6 +1290,7 @@ def non_mainstream_media_worker_command(args: argparse.Namespace) -> int:
     from packages.non_mainstream_media import NonMainstreamMediaWorker, create_non_mainstream_media_repository
 
     repository = create_non_mainstream_media_repository(None)
+    repository.init_schema()
     worker = NonMainstreamMediaWorker(
         repository=repository,
         pipeline_client=LocalPipelineClient(),
@@ -1308,6 +1310,7 @@ def telegram_discovery_worker_command(args: argparse.Namespace) -> int:
     from packages.non_mainstream_media import TelegramDiscoveryWorker, create_non_mainstream_media_repository
 
     repository = create_non_mainstream_media_repository(None)
+    repository.init_schema()
     worker = TelegramDiscoveryWorker(
         repository=repository,
         settings=load_telegram_discovery_settings(),
