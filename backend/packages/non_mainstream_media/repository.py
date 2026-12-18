@@ -990,38 +990,6 @@ ADD COLUMN IF NOT EXISTS discovery_mode text NOT NULL DEFAULT 'direct';
 ALTER TABLE non_mainstream_media_sources
 ADD COLUMN IF NOT EXISTS interval_seconds integer;
 
-ALTER TABLE non_mainstream_media_sources
-ADD COLUMN IF NOT EXISTS total_runs integer NOT NULL DEFAULT 0;
-
-ALTER TABLE non_mainstream_media_sources
-ADD COLUMN IF NOT EXISTS failed_runs integer NOT NULL DEFAULT 0;
-
-ALTER TABLE non_mainstream_media_sources
-ADD COLUMN IF NOT EXISTS consecutive_failures integer NOT NULL DEFAULT 0;
-
-ALTER TABLE non_mainstream_media_sources
-ADD COLUMN IF NOT EXISTS proxy_enabled boolean NOT NULL DEFAULT false;
-
-ALTER TABLE non_mainstream_media_sources
-ADD COLUMN IF NOT EXISTS proxy_recovered boolean;
-
-ALTER TABLE non_mainstream_media_sources
-ADD COLUMN IF NOT EXISTS last_proxy_used text;
-
-ALTER TABLE non_mainstream_media_sources
-ADD COLUMN IF NOT EXISTS last_proxy_at timestamptz;
-
-CREATE TABLE IF NOT EXISTS proxy_pool_state (
-    singleton_key text PRIMARY KEY CHECK (singleton_key = 'global'),
-    source_url text NOT NULL,
-    total_count integer NOT NULL DEFAULT 0,
-    healthy_count integer NOT NULL DEFAULT 0,
-    refresh_interval_seconds integer NOT NULL DEFAULT 1800,
-    last_refreshed_at timestamptz,
-    last_refresh_error text,
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
-
 DO $$
 BEGIN
     IF NOT EXISTS (
