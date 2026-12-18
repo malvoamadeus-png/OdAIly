@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import random
 import threading
@@ -13,6 +14,7 @@ import requests
 DEFAULT_PROXY_POOL_URL = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.txt"
 DEFAULT_PROXY_POOL_REFRESH_SECONDS = 1800.0
 DEFAULT_PROXY_COOLDOWN_SECONDS = 120.0
+DEFAULT_PROBE_URL = "https://www.gstatic.com/generate_204"
 SUPPORTED_PROTOCOLS = ("http://", "https://", "socks5://", "socks5h://", "socks4://")
 
 
@@ -77,6 +79,11 @@ class ProxyPool:
         list_fetcher: Callable[[str, float], str] | None = None,
         http_get: Callable[..., requests.Response] | None = None,
         allow_socks: bool | None = None,
+        probe_url: str = DEFAULT_PROBE_URL,
+        probe_batch_size: int = 120,
+        probe_target_live: int = 6,
+        probe_workers: int = 25,
+        probe_timeout_seconds: float = 4.0,
     ) -> None:
         self.source_url = (
             source_url
@@ -95,6 +102,11 @@ class ProxyPool:
         self._list_fetcher = list_fetcher or self._default_fetch_list
         self._http_get = http_get or requests.get
         self._allow_socks = has_socks_support() if allow_socks is None else allow_socks
+        self.probe_url = probe_url
+        self.probe_batch_size = max(1, int(probe_batch_size))
+        self.probe_target_live = max(1, int(probe_target_live))
+        self.probe_workers = max(1, int(probe_workers))
+        self.probe_timeout_seconds = max(1.5, float(probe_timeout_seconds))
         self._lock = threading.Lock()
         self._entries: dict[str, ProxyEntry] = {}
         self._last_refreshed_monotonic: float | None = None
@@ -143,8 +155,56 @@ class ProxyPool:
                 result.append(normalized)
         return result
 
+    def _probe_live_candidates(self) -> list[str]:
+        now = time.monotonic()
+        with self._lock:
+            pool_candidates = [
+                entry.url
+                for entry in self._entries.values()
+                if entry.cooldown_until_monotonic <= now and entry.success_count == 0
+            ]
+        if not pool_candidates:
+            return []
+        random.shuffle(pool_candidates)
+        batch = pool_candidates[: self.probe_batch_size]
+
+        def _probe_one(proxy_url: str) -> str | None:
+            try:
+                resp = self._http_get(
+                    self.probe_url,
+                    timeout=self.probe_timeout_seconds,
+                    proxies={"http": proxy_url, "https": proxy_url},
+                )
+                resp.raise_for_status()
+                return proxy_url
+            except Exception:
+                return None
+
+        live: list[str] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.probe_workers) as executor:
+            futures = {executor.submit(_probe_one, p): p for p in batch}
+            for fut in concurrent.futures.as_completed(futures):
+                proxy_url = futures[fut]
+                ok = fut.result()
+                if ok:
+                    self.mark_success(ok)
+                    live.append(ok)
+                    if len(live) >= self.probe_target_live:
+                        break
+                else:
+                    self.mark_failure(proxy_url)
+        return live
+
     def select_candidates(self, *, limit: int = 8) -> list[str]:
         self.ensure_fresh()
+        now = time.monotonic()
+        with self._lock:
+            has_proven = any(
+                entry.success_count > 0 and entry.cooldown_until_monotonic <= now
+                for entry in self._entries.values()
+            )
+        if not has_proven:
+            self._probe_live_candidates()
         now = time.monotonic()
         with self._lock:
             available = [
