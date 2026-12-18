@@ -557,13 +557,13 @@ class PostgresNonMainstreamMediaRepository:
                     total_runs = total_runs + 1,
                     failed_runs = failed_runs + CASE WHEN %(status)s = 'success' THEN 0 ELSE 1 END,
                     consecutive_failures = CASE WHEN %(status)s = 'success' THEN 0 ELSE consecutive_failures + 1 END,
-                    proxy_enabled = COALESCE(%(proxy_enabled)s, proxy_enabled),
+                    proxy_enabled = COALESCE(%(proxy_enabled)s::boolean, proxy_enabled),
                     proxy_recovered = CASE
-                        WHEN COALESCE(%(proxy_enabled)s, proxy_enabled) THEN %(proxy_recovered)s
-                        ELSE NULL
+                        WHEN COALESCE(%(proxy_enabled)s::boolean, proxy_enabled) THEN %(proxy_recovered)s::boolean
+                        ELSE NULL::boolean
                     END,
-                    last_proxy_used = COALESCE(%(proxy_used)s, last_proxy_used),
-                    last_proxy_at = CASE WHEN %(proxy_used)s IS NOT NULL THEN %(finished_at)s ELSE last_proxy_at END,
+                    last_proxy_used = COALESCE(%(proxy_used)s::text, last_proxy_used),
+                    last_proxy_at = CASE WHEN %(proxy_used)s::text IS NOT NULL THEN %(finished_at)s ELSE last_proxy_at END,
                     updated_at = now()
                 WHERE id = %(source_id)s
                 """,
