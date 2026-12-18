@@ -24,6 +24,18 @@ BRAND_PATTERNS = [
 ]
 COMPETITOR_BRAND_WORDS = ["律动", "BlockBeats", "PANews", "金色财经"]
 ODAILY_BRAND_WORDS = ["Odaily 星球日报讯", "Odaily星球日报讯"]
+UI_JUNK_TOKENS = frozenset(
+    {
+        "原文链接",
+        "微信扫码",
+        "分享划过弹出",
+        "复制链接",
+        "转发到微博",
+        "重要快讯",
+        "点赞",
+        "收藏",
+    }
+)
 BLOCKBEATS_HOST_MARKERS = ("theblockbeats.info", "blockbeats.info")
 BLOCKBEATS_ORIGINAL_LINK_KEYS = (
     "source_url",
@@ -87,13 +99,31 @@ def strip_html(text: str, *, preserve_paragraph_breaks: bool = False) -> str:
 
 
 def clean_text(text: str, *, preserve_paragraph_breaks: bool = False) -> str:
-    junk = ["原文链接", "微信扫码", "分享划过弹出", "复制链接", "转发到微博", "重要快讯", "点赞", "收藏"]
-    for item in junk:
-        text = text.replace(item, "")
     if preserve_paragraph_breaks:
-        lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+        lines = [re.sub(r"\s+", " ", line).strip() for line in (text or "").splitlines()]
         return "\n".join(line for line in lines if line).strip()
-    return re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def strip_ui_junk_lines(text: str, *, preserve_paragraph_breaks: bool = False) -> str:
+    """Drop standalone UI button lines without stripping substrings from normal prose."""
+    kept_lines: list[str] = []
+    for line in (text or "").splitlines():
+        normalized = re.sub(r"\s+", " ", line).strip()
+        if not normalized:
+            continue
+        if all(token in UI_JUNK_TOKENS for token in normalized.split()):
+            continue
+        kept_lines.append(normalized)
+    if preserve_paragraph_breaks:
+        return "\n".join(kept_lines).strip()
+    return " ".join(kept_lines).strip()
+
+
+def clean_scraped_html_text(text: str, *, preserve_paragraph_breaks: bool = False) -> str:
+    """Clean full-page scraped HTML by normalizing whitespace and dropping standalone UI junk lines."""
+    stripped = strip_html(text, preserve_paragraph_breaks=True)
+    return strip_ui_junk_lines(stripped, preserve_paragraph_breaks=preserve_paragraph_breaks)
 
 
 def remove_media_prefix(text: str, *, preserve_paragraph_breaks: bool = False) -> str:
@@ -119,6 +149,21 @@ def normalize_item_content(title: str, content: str, *, preserve_paragraph_break
         value = value[len(title) + 2:].strip()
     value = scrub_competitor_brands(value, preserve_paragraph_breaks=preserve_paragraph_breaks)
     return value or scrub_competitor_brands(title, preserve_paragraph_breaks=preserve_paragraph_breaks)
+
+
+def normalize_odaily_content(title: str, content: str, *, preserve_paragraph_breaks: bool = True) -> str:
+    """Normalize structured Odaily JSON API content without UI-junk or competitor-brand deletion."""
+    value = clean_text(
+        strip_html(content, preserve_paragraph_breaks=preserve_paragraph_breaks),
+        preserve_paragraph_breaks=preserve_paragraph_breaks,
+    )
+    normalized_title = clean_text(title)
+    if normalized_title and value.startswith(normalized_title):
+        value = value[len(normalized_title):].strip()
+    if normalized_title and value.startswith(f"【{normalized_title}】"):
+        value = value[len(normalized_title) + 2:].strip()
+    value = remove_odaily_prefix(value, preserve_paragraph_breaks=preserve_paragraph_breaks)
+    return value or normalized_title
 
 
 def stable_id(*parts: str) -> str:
@@ -316,17 +361,14 @@ def fetch_odaily(*, timeout_seconds: float) -> list[NewsflashItem]:
             continue
         source_id = str(news.get("id") or news.get("newsflashId") or stable_id("odaily", raw_title))
         raw_content = str(news.get("content") or news.get("description") or news.get("summary") or raw_title)
-        content = remove_odaily_prefix(
-            normalize_item_content(
-                raw_title,
-                raw_content,
-                preserve_paragraph_breaks=True,
-            ),
+        content = normalize_odaily_content(
+            raw_title,
+            raw_content,
             preserve_paragraph_breaks=True,
         )
         published_at = str(news.get("publishDate") or news.get("publishedAt") or news.get("createdAt") or news.get("createTime") or "")
         source_url = str(news.get("sourceUrl") or news.get("link") or news.get("url") or f"https://www.odaily.news/zh-CN/newsflash/{source_id}")
-        items.append(NewsflashItem("odaily", source_id, raw_title, content, source_url, published_at, news, exclusion_title=raw_title, exclusion_content=raw_content))
+        items.append(NewsflashItem("odaily", source_id, clean_text(raw_title), content, source_url, published_at, news, exclusion_title=raw_title, exclusion_content=raw_content))
     return items
 
 
