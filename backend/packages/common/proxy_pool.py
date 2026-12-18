@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import random
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -66,6 +68,58 @@ class ProxyPoolStatus:
     last_refresh_error: str | None
 
 
+class _CurlResponse:
+    def __init__(self, status_code: int, text: str, url: str) -> None:
+        self.status_code = status_code
+        self.text = text
+        self.url = url
+        self.encoding: str | None = "utf-8"
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} Client/Server Error for url: {self.url}", response=self)
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+def _curl_http_get(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 8.0,
+    proxies: dict[str, str] | None = None,
+) -> _CurlResponse:
+    proxy_url = (proxies or {}).get("https") or (proxies or {}).get("http")
+    total_timeout = max(3, min(int(round(timeout)), 10))
+    connect_timeout = max(2, min(total_timeout - 1, 4))
+    cmd = [
+        "curl",
+        "-sS",
+        "-L",
+        "--connect-timeout",
+        str(connect_timeout),
+        "--max-time",
+        str(total_timeout),
+        "-w",
+        "\n__ODAILY_HTTP_CODE__:%{http_code}",
+    ]
+    if proxy_url:
+        cmd += ["-x", proxy_url]
+    for k, v in (headers or {}).items():
+        cmd += ["-H", f"{k}: {v}"]
+    cmd.append(url)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=total_timeout + 2)
+    if proc.returncode != 0:
+        raise RuntimeError(f"curl failed rc={proc.returncode}: {proc.stderr.strip()[:200]}")
+    marker = "\n__ODAILY_HTTP_CODE__:"
+    if marker not in proc.stdout:
+        raise RuntimeError("curl output missing status code")
+    body, code_str = proc.stdout.rsplit(marker, 1)
+    status_code = int(code_str.strip() or "0")
+    return _CurlResponse(status_code=status_code, text=body, url=url)
+
+
 class ProxyPool:
     """Auto-updating proxy IP pool backed by proxifly/free-proxy-list."""
 
@@ -100,7 +154,7 @@ class ProxyPool:
         self.fetch_timeout_seconds = max(3.0, float(fetch_timeout_seconds))
         self.cooldown_seconds = max(10.0, float(cooldown_seconds))
         self._list_fetcher = list_fetcher or self._default_fetch_list
-        self._http_get = http_get or requests.get
+        self._http_get = http_get or _curl_http_get
         self._allow_socks = has_socks_support() if allow_socks is None else allow_socks
         self.probe_url = probe_url
         self.probe_batch_size = max(1, int(probe_batch_size))
@@ -268,14 +322,14 @@ class ProxyPool:
         url: str,
         *,
         headers: dict[str, str] | None = None,
-        timeout_seconds: float = 12.0,
-        max_proxies: int = 8,
-    ) -> tuple[requests.Response, str]:
+        timeout_seconds: float = 8.0,
+        max_proxies: int = 5,
+    ) -> tuple[Any, str]:
         candidates = self.select_candidates(limit=max_proxies)
         if not candidates:
             raise RuntimeError("proxy pool has no available proxies")
         last_error: Exception | None = None
-        proxy_timeout = min(max(4.0, float(timeout_seconds)), 12.0)
+        proxy_timeout = min(max(4.0, float(timeout_seconds)), 8.0)
         for proxy_url in candidates:
             try:
                 response = self._http_get(
