@@ -989,3 +989,81 @@ def test_default_model_and_client_routing_preserve_reasoning_tiers(monkeypatch) 
             FakeAIClient(),
         )
         assert override_service.model == "gpt-5.6-terra"
+
+
+def test_prompt_proposals_auto_lock_and_activate_without_human_approval() -> None:
+    from packages.auditor.prompts import AUDITOR_INSTRUCTIONS
+
+    anchor = "只有明确错误或高置信异常才设置 has_issue=true。"
+    replacement = "- 自动锁定测试规则：仅在句法明确不成立时报告。"
+    assert AUDITOR_INSTRUCTIONS.count(anchor) == 1
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        repository = AITextSelfUpgradeRepository(root / "review.sqlite")
+        client = FakeAIClient([json.dumps({
+            "proposals": [{
+                "target_prompt": "auditor.text",
+                "title": "自动锁定测试修订",
+                "general_rule": "仅在句法明确不成立时报告。",
+                "rationale": "验证自动锁定生效流程。",
+                "operation": "insert_after",
+                "anchor": anchor,
+                "replacement": replacement,
+                "case_keys": ["case-auto-1"],
+            }],
+        }, ensure_ascii=False)])
+        service = AITextSelfUpgradeService(root / "main.sqlite", repository, client)
+        repository.insert_case({
+            "case_key": "case-auto-1",
+            "source_type": "text_auditor",
+            "auditor_check_id": 10,
+            "source_item_id": "odaily-auto-1",
+            "content_hash": "hash-auto-1",
+            "audited_title": "标题",
+            "audited_content": "正文",
+            "source_content": "原文",
+            "task_id": 10,
+            "prompt_template_key": "x_regular_writer",
+        })
+        repository.complete_analysis(
+            "case-auto-1",
+            model="gpt-6.1-terra",
+            prompt_version="faust_v6",
+            result={
+                "verdict": "auditor_false_positive",
+                "confidence": "high",
+                "rationale": "审核意见属于过度提示。",
+                "evidence": [{"location": "published_text", "quote": "正文", "explanation": "表达成立。"}],
+            },
+        )
+        beijing = ZoneInfo("Asia/Shanghai")
+        due_offpeak = datetime.now(UTC).astimezone(beijing).replace(hour=5, minute=10, second=0, microsecond=0)
+        with repository.connect() as conn:
+            conn.execute(
+                "UPDATE ai_text_self_upgrade_state SET state_value=? WHERE state_key='prompt_proposal_next_at'",
+                ((due_offpeak - timedelta(days=1)).astimezone(UTC).isoformat(),),
+            )
+            conn.execute(
+                "UPDATE ai_text_self_upgrade_items SET analysis_completed_at=? WHERE case_key='case-auto-1'",
+                ((due_offpeak - timedelta(days=1)).astimezone(UTC).isoformat(),),
+            )
+
+        result = service.run_prompt_proposals_due(now=due_offpeak)
+        assert result == {
+            "proposal_cases": 1,
+            "prompt_proposals": 1,
+            "prompt_proposals_recovered": 1,
+            "prompt_proposals_stale": 0,
+            "prompt_proposals_recovery_failed": 0,
+        }
+        listed = repository.list_prompt_proposals({})
+        assert listed["total"] == 1
+        item = listed["items"][0]
+        assert item["status"] == "activated"
+        assert item["reviewed_by"] == "system:faust_auto"
+        assert item["activated_version"] == "auditor.text:v2"
+        active_content, active_version = repository.get_or_seed_prompt_override("auditor.text", AUDITOR_INSTRUCTIONS)
+        assert active_version == "auditor.text:v2"
+        assert replacement in active_content
+

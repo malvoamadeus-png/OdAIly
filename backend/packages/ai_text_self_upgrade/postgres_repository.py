@@ -759,8 +759,8 @@ class PostgresAITextSelfUpgradeRepository:
                         """INSERT INTO ai_text_self_upgrade_prompt_proposals(
                            proposal_key,run_key,target_prompt,title,general_rule,rationale,operation,anchor,replacement,
                            before_prompt,after_prompt,base_version,base_content_sha256,case_keys_json,case_summaries_json,
-                           status,created_at,updated_at)
-                           VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,'pending',%s,%s)
+                           status,reviewed_by,reviewed_at,review_note,created_at,updated_at)
+                           VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,'approved','system:faust_auto',clock_timestamp(),'浮士德自动锁定版本',%s,%s)
                            ON CONFLICT(proposal_key) DO NOTHING""",
                         (proposal["proposal_key"], run_key, proposal["target_prompt"], proposal["title"], proposal["general_rule"],
                          proposal["rationale"], proposal["operation"], proposal["anchor"], proposal["replacement"],
@@ -773,7 +773,7 @@ class PostgresAITextSelfUpgradeRepository:
                 conn.execute("UPDATE ai_text_self_upgrade_state SET state_value=%s,updated_at=clock_timestamp() WHERE state_key='prompt_proposal_next_at'", (next_at,))
 
     def list_prompt_proposals(self, payload: dict[str, Any]) -> dict[str, Any]:
-        status = str(payload.get("status") or "pending")
+        status = str(payload.get("status") or "all")
         if status not in {"pending", "approved", "activated", "rejected", "stale", "failed", "all"}:
             raise ValueError("不支持的 Prompt 提案状态")
         limit=max(1,min(100,int(payload.get("limit") or 30))); offset=max(0,int(payload.get("offset") or 0))

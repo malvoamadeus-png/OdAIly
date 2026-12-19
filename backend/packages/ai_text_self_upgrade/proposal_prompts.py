@@ -55,7 +55,7 @@ def build_proposal_prompt(cases: list[dict[str, Any]], prompts: dict[str, str]) 
         "只提交对未来无关事件也可复用的规则。独特的人名、项目、数字、日期、事件经过和个案原句不能变成 Prompt 内容；"
         "不要把案例或案例摘录当作示例塞进 Prompt。可以将多条案例归纳为一条规则，也可以不为某些案例提出规则。"
         "不设最低案例数，但每条规则必须明确适用边界，并能处理未见过的新案例。重复或语义重叠的规则合并。\n"
-        "每个目标 Prompt 每轮最多生成一条提案；同一目标下多条相关通用规则应合并到同一锚点的一次修改中，不能拆成审批后会互相过期的多条提案。\n"
+        "每个目标 Prompt 每轮最多生成一条提案；同一目标下多条相关通用规则应合并到同一锚点的一次修改中，不能拆成自动激活时会互相覆盖或过期的多条提案。\n"
         "每个提案只修改一个明确位置。operation=insert_after 时，anchor 必须是目标 Prompt 中逐字存在且唯一的一段文本，replacement 是新增的通用规则；"
         "operation=replace 时，anchor 是要替换的完整原句或连续段落，replacement 是替代内容；operation=delete 时 replacement 必须为空。"
         "不得重写无关 Prompt 内容。目标必须来自 current_prompts 的键。case_keys 必须引用支持该规则的案例。"

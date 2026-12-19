@@ -1,18 +1,23 @@
-import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, ExternalLink, RefreshCcw, X, Trash2, FileDiff } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, ExternalLink, RefreshCcw, Trash2, FileDiff } from 'lucide-react';
 import {
   deleteAITextSelfUpgradeItem,
   getAITextSelfUpgradeItem,
   getAITextSelfUpgradeProposal,
   listAITextSelfUpgradeProposals,
   listAITextSelfUpgradeItems,
-  decideAITextSelfUpgradeProposal,
   type AITextSelfUpgradeItem,
   type AITextSelfUpgradeListItem,
   type AITextSelfUpgradePage,
   type AITextSelfUpgradePromptProposal,
   type AITextSelfUpgradeProposalPage,
 } from './xCaptureStore';
+import {
+  buildDisplayBlocks,
+  computePromptDiff,
+  type InlineDiffSegment,
+  type LineDiffRow,
+} from './promptDiff';
 import './aiTextSelfUpgrade.css';
 
 const PAGE_SIZE = 30;
@@ -101,7 +106,7 @@ export default function AITextSelfUpgradePanel({ refreshToken = 0 }: { refreshTo
   return (
     <section className="aiTextUpgrade">
       <div className="aiTextUpgradeTabs">
-        <button className={activeTab === 'proposals' ? 'selected' : ''} type="button" onClick={() => setActiveTab('proposals')}><FileDiff size={16} /> Prompt升级提案</button>
+        <button className={activeTab === 'proposals' ? 'selected' : ''} type="button" onClick={() => setActiveTab('proposals')}><FileDiff size={16} /> Prompt 修订记录</button>
         <button className={activeTab === 'cases' ? 'selected' : ''} type="button" onClick={() => setActiveTab('cases')}>逐案审核记录</button>
       </div>
       {activeTab === 'proposals' ? <PromptProposalPanel refreshToken={refreshToken} onOpenCase={openCase} /> : <>
@@ -233,7 +238,7 @@ export default function AITextSelfUpgradePanel({ refreshToken = 0 }: { refreshTo
               </div>
             </details>
             <div className="aiTextUpgradeDecisionMeaning">
-              浮士德逐案结论按正确处理。人工只审批独立的通用 Prompt 升级提案；此处不再复核浮士德结论。
+              浮士德逐案结论按正确处理；归纳出的通用规则将自动锁定到对应 Prompt 版本，页面仅用于查看修改了什么。
             </div>
             {selected.decisions?.length ? <section className="aiTextUpgradeHistory"><h3>历史人工决定（只读）</h3>{selected.decisions.map((decision, index) => <article key={`${decision.decided_at}-${index}`}>
               <time>{formatDate(decision.decided_at)}</time><strong>{decision.actor} · {decision.legacy && decision.decision === 'ignored' ? '历史决定：忽略' : DECISION_LABELS[decision.decision] || decision.decision}</strong><p>{decision.note || '无备注'}</p>
@@ -255,10 +260,9 @@ function decisionLabel(item: AITextSelfUpgradeListItem): string {
 function PromptProposalPanel({ refreshToken, onOpenCase }: { refreshToken: number; onOpenCase: (caseKey: string) => void }) {
   const [page, setPage] = useState<AITextSelfUpgradeProposalPage | null>(null);
   const [selected, setSelected] = useState<AITextSelfUpgradePromptProposal | null>(null);
-  const [status, setStatus] = useState('pending');
+  const [status, setStatus] = useState('all');
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const requestVersion = useRef(0);
 
@@ -286,36 +290,21 @@ function PromptProposalPanel({ refreshToken, onOpenCase }: { refreshToken: numbe
     }
   }
 
-  async function decide(decision: 'approve' | 'reject') {
-    if (!selected || saving) return;
-    setSaving(true);
-    setError('');
-    try {
-      setSelected(await decideAITextSelfUpgradeProposal(selected.id, decision));
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      try { setSelected(await getAITextSelfUpgradeProposal(selected.id)); } catch { /* preserve the approval error */ }
-    } finally {
-      setSaving(false);
-    }
-  }
-
   const latest = page?.latest_run;
   return <>
     <div className="aiTextUpgradeToolbar">
-      <label><span>提案状态</span><select value={status} onChange={(event) => { setStatus(event.target.value); setOffset(0); }}>
-        <option value="pending">待人工确认</option>
-        <option value="approved">已批准，激活待完成</option>
-        <option value="activated">已激活</option>
-        <option value="rejected">已拒绝</option>
-        <option value="stale">Prompt 已变化</option>
-        <option value="failed">激活失败</option>
+      <label><span>修订状态</span><select value={status} onChange={(event) => { setStatus(event.target.value); setOffset(0); }}>
         <option value="all">全部</option>
+        <option value="activated">已自动生效</option>
+        <option value="approved">自动生效中</option>
+        <option value="stale">Prompt 已变化</option>
+        <option value="failed">生效失败</option>
+        <option value="rejected">已拒绝（历史）</option>
+        <option value="pending">待确认（历史）</option>
       </select></label>
-      <span>每 48 小时归纳一次 · 下次归纳 {page?.schedule ? formatDate(page.schedule.next_at) : '—'}</span>
-      <span className="aiTextUpgradeRun">{latest ? `上次归纳：处理 ${latest.cases_found} 条案例 · 提出 ${latest.proposals_created} 条` : '等待首次归纳'}</span>
-      <button className="iconButton" type="button" title="刷新提案" onClick={() => void load()}><RefreshCcw size={16} /></button>
+      <span>每 48 小时归纳并自动锁定一次 · 下次归纳 {page?.schedule ? formatDate(page.schedule.next_at) : '—'}</span>
+      <span className="aiTextUpgradeRun">{latest ? `上次归纳：处理 ${latest.cases_found} 条案例 · 自动修订 ${latest.proposals_created} 条` : '等待首次归纳'}</span>
+      <button className="iconButton" type="button" title="刷新修订记录" onClick={() => void load()}><RefreshCcw size={16} /></button>
     </div>
     {error && <div className="notice error" role="alert">{error}</div>}
     {latest?.error && <div className="notice error" role="status">最近归纳失败：{latest.error}</div>}
@@ -328,34 +317,34 @@ function PromptProposalPanel({ refreshToken, onOpenCase }: { refreshToken: numbe
             <span className="aiTextUpgradeSummary">{item.general_rule}</span>
           </button>
         ))}
-        {!loading && !page?.items.length && <div className="aiTextUpgradeEmpty">当前没有符合筛选条件的提案。</div>}
+        {!loading && !page?.items.length && <div className="aiTextUpgradeEmpty">当前没有符合筛选条件的修订记录。</div>}
         <div className="aiTextUpgradePagination">
           <button className="secondaryButton" type="button" disabled={offset === 0 || loading} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}><ChevronLeft size={16} /> 上一页</button>
-          <span>{page?.total || 0} 条提案</span>
+          <span>{page?.total || 0} 条修订</span>
           <button className="secondaryButton" type="button" disabled={!page || offset + PAGE_SIZE >= page.total || loading} onClick={() => setOffset((value) => value + PAGE_SIZE)}>下一页 <ChevronRight size={16} /></button>
         </div>
       </div>
       <aside className="aiTextUpgradeDetail">
-        {!selected ? <div className="aiTextUpgradeEmpty">选择一条提案，查看修改前后内容和来源案例。</div> : <>
-          <header className="aiTextUpgradeDetailHeader"><div><span>#{selected.id} · {targetPromptLabel(selected.target_prompt)} · {proposalStatusLabel(selected.status)}</span><h2>{selected.title}</h2></div></header>
+        {!selected ? <div className="aiTextUpgradeEmpty">选择一条修订记录，查看修改了什么和来源案例。</div> : <>
+          <header className="aiTextUpgradeDetailHeader"><div><span>#{selected.id} · {targetPromptLabel(selected.target_prompt)} · {proposalStatusLabel(selected.status)}{selected.activated_version ? ` · 版本 ${selected.activated_version}` : ''}</span><h2>{selected.title}</h2></div></header>
           <section className="aiTextUpgradeSection"><h3>通用规则</h3><p>{selected.general_rule}</p><h3>归纳理由</h3><p>{selected.rationale}</p></section>
           <section className="aiTextUpgradeSection">
             <h3>具体修改操作 · {proposalOperationLabel(selected.operation)}</h3>
             <div className="aiTextUpgradePatch">
-              <strong>{selected.operation === 'insert_after' ? '定位锚点' : '匹配并修改的原文'}</strong>
-              <pre>{selected.anchor || '无'}</pre>
-              {selected.operation === 'delete' ? <p>确认后删除以上内容。</p> : <>
-                <strong>{selected.operation === 'insert_after' ? '在锚点后添加' : '替换为'}</strong>
-                <pre>{selected.replacement || '无'}</pre>
+              <strong>{selected.operation === 'insert_after' ? '定位锚点（保持不变）' : selected.operation === 'delete' ? '将被删除的原文' : '匹配并修改的原文'}</strong>
+              <pre className={selected.operation === 'delete' ? 'is-del' : selected.operation === 'replace' ? 'is-anchor-replace' : ''}>{selected.anchor || '无'}</pre>
+              {selected.operation === 'delete' ? <p className="aiTextUpgradePatchHint">确认后删除以上内容。</p> : <>
+                <strong>{selected.operation === 'insert_after' ? '在锚点后新增' : '替换为'}</strong>
+                <pre className="is-add">{selected.replacement || '无'}</pre>
               </>}
             </div>
           </section>
           <section className="aiTextUpgradeSection">
-            <h3>修改前后 Prompt</h3>
-            <div className="aiTextUpgradeDiff">
-              <div><strong>修改前</strong><pre>{selected.before_prompt || selected.anchor || '无'}</pre></div>
-              <div><strong>修改后</strong><pre>{selected.after_prompt || selected.replacement || '无'}</pre></div>
-            </div>
+            <PromptDiffViewer
+              key={selected.id}
+              before={selected.before_prompt ?? selected.anchor ?? ''}
+              after={selected.after_prompt ?? selected.replacement ?? ''}
+            />
           </section>
           <section className="aiTextUpgradeSection"><h3>来源案例（{selected.case_summaries.length}）</h3>
             {selected.case_summaries.map((source) => {
@@ -376,15 +365,258 @@ function PromptProposalPanel({ refreshToken, onOpenCase }: { refreshToken: numbe
             })}
           </section>
           {selected.error && <div className="notice error" role="status">{selected.error}</div>}
-          {selected.status === 'pending' && <div className="aiTextUpgradeActions">
-            <button className="primaryButton" type="button" disabled={saving} onClick={() => void decide('approve')}><Check size={16} /> 确认并立即激活</button>
-            <button className="secondaryButton" type="button" disabled={saving} onClick={() => void decide('reject')}><X size={16} /> 拒绝提案</button>
-          </div>}
-          {selected.reviewed_by && <small>由 {selected.reviewed_by} 于 {formatDate(selected.reviewed_at || null)} 处理</small>}
+          <div className="aiTextUpgradeDecisionMeaning">
+            {selected.reviewed_by === 'system:faust_auto'
+              ? (selected.status === 'activated'
+                ? `浮士德于 ${formatDate(selected.reviewed_at || selected.created_at)} 自动锁定版本${selected.activated_version ? `（目标版本 ${selected.activated_version}）` : ''}；此页面仅用于查看修改了什么。`
+                : `浮士德于 ${formatDate(selected.reviewed_at || selected.created_at)} 尝试自动锁定（当前状态：${proposalStatusLabel(selected.status)}）。`)
+              : selected.reviewed_by
+                ? `由 ${selected.reviewed_by} 于 ${formatDate(selected.reviewed_at || null)} 处理${selected.activated_version ? `（目标版本 ${selected.activated_version}）` : ''}。`
+                : '本记录仅展示修订内容与来源案例，不提供人工接受或拒绝操作。'}
+          </div>
         </>}
       </aside>
     </div>
   </>;
+}
+
+function PromptDiffViewer({ before, after }: { before: string; after: string }) {
+  const [viewMode, setViewMode] = useState<'inline' | 'split'>('inline');
+  const [showAll, setShowAll] = useState(false);
+  const [expandedFolds, setExpandedFolds] = useState<Set<string>>(() => new Set());
+
+  const diff = useMemo(() => computePromptDiff(before, after), [before, after]);
+  const hasChanges = diff.addedLines > 0 || diff.deletedLines > 0 || diff.modifiedLines > 0;
+  const blocks = useMemo(
+    () => buildDisplayBlocks(diff.rows, { showAll, expandedFolds, contextLines: 3 }),
+    [diff.rows, showAll, expandedFolds],
+  );
+  const hasFolded = useMemo(() => blocks.some((block) => block.kind === 'fold'), [blocks]);
+
+  function expandFold(id: string) {
+    setExpandedFolds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }
+
+  return (
+    <div className="aiTextUpgradeDiffBox">
+      <div className="aiTextUpgradeDiffHeader">
+        <div className="aiTextUpgradeDiffTitle">
+          <h3>修订对比</h3>
+          <div className="aiTextUpgradeDiffStats" aria-label="修订统计">
+            {hasChanges ? <>
+              {diff.modifiedLines > 0 && <span className="diffStat mod">修改 {diff.modifiedLines} 行</span>}
+              {diff.addedLines > 0 && <span className="diffStat add">新增 {diff.addedLines} 行</span>}
+              {diff.deletedLines > 0 && <span className="diffStat del">删除 {diff.deletedLines} 行</span>}
+              {diff.addedChars > 0 && <span className="diffStat add">+{diff.addedChars} 字</span>}
+              {diff.deletedChars > 0 && <span className="diffStat del">-{diff.deletedChars} 字</span>}
+            </> : <span className="diffStat neutral">内容无差异</span>}
+          </div>
+        </div>
+        <div className="aiTextUpgradeDiffControls">
+          {hasChanges && (hasFolded || showAll) && (
+            <button
+              className="diffToggleBtn"
+              type="button"
+              onClick={() => {
+                if (showAll) {
+                  setShowAll(false);
+                  setExpandedFolds(new Set());
+                } else {
+                  setShowAll(true);
+                }
+              }}
+            >
+              {showAll ? '仅看变动' : '展开全文'}
+            </button>
+          )}
+          <div className="diffModeGroup" role="tablist" aria-label="对比视图">
+            <button
+              className={viewMode === 'inline' ? 'selected' : ''}
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'inline'}
+              onClick={() => setViewMode('inline')}
+            >
+              修订模式
+            </button>
+            <button
+              className={viewMode === 'split' ? 'selected' : ''}
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'split'}
+              onClick={() => setViewMode('split')}
+            >
+              左右对照
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {hasChanges && (
+        <div className="aiTextUpgradeDiffLegend">
+          <span><del className="diffDel">删除线</del> 表示删除</span>
+          <span><ins className="diffAdd">绿色下划线</ins> 表示新增</span>
+        </div>
+      )}
+
+      {!diff.rows.length ? (
+        <div className="aiTextUpgradeDiffEmpty">无内容</div>
+      ) : viewMode === 'inline' ? (
+        <div className="aiTextUpgradeDiffSurface" role="region" aria-label="Word风格修订模式">
+          {blocks.map((block) => {
+            if (block.kind === 'fold') {
+              return (
+                <button
+                  key={block.id}
+                  className="diffFoldBar"
+                  type="button"
+                  onClick={() => expandFold(block.id)}
+                >
+                  ⋯ 展开 {block.count} 行未修改内容 ⋯
+                </button>
+              );
+            }
+            const { row } = block;
+            return <InlineDiffLine key={block.index} row={row} />;
+          })}
+        </div>
+      ) : (
+        <div className="aiTextUpgradeDiffSplit" role="region" aria-label="左右对照修订">
+          <div className="diffSplitHead">
+            <span>修改前</span>
+            <span>修改后</span>
+          </div>
+          {blocks.map((block) => {
+            if (block.kind === 'fold') {
+              return (
+                <button
+                  key={block.id}
+                  className="diffFoldBar diffFoldBarSplit"
+                  type="button"
+                  onClick={() => expandFold(block.id)}
+                >
+                  ⋯ 展开 {block.count} 行未修改内容 ⋯
+                </button>
+              );
+            }
+            const { row } = block;
+            return <SplitDiffLine key={block.index} row={row} />;
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InlineDiffLine({ row }: { row: LineDiffRow }) {
+  if (row.kind === 'equal') {
+    return (
+      <div className="diffLine equal">
+        <span className="diffGutter">{row.newLine}</span>
+        <span className="diffSign" aria-hidden="true"> </span>
+        <span className="diffContent">{row.text || ' '}</span>
+      </div>
+    );
+  }
+  if (row.kind === 'add') {
+    return (
+      <div className="diffLine add">
+        <span className="diffGutter">{row.newLine}</span>
+        <span className="diffSign" aria-hidden="true">+</span>
+        <span className="diffContent"><ins className="diffAdd">{row.text || ' '}</ins></span>
+      </div>
+    );
+  }
+  if (row.kind === 'del') {
+    return (
+      <div className="diffLine del">
+        <span className="diffGutter">{row.oldLine}</span>
+        <span className="diffSign" aria-hidden="true">−</span>
+        <span className="diffContent"><del className="diffDel">{row.text || ' '}</del></span>
+      </div>
+    );
+  }
+  return (
+    <div className="diffLine mod">
+      <span className="diffGutter">{row.newLine}</span>
+      <span className="diffSign" aria-hidden="true">~</span>
+      <span className="diffContent">{renderSegments(row.inline)}</span>
+    </div>
+  );
+}
+
+function SplitDiffLine({ row }: { row: LineDiffRow }) {
+  if (row.kind === 'equal') {
+    return (
+      <div className="diffSplitRow">
+        <div className="diffSplitCell equal">
+          <span className="diffGutter">{row.oldLine}</span>
+          <span className="diffContent">{row.text || ' '}</span>
+        </div>
+        <div className="diffSplitCell equal">
+          <span className="diffGutter">{row.newLine}</span>
+          <span className="diffContent">{row.text || ' '}</span>
+        </div>
+      </div>
+    );
+  }
+  if (row.kind === 'add') {
+    return (
+      <div className="diffSplitRow">
+        <div className="diffSplitCell empty">
+          <span className="diffGutter" />
+          <span className="diffContent" />
+        </div>
+        <div className="diffSplitCell add">
+          <span className="diffGutter">{row.newLine}</span>
+          <span className="diffContent"><ins className="diffAdd">{row.text || ' '}</ins></span>
+        </div>
+      </div>
+    );
+  }
+  if (row.kind === 'del') {
+    return (
+      <div className="diffSplitRow">
+        <div className="diffSplitCell del">
+          <span className="diffGutter">{row.oldLine}</span>
+          <span className="diffContent"><del className="diffDel">{row.text || ' '}</del></span>
+        </div>
+        <div className="diffSplitCell empty">
+          <span className="diffGutter" />
+          <span className="diffContent" />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="diffSplitRow">
+      <div className="diffSplitCell del">
+        <span className="diffGutter">{row.oldLine}</span>
+        <span className="diffContent">{renderSegments(row.oldInline)}</span>
+      </div>
+      <div className="diffSplitCell add">
+        <span className="diffGutter">{row.newLine}</span>
+        <span className="diffContent">{renderSegments(row.newInline)}</span>
+      </div>
+    </div>
+  );
+}
+
+function renderSegments(segments: InlineDiffSegment[]) {
+  if (!segments.length) return ' ';
+  return segments.map((segment, index) => {
+    if (segment.kind === 'add') {
+      return <ins className="diffAdd" key={index}>{segment.text}</ins>;
+    }
+    if (segment.kind === 'del') {
+      return <del className="diffDel" key={index}>{segment.text}</del>;
+    }
+    return <span key={index}>{segment.text}</span>;
+  });
 }
 
 function targetPromptLabel(target: string): string {
@@ -398,7 +630,7 @@ function targetPromptLabel(target: string): string {
 }
 
 function proposalStatusLabel(status: string): string {
-  return ({ pending: '待确认', approved: '激活处理中', activated: '已激活', rejected: '已拒绝', stale: '已过期', failed: '激活失败' } as Record<string, string>)[status] || status;
+  return ({ pending: '待确认（历史）', approved: '自动生效中', activated: '已自动生效', rejected: '已拒绝（历史）', stale: '已过期', failed: '生效失败' } as Record<string, string>)[status] || status;
 }
 
 function proposalOperationLabel(operation: AITextSelfUpgradePromptProposal['operation']): string {

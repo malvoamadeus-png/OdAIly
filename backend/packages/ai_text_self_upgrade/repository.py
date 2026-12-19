@@ -1211,12 +1211,12 @@ class AITextSelfUpgradeRepository:
                     """INSERT OR IGNORE INTO ai_text_self_upgrade_prompt_proposals(
                        proposal_key,run_key,target_prompt,title,general_rule,rationale,operation,anchor,replacement,
                        before_prompt,after_prompt,base_version,base_content_sha256,case_keys_json,case_summaries_json,
-                       status,created_at,updated_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)""",
+                       status,reviewed_by,reviewed_at,review_note,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'approved','system:faust_auto',?,'浮士德自动锁定版本',?,?)""",
                     (proposal["proposal_key"], run_key, proposal["target_prompt"], proposal["title"], proposal["general_rule"],
                      proposal["rationale"], proposal["operation"], proposal["anchor"], proposal["replacement"],
                      proposal["before_prompt"], proposal["after_prompt"], proposal["base_version"], proposal["base_content_sha256"],
-                     _json(proposal["case_keys"]), _json(proposal["case_summaries"]), now, now),
+                     _json(proposal["case_keys"]), _json(proposal["case_summaries"]), now, now, now),
                 )
             if case_keys:
                 placeholders = ",".join("?" for _ in case_keys)
@@ -1235,7 +1235,7 @@ class AITextSelfUpgradeRepository:
             conn.commit()
 
     def list_prompt_proposals(self, payload: dict[str, Any]) -> dict[str, Any]:
-        status = str(payload.get("status") or "pending")
+        status = str(payload.get("status") or "all")
         if status not in {"pending", "approved", "activated", "rejected", "stale", "failed", "all"}:
             raise ValueError("不支持的 Prompt 提案状态")
         limit = max(1, min(100, int(payload.get("limit") or 30)))

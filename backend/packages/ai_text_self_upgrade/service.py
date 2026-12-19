@@ -676,13 +676,19 @@ class AITextSelfUpgradeService:
             self.repository.complete_prompt_proposal_run(
                 run_key, case_keys=case_keys, proposals=proposals, next_at=next_at.isoformat(),
             )
-            return {"proposal_cases": len(cases), "prompt_proposals": len(proposals)}
+            result = {"proposal_cases": len(cases), "prompt_proposals": len(proposals)}
         except Exception as exc:
             retry_after = (local_now.astimezone(UTC) + timedelta(minutes=5)).isoformat()
             self.repository.fail_prompt_proposal_run(
                 run_key, error=f"{type(exc).__name__}: {exc}", retry_after=retry_after,
             )
             return {"proposal_failed": 1}
+        # Activate newly locked proposals outside the run-failure handler so a
+        # transient activation error never rewrites a completed run as failed;
+        # the worker's periodic recovery retries any remaining 'approved' rows.
+        if proposals:
+            result.update(self.recover_approved_prompt_proposals(limit=max(20, len(proposals))))
+        return result
 
     def _proposal_inputs(
         self, cases: list[dict[str, Any]],

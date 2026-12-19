@@ -1846,17 +1846,6 @@ export async function getAITextSelfUpgradeProposal(proposalId: number) {
   return result.proposal;
 }
 
-export async function decideAITextSelfUpgradeProposal(
-  proposalId: number,
-  decision: 'approve' | 'reject',
-  note = '',
-) {
-  const result = await consoleApiPost<{ proposal: AITextSelfUpgradePromptProposal }>('/console/ai-text-self-upgrade', {
-    action: 'proposal_decide', proposal_id: proposalId, decision, note,
-  });
-  return result.proposal;
-}
-
 export function onConsoleAuthStateChange(listener: (session: Session | null) => void): () => void {
   const {
     data: { subscription },
