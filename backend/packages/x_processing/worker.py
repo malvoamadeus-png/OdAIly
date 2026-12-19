@@ -867,20 +867,25 @@ class XProcessingWorker:
             rule_evidence={"rule_set": rule_set, "rule_version": JUDGE_RULE_VERSIONS[rule_set], "prompt": prompt, "schema": schema,
                            "model": self.settings.judge_model, "reasoning_effort": self.settings.judge_reasoning_effort},
         )
-        raw_output = self._get_judge_ai_client().generate_text(
-            model=self.settings.judge_model,
-            prompt=prompt,
-            text_format=schema,
-            reasoning_effort=self.settings.judge_reasoning_effort,
-        )
-        self._record_attempt_response(raw_output)
-        route, discard_type = parse_judge_route(raw_output)
+        local_hit = self._try_local_judge(task, rule_set=rule_set, is_ai_judge=is_ai_judge)
+        if local_hit is not None:
+            raw_output, route, discard_type, model_name = local_hit
+        else:
+            raw_output = self._get_judge_ai_client().generate_text(
+                model=self.settings.judge_model,
+                prompt=prompt,
+                text_format=schema,
+                reasoning_effort=self.settings.judge_reasoning_effort,
+            )
+            self._record_attempt_response(raw_output)
+            route, discard_type = parse_judge_route(raw_output)
+            model_name = self.settings.judge_model
         if route == "discard":
             self._release_local_candidate_for_task(task.id, release_reason="discarded")
             self.repository.complete_judge_discard(
                 task.id,
                 discard_type=discard_type,
-                model=self.settings.judge_model,
+                model=model_name,
                 raw_output=raw_output,
                 rule_set=rule_set,
                 rule_version=JUDGE_RULE_VERSIONS[rule_set],
@@ -891,11 +896,74 @@ class XProcessingWorker:
             self.repository.complete_judge(
                 task.id,
                 news_type=route,
-                model=self.settings.judge_model,
+                model=model_name,
                 raw_output=raw_output,
                 rule_set=rule_set,
                 rule_version=JUDGE_RULE_VERSIONS[rule_set],
             )
+
+    def _try_local_judge(
+        self,
+        task: TaskRecord,
+        *,
+        rule_set: str,
+        is_ai_judge: bool,
+    ) -> tuple[str, str, str, str] | None:
+        from packages.local_classifier import (
+            build_local_raw_output,
+            decide_judge,
+            get_mode,
+            predict_remote,
+        )
+
+        mode = get_mode("ODAILY_LOCAL_JUDGE_MODE")
+        if mode == "off":
+            return None
+        # Keep MSX on LLM (very low volume) and restrict X head to tasks with matching rule schema.
+        head_map = {
+            "x": ("judge_x", ["regular", "onchain", "funding"], "daily_chatter"),
+            "competitor": ("judge_competitor", ["regular", "onchain", "funding"], "daily_chatter"),
+            "crypto_source": ("judge_crypto_source", ["non_mainstream_media"], "daily_chatter"),
+        }
+        spec = head_map.get(rule_set)
+        if spec is None:
+            return None
+        head_name, keep_routes, default_discard = spec
+        if rule_set == "x" and task.source != "x":
+            return None
+        record = {
+            "source": task.source,
+            "source_url": task.source_url or "",
+            "title": task.title or "",
+            "content": (task.content or "")[:2000],
+            "author": task.metadata.get("effective_author_name")
+            or task.metadata.get("author_display_name")
+            or task.metadata.get("author_username")
+            or "",
+            "site_display_name": task.metadata.get("site_display_name") or "",
+            "site_key": task.metadata.get("site_key") or "",
+            "content_format": task.metadata.get("content_format") or "",
+        }
+        prediction = predict_remote(head_name, record)
+        if prediction is None:
+            return None
+        decision = decide_judge(
+            prediction,
+            mode=mode,
+            keep_routes=keep_routes,
+            default_discard_type=default_discard,
+        )
+        if decision is None:
+            return None
+        route, discard_type = decision
+        raw_output = build_local_raw_output(
+            prediction=prediction,
+            mode=mode,
+            payload={"route": route, "discard_type": discard_type},
+        )
+        self._record_attempt_response(raw_output)
+        model_name = f"local-kd:{prediction.get('model_version')}:{head_name}"
+        return raw_output, route, discard_type, model_name
 
     def _run_jin10_judge(self, task: TaskRecord) -> None:
         prompt = self._get_prompt("jin10_judge")

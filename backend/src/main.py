@@ -125,6 +125,15 @@ def parse_args() -> argparse.Namespace:
     local_pipeline.add_argument("--host", default="127.0.0.1", help="Bind host. Defaults to 127.0.0.1.")
     local_pipeline.add_argument("--port", type=int, default=8776, help="Bind port. Defaults to 8776.")
 
+    local_classifier = subparsers.add_parser(
+        "local-classifier-server",
+        help="Run the shared local distilled ONNX classifier loopback server.",
+    )
+    local_classifier.add_argument("--host", default="127.0.0.1", help="Bind host. Defaults to 127.0.0.1.")
+    local_classifier.add_argument("--port", type=int, default=8788, help="Bind port. Defaults to 8788.")
+    local_classifier.add_argument("--model-dir", default=None, help="Override ODAILY_LOCAL_MODEL_DIR.")
+    local_classifier.add_argument("--threads", type=int, default=2, help="ONNX intra-op CPU threads. Defaults to 2.")
+
     self_upgrade_replay = subparsers.add_parser(
         "ai-text-self-upgrade-replay",
         help="Replay text and fact review cases inside an explicit ISO 8601 time window.",
@@ -1093,6 +1102,17 @@ def local_pipeline_server_command(args: argparse.Namespace) -> int:
         port=args.port,
     )
     return 0
+
+
+def local_classifier_server_command(args: argparse.Namespace) -> int:
+    from packages.local_classifier.server import run_server
+
+    return run_server(
+        host=args.host,
+        port=args.port,
+        model_dir=args.model_dir,
+        intra_op_threads=args.threads,
+    )
 
 
 def ai_text_self_upgrade_replay_command(args: argparse.Namespace) -> int:
@@ -2401,6 +2421,8 @@ def main() -> int:
             return editor_plugin_local_feed_status_command(args)
         if args.command == "local-pipeline-server":
             return local_pipeline_server_command(args)
+        if args.command == "local-classifier-server":
+            return local_classifier_server_command(args)
         if args.command == "ai-text-self-upgrade-replay":
             return ai_text_self_upgrade_replay_command(args)
         if args.command == "local-pipeline-skip-legacy":

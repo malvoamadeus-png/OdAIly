@@ -279,18 +279,43 @@ class ExternalMediaAlertWorker:
             self._run_bloomberg_domain_judge(task)
             return
         prompt = self._get_prompt(ALERT_PROMPT_KEY)
-        raw_output = self.ai_client.generate_text(
-            model=self.settings.domain_judge_model,
-            prompt=build_domain_prompt(task=task, prompt=prompt),
-            text_format=DOMAIN_JSON_SCHEMA,
-            reasoning_effort="none",
+        from packages.local_classifier import (
+            build_local_raw_output,
+            decide_alert_domain,
+            get_mode,
+            predict_remote,
         )
-        route, discard_reason = parse_domain_route(raw_output)
+
+        mode = get_mode("ODAILY_LOCAL_ALERT_MODE")
+        model_name = self.settings.domain_judge_model
+        raw_output: str | None = None
+        route: DomainJudgeRoute | None = None
+        discard_reason: DomainDiscardReason | None = None
+        if mode != "off":
+            prediction = predict_remote("alert_domain", self._local_classifier_record(task))
+            if prediction is not None:
+                local_decision = decide_alert_domain(prediction, mode=mode)
+                if local_decision is not None:
+                    route, discard_reason = local_decision  # type: ignore[assignment]
+                    raw_output = build_local_raw_output(
+                        prediction=prediction,
+                        mode=mode,
+                        payload={"route": route, "discard_reason": discard_reason},
+                    )
+                    model_name = f"local-kd:{prediction.get('model_version')}:alert_domain"
+        if raw_output is None or route is None or discard_reason is None:
+            raw_output = self.ai_client.generate_text(
+                model=self.settings.domain_judge_model,
+                prompt=build_domain_prompt(task=task, prompt=prompt),
+                text_format=DOMAIN_JSON_SCHEMA,
+                reasoning_effort="none",
+            )
+            route, discard_reason = parse_domain_route(raw_output)
         if route == "discard":
             self.repository.complete_domain_discard(
                 task.id,
                 prompt=prompt,
-                model=self.settings.domain_judge_model,
+                model=model_name,
                 raw_output=raw_output,
                 discard_reason=discard_reason,
             )
@@ -299,24 +324,52 @@ class ExternalMediaAlertWorker:
             task.id,
             route="crypto",
             prompt=prompt,
-            model=self.settings.domain_judge_model,
+            model=model_name,
             raw_output=raw_output,
         )
 
     def _run_bloomberg_domain_judge(self, task) -> None:
         prompt = self._get_prompt(BLOOMBERG_PROMPT_KEY)
-        raw_output = self.ai_client.generate_text(
-            model=self.settings.domain_judge_model,
-            prompt=build_bloomberg_domain_prompt(task=task, prompt=prompt),
-            text_format=BLOOMBERG_DOMAIN_JSON_SCHEMA,
-            reasoning_effort="none",
+        from packages.local_classifier import (
+            build_local_raw_output,
+            decide_alert_bloomberg,
+            get_mode,
+            predict_remote,
         )
-        eligible, categories = parse_bloomberg_domain_result(raw_output)
+
+        mode = get_mode("ODAILY_LOCAL_ALERT_MODE")
+        model_name = self.settings.domain_judge_model
+        raw_output: str | None = None
+        eligible: bool | None = None
+        categories: tuple[str, ...] = ()
+        if mode != "off":
+            prediction = predict_remote("alert_bloomberg", self._local_classifier_record(task))
+            if prediction is not None:
+                local_decision = decide_alert_bloomberg(prediction, mode=mode)
+                if local_decision is not None:
+                    eligible, categories = local_decision
+                    raw_output = build_local_raw_output(
+                        prediction=prediction,
+                        mode=mode,
+                        payload={
+                            "route": "eligible" if eligible else "discard",
+                            "categories": list(categories),
+                        },
+                    )
+                    model_name = f"local-kd:{prediction.get('model_version')}:alert_bloomberg"
+        if raw_output is None or eligible is None:
+            raw_output = self.ai_client.generate_text(
+                model=self.settings.domain_judge_model,
+                prompt=build_bloomberg_domain_prompt(task=task, prompt=prompt),
+                text_format=BLOOMBERG_DOMAIN_JSON_SCHEMA,
+                reasoning_effort="none",
+            )
+            eligible, categories = parse_bloomberg_domain_result(raw_output)
         if not eligible:
             self.repository.complete_domain_discard(
                 task.id,
                 prompt=prompt,
-                model=self.settings.domain_judge_model,
+                model=model_name,
                 raw_output=raw_output,
                 discard_reason="outside_watchlist",
             )
@@ -326,9 +379,20 @@ class ExternalMediaAlertWorker:
             route="bloomberg",
             categories=categories,
             prompt=prompt,
-            model=self.settings.domain_judge_model,
+            model=model_name,
             raw_output=raw_output,
         )
+
+    @staticmethod
+    def _local_classifier_record(task) -> dict[str, Any]:
+        return {
+            "source": task.source,
+            "source_url": task.source_url or "",
+            "title": task.title or "",
+            "content": str(task.metadata.get("excerpt") or task.content or "")[:1500],
+            "site_display_name": str(task.metadata.get("site_display_name") or ""),
+            "site_key": str(task.metadata.get("site_key") or ""),
+        }
 
     def _run_search(self, task) -> None:
         if self.search_embedding_service is None:
