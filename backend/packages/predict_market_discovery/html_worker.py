@@ -16,7 +16,7 @@ from packages.common.paths import get_paths
 from packages.common.storage import load_storage_settings
 from packages.newsflash_metadata import record_newsflash_delivery
 from packages.publisher.push_client import content_to_paragraph_html
-from packages.x_processing.ai_client import OpenAIResponsesClient
+from packages.x_processing.ai_client import OpenAIResponsesClient, generate_text_with_fallback
 from packages.x_processing.formatter import format_brief
 from packages.x_processing.models import DraftBrief
 
@@ -101,9 +101,17 @@ def process_pending(store: HtmlDiscoveryStore, *, send: bool = True) -> list[dic
                         "official_rules": detail["description"], "markets_and_rules": detail["markets"]}
             writer_model = (os.getenv("PREDICT_HTML_MODEL") or "").strip() or settings.writer_model
             writer_reasoning_effort = (os.getenv("PREDICT_HTML_REASONING_EFFORT") or "").strip() or settings.writer_reasoning_effort
-            raw = _writer_client(settings).generate_text(model=writer_model,
-                    prompt=PROMPT + "\n来源数据：\n" + json.dumps(material, ensure_ascii=False),
-                    text_format=SCHEMA, reasoning_effort=writer_reasoning_effort)
+            fallback_model = (os.getenv("PREDICT_HTML_FALLBACK_MODEL") or "").strip() or None
+            fallback_reasoning_effort = (os.getenv("PREDICT_HTML_FALLBACK_REASONING_EFFORT") or "").strip() or None
+            raw = generate_text_with_fallback(
+                _writer_client(settings),
+                primary_model=writer_model,
+                prompt=PROMPT + "\n来源数据：\n" + json.dumps(material, ensure_ascii=False),
+                text_format=SCHEMA,
+                reasoning_effort=writer_reasoning_effort,
+                fallback_model=fallback_model,
+                fallback_reasoning_effort=fallback_reasoning_effort,
+            ).raw_output
             result = json.loads(raw)
             if not isinstance(result, dict) or not isinstance(result.get("daily"), bool) or not isinstance(result.get("rules_complete"), bool):
                 raise ValueError("模型返回格式无效")
