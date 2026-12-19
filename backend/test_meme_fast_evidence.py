@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
@@ -134,3 +135,61 @@ def test_local_adapter_never_exposes_source_exception_text():
     assert bundle["status"] == "error"
     assert bundle["sourceDiagnostics"]["telegram"]["code"] == "collection_failed"
     assert "private-token-value" not in repr(bundle)
+
+
+def test_cleanup_stale_browser_metrics_removes_only_expired_pma_files(tmp_path):
+    profile = tmp_path / "profile"
+    metrics_dir = profile / "BrowserMetrics"
+    default_dir = profile / "Default"
+    metrics_dir.mkdir(parents=True)
+    default_dir.mkdir(parents=True)
+    stale = metrics_dir / "BrowserMetrics-OLD.pma"
+    fresh = metrics_dir / "BrowserMetrics-NEW.pma"
+    other = metrics_dir / "keep.txt"
+    cookies = default_dir / "Cookies"
+    for path in (stale, fresh, other, cookies):
+        path.write_bytes(b"data")
+
+    now = 10_000.0
+    os.utime(stale, (now - 3601.0, now - 3601.0))
+    os.utime(fresh, (now - 600.0, now - 600.0))
+    os.utime(other, (now - 7200.0, now - 7200.0))
+    os.utime(cookies, (now - 7200.0, now - 7200.0))
+
+    removed = fast_evidence._cleanup_stale_browser_metrics(profile, now=now)
+
+    assert removed == 1
+    assert not stale.exists()
+    assert fresh.exists()
+    assert other.exists()
+    assert cookies.exists()
+
+
+def test_fomo_cleans_stale_browser_metrics_around_chromium_session(tmp_path):
+    profile = tmp_path / "profile"
+    metrics_dir = profile / "BrowserMetrics"
+    metrics_dir.mkdir(parents=True)
+    stale = metrics_dir / "BrowserMetrics-STALE.pma"
+    stale.write_bytes(b"x")
+    old_ts = fast_evidence.time.time() - 7200.0
+    os.utime(stale, (old_ts, old_ts))
+
+    page = MagicMock()
+    page.url = fast_evidence.FOMO_ENTRY_URL
+    browser_context = MagicMock()
+    browser_context.pages = [page]
+    playwright = MagicMock()
+    playwright.chromium.launch_persistent_context.return_value = browser_context
+
+    with patch.object(fast_evidence, "_fomo_profile_dir", return_value=profile), patch.object(
+        fast_evidence, "exclusive_browser", return_value=nullcontext()
+    ), patch("playwright.sync_api.sync_playwright", return_value=nullcontext(playwright)), patch.object(
+        fast_evidence,
+        "_fomo_page_fetch",
+        return_value={"nativeAvailable": True, "ok": False, "status": 401},
+    ):
+        result = fast_evidence._collect_fomo("bsc", ADDRESS)
+
+    assert result["diagnostic"]["status"] == "login_required"
+    assert not stale.exists()
+    browser_context.close.assert_called_once()

@@ -37,6 +37,7 @@ FOMO_NETWORK_IDS = {
     "solana": 1399811149,
 }
 HEAVY_RESOURCE_TYPES = {"image", "media", "font"}
+BROWSER_METRICS_MAX_AGE_SECONDS = 3600.0
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -237,6 +238,35 @@ def _ensure_profile_dir(profile_dir: Path) -> None:
         profile_dir.chmod(0o700)
 
 
+def _cleanup_stale_browser_metrics(
+    profile_dir: Path,
+    *,
+    max_age_seconds: float = BROWSER_METRICS_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> int:
+    """Remove stale Chromium BrowserMetrics-*.pma telemetry files without touching profile state."""
+    metrics_dir = profile_dir / "BrowserMetrics"
+    if not metrics_dir.is_dir():
+        return 0
+    cutoff = (time.time() if now is None else now) - max(float(max_age_seconds), 0.0)
+    removed = 0
+    try:
+        entries = list(metrics_dir.glob("BrowserMetrics-*.pma"))
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            if entry.stat().st_mtime > cutoff:
+                continue
+            entry.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _browser_lock_timeout_seconds() -> float:
     return _float_env("MEME_BROWSER_LOCK_TIMEOUT_SECONDS", 90, minimum=1.0)
 
@@ -416,6 +446,7 @@ def _collect_fomo(chain: str, contract: str, *, deadline: float | None = None) -
                 }
                 if hasattr(os, "geteuid") and os.geteuid() == 0:
                     launch_kwargs["args"] = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+                _cleanup_stale_browser_metrics(profile_dir)
                 context = playwright.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
                 try:
                     page = context.pages[0] if context.pages else context.new_page()
@@ -486,6 +517,7 @@ def _collect_fomo(chain: str, contract: str, *, deadline: float | None = None) -
                     if context is not None:
                         context.close()
                         context = None
+                    _cleanup_stale_browser_metrics(profile_dir)
     except BrowserLockTimeout:
         return _fomo_error("browser_busy", started)
     except Exception:
