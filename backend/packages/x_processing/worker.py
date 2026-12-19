@@ -1367,11 +1367,7 @@ class XProcessingWorker:
             subject_names=load_known_title_subject_names(),
         )
         include_priority = task.source == EVENT_TRACKING_SOURCE
-        reasoning_effort = (
-            self.settings.hyperliquid_writer_reasoning_effort
-            if task.source == HYPERLIQUID_SOURCE
-            else self.settings.writer_reasoning_effort
-        )
+        reasoning_effort = resolve_writer_reasoning_effort(task, self.settings)
         input_prompt = build_structured_writer_prompt(
             task=task,
             prompt=prompt,
@@ -2065,6 +2061,14 @@ def is_non_x_media_writer_task(task: TaskRecord) -> bool:
     """Whether writer2 should append the source-site attribution suffix."""
 
     return is_non_mainstream_media_task(task) or is_ai_source_task(task) or is_mainstream_media_task(task)
+
+
+def resolve_writer_reasoning_effort(task: TaskRecord, settings: XProcessingSettings) -> str:
+    if task.source == HYPERLIQUID_SOURCE:
+        return settings.hyperliquid_writer_reasoning_effort
+    if is_non_x_media_writer_task(task) and settings.media_writer_reasoning_effort:
+        return settings.media_writer_reasoning_effort
+    return settings.writer_reasoning_effort
 
 
 def is_jin10_task(task: TaskRecord) -> bool:

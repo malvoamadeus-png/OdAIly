@@ -743,3 +743,47 @@ def test_search_cache_and_embedding_service_batch_lookup_and_dedup(tmp_path: Pat
     assert orig_get_embeddings(
         [(document_cache_key(docs[2]), "test-emb", content_hash(docs[2].embedding_text))]
     )[(document_cache_key(docs[2]), "test-emb", content_hash(docs[2].embedding_text))] == embedded[3][1]
+
+
+def test_resolve_writer_reasoning_effort_overrides_media_sources(monkeypatch) -> None:
+    from packages.common.config import XProcessingSettings, load_x_processing_settings
+    from packages.x_processing.models import (
+        AI_SOURCE,
+        HYPERLIQUID_SOURCE,
+        MAINSTREAM_MEDIA_SOURCE,
+        NON_MAINSTREAM_MEDIA_SOURCE,
+    )
+    from packages.x_processing.worker import resolve_writer_reasoning_effort
+
+    def make_task(source: str) -> TaskRecord:
+        return TaskRecord(
+            id=1,
+            source=source,
+            source_item_id=f"{source}-1",
+            source_url="https://example.test/item",
+            title="Title",
+            content="Body",
+            status="deduped",
+        )
+
+    settings = XProcessingSettings(
+        writer_reasoning_effort="max",
+        media_writer_reasoning_effort="high",
+        hyperliquid_writer_reasoning_effort="high",
+    )
+    assert resolve_writer_reasoning_effort(make_task(NON_MAINSTREAM_MEDIA_SOURCE), settings) == "high"
+    assert resolve_writer_reasoning_effort(make_task(AI_SOURCE), settings) == "high"
+    assert resolve_writer_reasoning_effort(make_task(MAINSTREAM_MEDIA_SOURCE), settings) == "high"
+    assert resolve_writer_reasoning_effort(make_task("x"), settings) == "max"
+    assert resolve_writer_reasoning_effort(make_task("blockbeats"), settings) == "max"
+    assert resolve_writer_reasoning_effort(make_task(HYPERLIQUID_SOURCE), settings) == "high"
+
+    inherited = XProcessingSettings(writer_reasoning_effort="max", media_writer_reasoning_effort=None)
+    assert resolve_writer_reasoning_effort(make_task(NON_MAINSTREAM_MEDIA_SOURCE), inherited) == "max"
+
+    monkeypatch.setenv("X_PROCESS_WRITER_REASONING_EFFORT", "max")
+    monkeypatch.delenv("X_PROCESS_MEDIA_WRITER_REASONING_EFFORT", raising=False)
+    assert load_x_processing_settings().media_writer_reasoning_effort is None
+
+    monkeypatch.setenv("X_PROCESS_MEDIA_WRITER_REASONING_EFFORT", " high ")
+    assert load_x_processing_settings().media_writer_reasoning_effort == "high"

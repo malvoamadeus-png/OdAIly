@@ -337,6 +337,7 @@ class XProcessingSettings(BaseModel):
     judge_reasoning_effort: str = "low"
     writer_model: str = DEFAULT_GPT_WRITER_MODEL
     writer_reasoning_effort: str = "medium"
+    media_writer_reasoning_effort: str | None = None
     writer_fallback_model: str | None = None
     writer_fallback_reasoning_effort: str | None = None
     hyperliquid_writer_reasoning_effort: str = "high"
@@ -490,6 +491,9 @@ def load_x_processing_settings() -> XProcessingSettings:
         "judge_reasoning_effort": os.getenv("X_PROCESS_JUDGE_REASONING_EFFORT") or "low",
         "writer_model": _llm_writer_model("X_PROCESS_WRITER_MODEL"),
         "writer_reasoning_effort": os.getenv("X_PROCESS_WRITER_REASONING_EFFORT") or "medium",
+        "media_writer_reasoning_effort": (
+            (os.getenv("X_PROCESS_MEDIA_WRITER_REASONING_EFFORT") or "").strip() or None
+        ),
         "writer_fallback_model": (os.getenv("X_PROCESS_WRITER_FALLBACK_MODEL") or "").strip() or None,
         "writer_fallback_reasoning_effort": (
             (os.getenv("X_PROCESS_WRITER_FALLBACK_REASONING_EFFORT") or "").strip() or None
