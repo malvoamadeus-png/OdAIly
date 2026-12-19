@@ -11,6 +11,12 @@ model_list:
       api_base: os.environ/OPENAI_RELAY_BASE_URL
       api_key: os.environ/OPENAI_RELAY_API_KEY
 
+  - model_name: gpt-6.2-sol
+    litellm_params:
+      model: openai/gpt-6.2-sol
+      api_base: os.environ/OPENAI_RELAY_BASE_URL
+      api_key: os.environ/OPENAI_RELAY_API_KEY
+
   - model_name: odaily-gpt-writer
     litellm_params:
       model: openai/gpt-6-luna

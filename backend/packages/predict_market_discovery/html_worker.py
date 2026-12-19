@@ -99,9 +99,11 @@ def process_pending(store: HtmlDiscoveryStore, *, send: bool = True) -> list[dic
             detail["markets"] = _market_rules(row["slug"])
             material = {"title": row["title"], "slug": row["slug"], "category": node,
                         "official_rules": detail["description"], "markets_and_rules": detail["markets"]}
-            raw = _writer_client(settings).generate_text(model=settings.writer_model,
+            writer_model = (os.getenv("PREDICT_HTML_MODEL") or "").strip() or settings.writer_model
+            writer_reasoning_effort = (os.getenv("PREDICT_HTML_REASONING_EFFORT") or "").strip() or settings.writer_reasoning_effort
+            raw = _writer_client(settings).generate_text(model=writer_model,
                     prompt=PROMPT + "\n来源数据：\n" + json.dumps(material, ensure_ascii=False),
-                    text_format=SCHEMA, reasoning_effort=settings.writer_reasoning_effort)
+                    text_format=SCHEMA, reasoning_effort=writer_reasoning_effort)
             result = json.loads(raw)
             if not isinstance(result, dict) or not isinstance(result.get("daily"), bool) or not isinstance(result.get("rules_complete"), bool):
                 raise ValueError("模型返回格式无效")

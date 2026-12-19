@@ -54,9 +54,9 @@
 | **DeepSeek-Flash 写稿与分层筛选/审查** | | | | |
 | `local-pipeline` 写稿 `write` | `:4000` `odaily-deepseek-auditor` (`deepseek-flash`，当前场景 C 切出) | `max` | LiteLLM 重试 | `X_PROCESS_WRITER_MODEL` / `X_PROCESS_WRITER_REASONING_EFFORT=max` |
 | `odaily-editor-plugin-api` 手动生成 | `:4000` 外媒常速继承 `X_PROCESS_WRITER_MODEL`；X 常速/快速走 `odaily-deepseek-fast` | `medium` / `low` | LiteLLM 重试 | `X_PROCESS_WRITER_MODEL` / `EDITOR_PLUGIN_QUICK_GENERATE_WRITER_MODEL` |
-| `odaily-business-telegram` | `:4000` `odaily-deepseek-auditor` | `low` | LiteLLM 重试 | `BUSINESS_NEWS_MODEL` |
-| `odaily-meme-scanner` 终稿写作 | `:4000` `odaily-deepseek-auditor`（叙事调研另走 `:8318` `grok-4.5`） | `max` | LiteLLM 重试 | `MEME_FAST_WRITER_MODEL` / `MEME_FAST_WRITER_BASE_URL` / `MEME_FAST_WRITER_REASONING_EFFORT=max` |
-| `odaily-predict-html` | `:4000` 继承 `X_PROCESS_WRITER_MODEL` (`odaily-deepseek-auditor`) | `max` | LiteLLM 重试 | 复用 `X_PROCESS_WRITER_MODEL` |
+| `odaily-business-telegram` | `:4000` `gpt-6-luna` | 关思考（`none`） | 自动回退 `:4000` `odaily-deepseek-auditor` (`max`) | `BUSINESS_NEWS_MODEL` / `BUSINESS_NEWS_REASONING_EFFORT=none` / `BUSINESS_NEWS_FALLBACK_*` |
+| `odaily-meme-scanner` 终稿写作 | `:4000` `gpt-6.2-sol`（叙事调研另走 `:8318` `grok-4.5`） | `high` | 自动回退 `:4000` `odaily-deepseek-auditor` (`max`) | `MEME_FAST_WRITER_MODEL` / `MEME_FAST_WRITER_BASE_URL` / `MEME_FAST_WRITER_REASONING_EFFORT=high` / `MEME_FAST_WRITER_FALLBACK_*` |
+| `odaily-predict-html` | `:4000` `gpt-6.1-terra` | 关思考（`none`） | —（未设 fallback） | `PREDICT_HTML_MODEL` / `PREDICT_HTML_REASONING_EFFORT=none`（未配置时复用 `X_PROCESS_WRITER_*`） |
 | `odaily-editor-plugin-api` 浮士德 | `:8317` `gpt-6.1-terra`（**仅 `04:30–08:30` 北京时间窗口执行**） | 文本 `medium` / 事实与归纳 `high` | 自动回退 `:4000` `odaily-deepseek-auditor` (`max`)；归纳下次锚定两天后 `05:00` | `AI_TEXT_SELF_UPGRADE_MODEL` / `AI_TEXT_SELF_UPGRADE_FALLBACK_*` / `AI_TEXT_SELF_UPGRADE_OPENAI_*` |
 | `local-pipeline` 价值初判 `judge` | `:4000` `odaily-deepseek-review` (`deepseek-flash`) | `high` | LiteLLM 重试 | `X_PROCESS_JUDGE_MODEL` / `X_PROCESS_JUDGE_REASONING_EFFORT=high` / `X_PROCESS_JUDGE_OMIT_REASONING_EFFORT=false` |
 | `local-pipeline` & 插件 `search_ai_review` | `:4000` `odaily-deepseek-fast` (`deepseek-flash`) | 关思考（`none` -> `thinking: disabled`） | LiteLLM 重试 | `SEARCH_AI_REVIEW_MODEL` / `SEARCH_AI_REVIEW_OPENAI_BASE_URL` / `SEARCH_AI_REVIEW_OMIT_REASONING_EFFORT=false` / `SEARCH_AI_REVIEW_OMIT_RESPONSE_FORMAT=false` |

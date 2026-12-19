@@ -191,12 +191,14 @@ class BusinessNewsProcessor:
         model: str,
         push_client: PushClient,
         feed_writer: LocalEditorPluginFeedWriter,
+        reasoning_effort: str = "low",
         fallback_model: str | None = None,
         fallback_reasoning_effort: str | None = None,
     ) -> None:
         self.repository = repository
         self.ai_client = ai_client
         self.model = model
+        self.reasoning_effort = (reasoning_effort or "low").strip() or "low"
         self.fallback_model = (fallback_model or "").strip() or None
         self.fallback_reasoning_effort = (fallback_reasoning_effort or "").strip() or None
         self.push_client = push_client
@@ -348,7 +350,7 @@ class BusinessNewsProcessor:
             primary_model=self.model,
             prompt=prompt,
             text_format=BUSINESS_NEWS_JSON_SCHEMA,
-            reasoning_effort="low",
+            reasoning_effort=self.reasoning_effort,
             fallback_model=self.fallback_model,
             fallback_reasoning_effort=self.fallback_reasoning_effort,
         )
@@ -515,6 +517,7 @@ def build_business_telegram_worker() -> BusinessTelegramWorker:
         repository=repository,
         ai_client=ai_client,
         model=os.getenv("BUSINESS_NEWS_MODEL") or settings.writer_model or DEFAULT_GPT_WRITER_MODEL,
+        reasoning_effort=os.getenv("BUSINESS_NEWS_REASONING_EFFORT") or "low",
         fallback_model=os.getenv("BUSINESS_NEWS_FALLBACK_MODEL") or None,
         fallback_reasoning_effort=os.getenv("BUSINESS_NEWS_FALLBACK_REASONING_EFFORT") or None,
         push_client=push_client,
