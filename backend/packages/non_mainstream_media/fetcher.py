@@ -720,6 +720,12 @@ def fetch_routed_payload(url: str, *, timeout_seconds: float, route: str = "dire
     if route == "direct":
         return fetch_html(url, timeout_seconds=timeout_seconds, max_attempts=1, encoding="utf-8")
     headers = {"Accept": "text/plain", "X-Respond-With": "html"}
+    if route == "jina_scoped":
+        headers = {
+            "Accept": "application/json",
+            "X-Respond-With": "markdown",
+            "X-Target-Selector": ".article-content-wrapper > div.document-body",
+        }
     if route == "jina_fresh":
         headers.update({"X-No-Cache": "true", "X-Engine": "auto"})
     return fetch_html(
@@ -891,7 +897,7 @@ def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_
     if site.site_key != "forbes_digital_assets":
         url = url.rstrip("/")
     if site.site_key == "coindesk":
-        parser, routes = parse_coindesk_article, [(url, "jina"), (url, "direct"), (url, "jina_fresh")]
+        parser, routes = parse_coindesk_article, [(url, "jina"), (url, "jina_scoped"), (url, "direct"), (url, "jina_fresh")]
     elif site.site_key == "decrypt":
         parser, routes = parse_decrypt_article, [(url, "direct"), (url + "?amp=1", "direct"), (url, "jina"), (url, "jina_fresh")]
     elif site.site_key == "prnewswire_apac":
@@ -903,7 +909,8 @@ def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_
     for request_url, route in routes:
         try:
             html = fetch_routed_payload(request_url, timeout_seconds=timeout_seconds, route=route)
-            article = parser(html, page_url=page.detail_url, source_item_id=page.source_item_id)
+            parse = parse_coindesk_scoped_jina_article if route == "jina_scoped" else parser
+            article = parse(html, page_url=page.detail_url, source_item_id=page.source_item_id)
             article = apply_discovery_page_fallback(article, page)
             if not article.content or article.title == article.canonical_url or not article.published_at:
                 raise ValueError("article body is empty or article metadata is incomplete")
@@ -916,6 +923,34 @@ def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_
         except Exception as exc:
             errors.append(f"{route}: {exc}")
     raise RuntimeError("article body is empty or unavailable: " + "; ".join(errors))
+
+
+def parse_coindesk_scoped_jina_article(payload: str, *, page_url: str, source_item_id: str) -> ParsedArticle:
+    data = json.loads(payload).get("data") or {}
+    metadata = data.get("metadata") or {}
+    canonical = normalize_url(str(metadata.get("parsely-link") or data.get("finalUrl") or ""))
+    title = clean_inline_text(str(metadata.get("content_title") or metadata.get("parsely-title") or data.get("title") or ""))
+    published = str(metadata.get("parsely-pub-date") or "")
+    published_at = parse_published_at(published)
+    content = str(data.get("content") or "")
+    # Reader's target selector limits the Markdown to the real article body blocks.
+    # Remove external link destinations while keeping their visible text.
+    content = re.sub(r"!\[[^\]]*\]\([^\n]+?\)", "", content)
+    content = re.sub(r"\[([^\]\n]+)\]\(https?://[^\s)]+\)", r"\1", content)
+    content = re.sub(r"(?m)^#{1,6}\s+", "", content)
+    body = clean_body_text(content)
+    if data.get("httpStatus") != 200 or not is_coindesk_article_url(canonical) or not title or not published_at or len(body) < 200:
+        raise ValueError("article body is empty or scoped CoinDesk metadata is incomplete")
+    if re.search(r"(?i)vercel security checkpoint|failed to verify your browser|access denied", title + "\n" + body[:300]):
+        raise ValueError("scoped CoinDesk response is a verification page")
+    return ParsedArticle(
+        source_item_id, canonical, title, body, published_at,
+        author_names=normalize_string_list(metadata.get("parsely-author")),
+        excerpt=clean_inline_text(str(metadata.get("description") or data.get("description") or "")) or None,
+        content_format="coindesk_article",
+        raw_payload={"page_url": page_url, "canonical_url": canonical},
+        metadata={"canonical_url": canonical, "published_at_raw": published},
+    )
 
 
 def request_headers_for_url(url: str) -> dict[str, str]:

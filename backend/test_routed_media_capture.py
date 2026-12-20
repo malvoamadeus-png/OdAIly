@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 from datetime import UTC, datetime
 from html import escape
+import json
 
 import pytest
 
@@ -39,7 +40,7 @@ def test_coindesk_sitemap_reads_article_link_and_uses_real_body(monkeypatch):
         calls.append((url, route))
         if "sitemap" in url:
             return xml
-        if route == "jina":
+        if route in {"jina", "jina_scoped"}:
             return '<html><head><title>Vercel Security Checkpoint</title></head><main><p>Verify your browser</p></main></html>'
         if route == "direct":
             raise RuntimeError("403")
@@ -56,7 +57,24 @@ def test_coindesk_sitemap_reads_article_link_and_uses_real_body(monkeypatch):
     article = fetcher.fetch_article(site, pages[0], timeout_seconds=1)
     assert article.content.splitlines() == ["First paragraph.", "Second paragraph."]
     assert article.metadata["capture_route"] == "jina_fresh"
-    assert [route for _, route in calls] == ["jina_fresh", "jina", "direct", "jina_fresh"]
+    assert [route for _, route in calls] == ["jina_fresh", "jina", "jina_scoped", "direct", "jina_fresh"]
+
+
+def test_coindesk_scoped_reader_preserves_body_without_link_destinations(monkeypatch):
+    body = "The article reports [verified details](https://example.com/report). " * 8
+    payload = json.dumps({"data": {"httpStatus": 200, "title": "Sample article", "finalUrl": COINDESK_URL, "content": body,
+        "metadata": {"parsely-link": COINDESK_URL, "parsely-pub-date": NOW.isoformat()}}})
+
+    def read(url, *, timeout_seconds, route="direct"):
+        if route == "jina":
+            return "<html><p>Security Checkpoint</p></html>"
+        return payload
+
+    monkeypatch.setattr(fetcher, "fetch_routed_payload", read)
+    article = fetcher.fetch_article(fetcher.get_site_registry()["coindesk"], DiscoveredPage(COINDESK_URL, COINDESK_URL), timeout_seconds=1)
+    assert article.metadata["capture_route"] == "jina_scoped"
+    assert "verified details" in article.content
+    assert "https://example.com/report" not in article.content
 
 
 def test_decrypt_amp_fallback_and_original_canonical(monkeypatch):
