@@ -7,9 +7,10 @@ import time
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import replace
+from collections import Counter
 from datetime import UTC, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, quote, urljoin, urlparse, urlunparse
 
 import requests
@@ -43,16 +44,20 @@ A16Z_CONTENT_TYPES = {"article", "podcast", "videos", "listicles", "papers"}
 A16Z_BASE_URL = "https://a16zcrypto.com"
 COINDESK_BASE_URL = "https://www.coindesk.com"
 COINDESK_FEED_URL = "https://www.coindesk.com/arc/outboundfeeds/rss/"
+COINDESK_NEWS_SITEMAP_URL = "https://www.coindesk.com/arc/outboundfeeds/news-sitemap-index"
+COINDESK_FEEDLY_URL = "https://feedly.com/v3/streams/contents?streamId=feed%2Fhttps%3A%2F%2Fwww.coindesk.com%2Farc%2Foutboundfeeds%2Frss&count=50"
 COINTELEGRAPH_BASE_URL = "https://cointelegraph.com"
 COINTELEGRAPH_GOOGLE_NEWS_SITEMAP_URL = "https://cointelegraph.com/sitemap/google-news.xml"
 COINTELEGRAPH_FEED_URL = "https://cointelegraph.com/rss"
 DECRYPT_BASE_URL = "https://decrypt.co"
 DECRYPT_FEED_URL = "https://decrypt.co/feed"
+DECRYPT_NEWS_SITEMAP_URL = "https://decrypt.co/news-sitemap.xml"
 NEWS_BITCOIN_BASE_URL = "https://news.bitcoin.com"
 NEWS_BITCOIN_FEED_URL = "https://news.bitcoin.com/feed/"
 FORBES_BASE_URL = "https://www.forbes.com"
 FORBES_SECTION_URL = "https://www.forbes.com/sites/digital-assets/"
 FORBES_FEED_URL = "https://www.forbes.com/sites/digital-assets/feed/"
+FORBES_NEWS_SITEMAP_URL = "https://www.forbes.com/news_sitemap.xml"
 HK01_BASE_URL = "https://www.hk01.com"
 JINA_PROXY_URL_PREFIX = "https://r.jina.ai/http://"
 TETHER_BASE_URL = "https://tether.io"
@@ -90,6 +95,11 @@ BUSINESS_INSIDER_BASE_URL = "https://www.businessinsider.com"
 BUSINESS_INSIDER_LATEST_URL = "https://www.businessinsider.com/latest"
 PRNEWSWIRE_APAC_BASE_URL = "https://www.prnewswire.com/apac/news-releases/news-releases-list/"
 PRNEWSWIRE_APAC_LIST_URL = f"{PRNEWSWIRE_APAC_BASE_URL}?pagesize=100"
+PRNEWSWIRE_APAC_RSS_URL = "https://www.prnewswire.com/apac/rss/news-releases-list.rss"
+PRNEWSWIRE_APAC_SITEMAP_URL = "https://www.prnewswire.com/apac/sitemap-news.xml?page=1"
+PRNEWSWIRE_ASIA_RSS_URL = "https://en.prnasia.com/story/industry-group/all-0.rss"
+PRNEWSWIRE_ASIA_APAC_LIST_URL = "https://en.prnasia.com/apac_releases/recent_0.shtml"
+ROUTED_MEDIA_SITES = frozenset({"coindesk", "decrypt", "forbes_digital_assets", "prnewswire_apac"})
 TREASURY_BASE_URL = "https://home.treasury.gov"
 TREASURY_PRESS_RELEASES_URL = f"{TREASURY_BASE_URL}/news/press-releases"
 WSJ_BASE_URL = "https://www.wsj.com"
@@ -178,6 +188,7 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         list_url=FORBES_FEED_URL,
         capture_method="html_request",
         pipeline_mode="write_flow",
+        interval_seconds=30,
     ),
     "hk01_virtual_assets": SiteDefinition(
         site_key="hk01_virtual_assets",
@@ -272,6 +283,7 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         capture_method="html_request",
         pipeline_mode="write_flow",
         source_group=SOURCE_GROUP_MIXED_SOURCE,
+        interval_seconds=30,
     ),
     "treasury_press_releases": SiteDefinition(
         site_key="treasury_press_releases",
@@ -354,12 +366,11 @@ def fetch_discovered_pages(
     max_attempts: int = 3,
     backoff_seconds: float = 1.0,
 ) -> list[DiscoveredPage]:
+    if site.site_key in ROUTED_MEDIA_SITES:
+        return fetch_routed_discovery(site, timeout_seconds=timeout_seconds)
     if site.site_key == "a16z_crypto_posts":
         html = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         return discover_a16z_pages(html, base_url=site.homepage_url)
-    if site.site_key == "coindesk":
-        xml = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
-        return discover_coindesk_pages(xml, base_url=site.homepage_url)
     if site.site_key == "cointelegraph":
         return fetch_cointelegraph_discovered_pages(
             site,
@@ -367,15 +378,9 @@ def fetch_discovered_pages(
             max_attempts=max_attempts,
             backoff_seconds=backoff_seconds,
         )
-    if site.site_key == "decrypt":
-        xml = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
-        return discover_decrypt_pages(xml, base_url=site.homepage_url)
     if site.site_key == "news_bitcoin":
         xml = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         return discover_news_bitcoin_pages(xml, base_url=site.homepage_url)
-    if site.site_key == "forbes_digital_assets":
-        xml = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
-        return discover_forbes_pages(xml, base_url=site.homepage_url)
     if site.site_key == "hk01_virtual_assets":
         html = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         return discover_hk01_pages(html, base_url=site.homepage_url)
@@ -409,15 +414,6 @@ def fetch_discovered_pages(
     if site.site_key == "businessinsider_latest":
         html = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         return discover_businessinsider_pages(html, base_url=site.homepage_url)
-    if site.site_key == "prnewswire_apac":
-        html = fetch_html(
-            site.list_url,
-            timeout_seconds=timeout_seconds,
-            max_attempts=max_attempts,
-            backoff_seconds=backoff_seconds,
-            encoding="utf-8",
-        )
-        return discover_prnewswire_pages(html, base_url=site.homepage_url)
     if site.site_key == "treasury_press_releases":
         html = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         return discover_treasury_press_release_pages(html, base_url=site.homepage_url)
@@ -496,25 +492,18 @@ def fetch_article(
     max_attempts: int = 3,
     backoff_seconds: float = 1.0,
 ) -> ParsedArticle:
+    if site.site_key in ROUTED_MEDIA_SITES:
+        return fetch_routed_article(site, page, timeout_seconds=timeout_seconds)
     article: ParsedArticle
     if site.site_key == "a16z_crypto_posts":
         html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         article = parse_a16z_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
-    elif site.site_key == "coindesk":
-        html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
-        article = parse_coindesk_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
     elif site.site_key == "cointelegraph":
         html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         article = parse_cointelegraph_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
-    elif site.site_key == "decrypt":
-        html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
-        article = parse_decrypt_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
     elif site.site_key == "news_bitcoin":
         html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         article = parse_news_bitcoin_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
-    elif site.site_key == "forbes_digital_assets":
-        html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
-        article = parse_forbes_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
     elif site.site_key == "hk01_virtual_assets":
         html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         article = parse_hk01_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
@@ -553,15 +542,6 @@ def fetch_article(
     elif site.site_key == "businessinsider_latest":
         html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         article = parse_businessinsider_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
-    elif site.site_key == "prnewswire_apac":
-        html = fetch_html(
-            page.detail_url,
-            timeout_seconds=timeout_seconds,
-            max_attempts=max_attempts,
-            backoff_seconds=backoff_seconds,
-            encoding="utf-8",
-        )
-        article = parse_prnewswire_article(html, page_url=page.detail_url, source_item_id=page.source_item_id)
     elif site.site_key == "treasury_press_releases":
         html = fetch_html(page.detail_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         article = parse_treasury_press_release(html, page_url=page.detail_url, source_item_id=page.source_item_id)
@@ -642,13 +622,15 @@ def fetch_html(
     max_attempts: int = 3,
     backoff_seconds: float = 1.0,
     encoding: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> str:
+    request_headers = headers or request_headers_for_url(url)
     if _should_use_proxy_for_url(url):
         pool: ProxyPool = _PROXY_CTX.pool
         try:
             response, proxy_used = pool.request_get(
                 url,
-                headers=request_headers_for_url(url),
+                headers=request_headers,
                 timeout_seconds=timeout_seconds,
             )
             _PROXY_CTX.last_proxy_used = proxy_used
@@ -660,7 +642,7 @@ def fetch_html(
     last_error: Exception | None = None
     for attempt in range(1, max(1, max_attempts) + 1):
         try:
-            response = requests.get(url, headers=request_headers_for_url(url), timeout=timeout_seconds)
+            response = requests.get(url, headers=request_headers, timeout=timeout_seconds)
             response.raise_for_status()
             if encoding:
                 response.encoding = encoding
@@ -731,6 +713,209 @@ def fetch_html_with_fallbacks(
 
 def build_jina_proxy_url(url: str) -> str:
     return f"{JINA_PROXY_URL_PREFIX}{url}"
+
+
+def fetch_routed_payload(url: str, *, timeout_seconds: float, route: str = "direct") -> str:
+    """One bounded attempt per route; validation determines whether to try the next."""
+    if route == "direct":
+        return fetch_html(url, timeout_seconds=timeout_seconds, max_attempts=1, encoding="utf-8")
+    headers = {"Accept": "text/plain", "X-Respond-With": "html"}
+    if route == "jina_fresh":
+        headers.update({"X-No-Cache": "true", "X-Engine": "auto"})
+    return fetch_html(
+        f"https://r.jina.ai/{url}", timeout_seconds=timeout_seconds,
+        max_attempts=1, encoding="utf-8", headers=headers,
+    )
+
+
+def discover_news_sitemap_pages(xml: str, *, matches_url: Callable[[str], bool]) -> list[DiscoveredPage]:
+    root = ET.fromstring(xml)
+    if root.tag.split("}")[-1] != "urlset":
+        raise ValueError("invalid news sitemap: missing urlset")
+    pages: dict[str, DiscoveredPage] = {}
+    for entry in root.findall("{*}url"):
+        link = clean_inline_text(entry.findtext("{*}loc", default=""))
+        title = clean_inline_text(entry.findtext("{*}news/{*}title", default=""))
+        published = clean_inline_text(entry.findtext("{*}news/{*}publication_date", default=""))
+        if not link or not title:
+            continue
+        url = normalize_url(link)
+        if matches_url(url):
+            pages[url] = DiscoveredPage(url, url, title=title, published_at=parse_published_at(published), published_at_raw=published)
+    return list(pages.values())
+
+
+def is_coindesk_article_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return (
+        parsed.hostname in {"www.coindesk.com", "coindesk.com"}
+        and bool(re.search(r"/\d{4}/\d{2}/\d{2}/[^/]+", parsed.path))
+        and not re.search(r"/(?:tv|video|podcasts?|livewire)/", parsed.path)
+    )
+
+
+def discover_coindesk_feedly_pages(payload: str) -> list[DiscoveredPage]:
+    data = json.loads(payload)
+    pages = []
+    for item in data.get("items", []):
+        title = clean_inline_text(str(item.get("title") or ""))
+        published = parse_unix_timestamp(item.get("published"))
+        for alternate in item.get("alternate", []):
+            url = normalize_url(str(alternate.get("href") or ""))
+            if title and published and is_coindesk_article_url(url):
+                pages.append(DiscoveredPage(url, url, title=title, published_at=published))
+                break
+    return pages
+
+
+def merge_discovery_pages(*groups: list[DiscoveredPage]) -> list[DiscoveredPage]:
+    unique: dict[str, DiscoveredPage] = {}
+    for group in groups:
+        for page in group:
+            unique.setdefault(page.source_item_id, page)
+    return sorted(unique.values(), key=lambda page: page.published_at or datetime.min.replace(tzinfo=UTC), reverse=True)
+
+
+def enrich_prnewswire_asia_content(pages: list[DiscoveredPage], rss: str, regional_list: str) -> list[DiscoveredPage]:
+    """Attach only uniquely matched English releases confirmed by the Asia APAC list."""
+    soup = BeautifulSoup(regional_list, "html.parser")
+    regional_ids = {
+        match.group(1)
+        for anchor in soup.select("a[href]")
+        if (match := re.search(r"/releases/apac/[^/]+-(\d+)\.shtml", str(anchor.get("href") or "")))
+    }
+    candidates: dict[str, list[tuple[datetime, str, str]]] = {}
+    for item in ET.fromstring(rss).findall(".//item"):
+        link = item.findtext("link", default="")
+        parsed = urlparse(link)
+        story = re.fullmatch(r"/story/(\d+)-\d+\.shtml", parsed.path)
+        if parsed.hostname != "en.prnasia.com" or not story or story.group(1) not in regional_ids:
+            continue
+        title = clean_inline_text(item.findtext("title", default="")).casefold()
+        published = parse_published_at(item.findtext("pubDate", default=""))
+        content = clean_body_text(extract_body_from_node(BeautifulSoup(item.findtext("description", default=""), "html.parser")))
+        if title and published and len(content) >= 300:
+            candidates.setdefault(title, []).append((published, content, link))
+    main_title_counts = Counter(clean_inline_text(page.title or "").casefold() for page in pages)
+    enriched = []
+    for page in pages:
+        title = clean_inline_text(page.title or "").casefold()
+        matches = [
+            (body, link) for published, body, link in candidates.get(title, [])
+            if page.published_at and abs((published - page.published_at).total_seconds()) <= 600
+        ]
+        if main_title_counts[title] == 1 and len(matches) == 1:
+            body, link = matches[0]
+            page = replace(page, supplied_content=body, supplied_content_url=link)
+        enriched.append(page)
+    return enriched
+
+
+def fetch_routed_discovery(site: SiteDefinition, *, timeout_seconds: float) -> list[DiscoveredPage]:
+    def read(url: str, parser: Callable[[str], list[DiscoveredPage]], route: str = "direct") -> list[DiscoveredPage]:
+        return parser(fetch_routed_payload(url, timeout_seconds=timeout_seconds, route=route))
+
+    def sitemap(url: str, predicate: Callable[[str], bool], route: str = "direct") -> list[DiscoveredPage]:
+        return read(url, lambda xml: discover_news_sitemap_pages(xml, matches_url=predicate), route)
+
+    def first_valid(*attempts: Callable[[], list[DiscoveredPage]], allow_empty: bool = False) -> list[DiscoveredPage]:
+        errors = []
+        for attempt in attempts:
+            try:
+                pages = attempt()
+                if pages or allow_empty:
+                    return pages
+                errors.append("no detail pages discovered")
+            except Exception as exc:
+                errors.append(str(exc))
+        raise RuntimeError("discovery failed: " + "; ".join(errors))
+
+    if site.site_key == "coindesk":
+        return first_valid(
+            lambda: sitemap(COINDESK_NEWS_SITEMAP_URL, is_coindesk_article_url, "jina_fresh"),
+            lambda: sitemap(COINDESK_NEWS_SITEMAP_URL, is_coindesk_article_url, "jina"),
+            lambda: sitemap(COINDESK_NEWS_SITEMAP_URL, is_coindesk_article_url),
+            lambda: read(COINDESK_FEEDLY_URL, discover_coindesk_feedly_pages),
+            lambda: read(site.list_url, discover_coindesk_pages),
+        )
+    if site.site_key == "forbes_digital_assets":
+        return first_valid(
+            lambda: sitemap(FORBES_NEWS_SITEMAP_URL, is_forbes_article_url),
+            lambda: sitemap(FORBES_NEWS_SITEMAP_URL, is_forbes_article_url, "jina"),
+            lambda: read(site.list_url, discover_forbes_pages), allow_empty=True,
+        )
+    if site.site_key == "decrypt":
+        is_decrypt = lambda url: bool(re.fullmatch(r"https://decrypt\.co/\d+/[^/]+/", url))
+        return first_valid(
+            lambda: read(site.list_url, discover_decrypt_pages),
+            lambda: sitemap(DECRYPT_NEWS_SITEMAP_URL, is_decrypt),
+            lambda: read(site.list_url, discover_decrypt_pages, "jina"),
+            lambda: sitemap(DECRYPT_NEWS_SITEMAP_URL, is_decrypt, "jina"),
+        )
+    groups = []
+    errors = []
+    for attempt in (
+        lambda: first_valid(
+            lambda: read(PRNEWSWIRE_APAC_RSS_URL, discover_prnewswire_rss_pages),
+            lambda: sitemap(PRNEWSWIRE_APAC_SITEMAP_URL, is_prnewswire_apac_release_url),
+        ),
+        lambda: first_valid(
+            lambda: sitemap(PRNEWSWIRE_APAC_SITEMAP_URL, is_prnewswire_apac_release_url, "jina_fresh"),
+            lambda: sitemap(PRNEWSWIRE_APAC_SITEMAP_URL, is_prnewswire_apac_release_url, "jina"),
+            lambda: read(site.list_url, discover_prnewswire_pages, "jina"),
+        ),
+    ):
+        try:
+            groups.append(attempt())
+        except Exception as exc:
+            errors.append(str(exc))
+    if not groups:
+        raise RuntimeError("PR Newswire discovery failed: " + "; ".join(errors))
+    pages = merge_discovery_pages(*groups)
+    try:
+        rss = fetch_routed_payload(PRNEWSWIRE_ASIA_RSS_URL, timeout_seconds=timeout_seconds)
+        regional_list = fetch_routed_payload(PRNEWSWIRE_ASIA_APAC_LIST_URL, timeout_seconds=timeout_seconds)
+        return enrich_prnewswire_asia_content(pages, rss, regional_list)
+    except Exception:
+        return pages
+
+
+def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_seconds: float) -> ParsedArticle:
+    if site.site_key == "prnewswire_apac" and page.supplied_content and page.supplied_content_url and page.title and page.published_at:
+        return ParsedArticle(
+            page.source_item_id, normalize_url(page.detail_url), page.title, page.supplied_content, page.published_at,
+            excerpt=page.excerpt, content_format="prnewswire_article", raw_payload={"page_url": page.detail_url},
+            metadata={"capture_route": "asia_fulltext_rss", "content_source_url": page.supplied_content_url},
+        )
+    url = normalize_url(page.detail_url)
+    if site.site_key != "forbes_digital_assets":
+        url = url.rstrip("/")
+    if site.site_key == "coindesk":
+        parser, routes = parse_coindesk_article, [(url, "jina"), (url, "direct"), (url, "jina_fresh")]
+    elif site.site_key == "decrypt":
+        parser, routes = parse_decrypt_article, [(url, "direct"), (url + "?amp=1", "direct"), (url, "jina"), (url, "jina_fresh")]
+    elif site.site_key == "prnewswire_apac":
+        parser, routes = parse_prnewswire_article, [(url, "direct"), (url, "jina"), (url, "jina_fresh")]
+    else:
+        parser, routes = parse_forbes_article, [(url, "direct")]
+    errors = []
+    started_at = time.monotonic()
+    for request_url, route in routes:
+        try:
+            html = fetch_routed_payload(request_url, timeout_seconds=timeout_seconds, route=route)
+            article = parser(html, page_url=page.detail_url, source_item_id=page.source_item_id)
+            article = apply_discovery_page_fallback(article, page)
+            if not article.content or article.title == article.canonical_url or not article.published_at:
+                raise ValueError("article body is empty or article metadata is incomplete")
+            expected = normalize_url(page.detail_url)
+            canonical = normalize_url(article.canonical_url)
+            if canonical.replace("://www.", "://", 1) != expected.replace("://www.", "://", 1):
+                raise ValueError(f"article canonical mismatch: {article.canonical_url}")
+            label = "amp" if request_url != url else route
+            return replace(article, metadata={**article.metadata, "capture_route": label, "capture_elapsed_seconds": round(time.monotonic() - started_at, 3)})
+        except Exception as exc:
+            errors.append(f"{route}: {exc}")
+    raise RuntimeError("article body is empty or unavailable: " + "; ".join(errors))
 
 
 def request_headers_for_url(url: str) -> dict[str, str]:
@@ -1173,6 +1358,7 @@ def discover_forbes_pages(xml_text: str, *, base_url: str = FORBES_BASE_URL) -> 
         link = clean_inline_text(item.findtext("link", default=""))
         title = clean_inline_text(item.findtext("title", default=""))
         excerpt = clean_inline_text(item.findtext("description", default=""))
+        published = clean_inline_text(item.findtext("pubDate", default=""))
         if not link:
             continue
         detail_url = normalize_url(urljoin(base_url, link))
@@ -1187,6 +1373,8 @@ def discover_forbes_pages(xml_text: str, *, base_url: str = FORBES_BASE_URL) -> 
                 detail_url=detail_url,
                 title=title or None,
                 excerpt=excerpt or None,
+                published_at=parse_published_at(published),
+                published_at_raw=published or None,
             )
         )
     return results
@@ -1236,6 +1424,14 @@ def discover_rss_pages(
             )
         )
     return results
+
+
+def discover_prnewswire_rss_pages(xml_text: str) -> list[DiscoveredPage]:
+    return discover_rss_pages(
+        xml_text,
+        base_url=PRNEWSWIRE_APAC_BASE_URL,
+        href_patterns=(r"^https://www\.prnewswire\.com/apac/news-releases/.+\.html/$",),
+    )
 
 
 def discover_bloomberg_rss_pages(
@@ -1901,7 +2097,7 @@ def parse_coindesk_article(html: str, *, page_url: str, source_item_id: str) -> 
     author_names = normalize_string_list(structured.get("author"), field_name="name")
     categories = normalize_string_list(structured.get("articleSection"))
     tags = normalize_keywords(structured.get("keywords"))
-    body = clean_body_text(extract_coindesk_body(soup) or extract_body_text(soup))
+    body = clean_body_text(extract_coindesk_body(soup))
     if not body:
         raise ValueError(f"article body is empty for {page_url}")
     excerpt = clean_inline_text(
@@ -2041,7 +2237,7 @@ def parse_decrypt_article(html: str, *, page_url: str, source_item_id: str) -> P
     )
     categories = normalize_string_list(structured.get("articleSection"))
     tags = normalize_keywords(structured.get("keywords"))
-    body = clean_body_text(extract_decrypt_body(soup) or extract_body_text(soup))
+    body = clean_body_text(extract_decrypt_body(soup))
     if not body:
         raise ValueError(f"article body is empty for {page_url}")
     excerpt = clean_inline_text(
@@ -2242,8 +2438,6 @@ def parse_prnewswire_article(html: str, *, page_url: str, source_item_id: str) -
     body_source = str(structured.get("articleBody") or "")
     if not body_source and body_node is not None:
         body_source = extract_body_from_node(body_node)
-    if not body_source:
-        body_source = extract_body_text(soup)
     body = clean_body_text(body_source)
     if not body:
         raise ValueError(f"article body is empty for {page_url}")
@@ -3306,7 +3500,7 @@ def extract_feed_excerpt(description_html: str, *, title: str = "") -> str:
 
 def is_forbes_article_url(url: str) -> bool:
     parsed = urlparse(url)
-    return parsed.netloc.lower().endswith("forbes.com") and parsed.path.startswith("/sites/digital-assets/") and not parsed.path.endswith("/feed/")
+    return parsed.hostname in {"www.forbes.com", "forbes.com"} and bool(re.match(r"^/sites/digital-assets/\d{4}/\d{2}/\d{2}/[^/]+", parsed.path))
 
 
 def is_ft_article_url(url: str) -> bool:
@@ -3427,10 +3621,12 @@ def extract_forbes_body(soup: BeautifulSoup) -> str:
 
 
 def extract_coindesk_body(soup: BeautifulSoup) -> str:
-    node = soup.select_one("div.document-body")
-    if node is None:
-        return ""
-    return extract_body_from_node(node)
+    wrapper = soup.select_one(".article-content-wrapper")
+    if wrapper is not None:
+        return "\n\n".join(extract_body_from_node(node) for node in wrapper.select(":scope > div.document-body"))
+    # Older templates have a single document body inside the actual article.
+    node = soup.select_one("article div.document-body")
+    return extract_body_from_node(node) if node is not None else ""
 
 
 def extract_cointelegraph_body(soup: BeautifulSoup) -> str:
@@ -3445,10 +3641,21 @@ def extract_cointelegraph_body(soup: BeautifulSoup) -> str:
 
 
 def extract_decrypt_body(soup: BeautifulSoup) -> str:
+    script = soup.select_one("#__NEXT_DATA__")
+    if script is not None:
+        try:
+            post = json.loads(script.string or "{}").get("props", {}).get("pageProps", {}).get("post") or {}
+            content = post.get("content")
+            if isinstance(content, str) and content.strip():
+                body = extract_body_from_node(BeautifulSoup(content, "html.parser"))
+                if body:
+                    return body
+        except (TypeError, ValueError, AttributeError):
+            pass
     node = soup.select_one(".post-content")
-    if node is None:
-        return ""
-    return extract_body_from_node(node)
+    if node is None and soup.html is not None and (soup.html.has_attr("amp") or soup.html.has_attr("⚡")):
+        node = soup.select_one('div[style="word-break:break-word"]')
+    return extract_body_from_node(node) if node is not None else ""
 
 
 def extract_hk01_body(blocks: list[dict[str, Any]]) -> str:

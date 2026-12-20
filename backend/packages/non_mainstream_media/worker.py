@@ -4,6 +4,7 @@ import os
 import random
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -20,13 +21,16 @@ from packages.common.source_exclusions import (
 from packages.local_pipeline.client import LocalPipelineClient
 from .classifier import MixedSourceClassifier, build_mixed_source_classifier
 from .fetcher import (
+    ROUTED_MEDIA_SITES,
     fetch_article,
     fetch_discovered_pages,
     get_last_proxy_used_in_context,
     get_site_registry,
+    merge_discovery_pages,
     proxy_pool_context,
 )
 from .models import (
+    DiscoveredPage,
     NonMainstreamMediaSettings,
     NonMainstreamMediaSource,
     SOURCE_GROUP_MIXED_SOURCE,
@@ -80,6 +84,7 @@ class NonMainstreamMediaWorker:
         self._config_changed = threading.Event()
         self._wake_event = threading.Event()
         self._next_due: dict[str, float] = {}
+        self._pending_pages: dict[str, dict[str, tuple[DiscoveredPage, float]]] = {}
         self._snapshot = WorkerSnapshot(NonMainstreamMediaSettings(), [])
         self._last_snapshot_loaded_monotonic: float | None = None
         self._heartbeat = HeartbeatThrottle(
@@ -94,6 +99,7 @@ class NonMainstreamMediaWorker:
                 metadata=metadata,
             ),
         )
+        self._heartbeat_lock = threading.Lock()
         self._mixed_classifier_init_error: str | None = None
         try:
             settings = load_x_processing_settings()
@@ -153,34 +159,60 @@ class NonMainstreamMediaWorker:
             f"config_reload_interval={int(self.config_reload_interval_seconds)}s"
         )
         try:
-            while not self._stop_event.is_set():
-                now = time.monotonic()
-                if self._config_changed.is_set() or self._snapshot_reload_due(now):
-                    self._config_changed.clear()
-                    snapshot = self.load_snapshot()
-                    print(f"[odaily] non-mainstream media config loaded. sources={len(snapshot.sources)}")
-                due_sources = [source for source in snapshot.sources if self._next_due.get(source.site_key, 0) <= now]
-                if due_sources:
-                    stats = self._process_sources(due_sources)
-                    self._record_heartbeat(stats=stats, source_count=len(snapshot.sources))
-                    for item in stats:
-                        self._next_due[item.source.site_key] = (
-                            time.monotonic()
-                            + source_interval_seconds(item.source, snapshot.settings)
-                            + random.uniform(0, snapshot.settings.jitter_seconds)
-                        )
-                        print(
-                            "[odaily] non-mainstream media "
-                            f"site={item.source.site_key} status={item.status} "
-                            f"candidates={item.candidate_count} seeded={item.seeded_count} "
-                            f"new={item.new_count} saved={item.saved_count} error={item.error or '-'}"
-                        )
-                else:
-                    self._record_heartbeat(stats=[], source_count=len(snapshot.sources))
-                self._wake_event.wait(self._sleep_seconds(snapshot))
-                self._wake_event.clear()
+            with ThreadPoolExecutor(max_workers=len(ROUTED_MEDIA_SITES), thread_name_prefix="media-routed") as routed_pool, ThreadPoolExecutor(max_workers=1, thread_name_prefix="media-serial") as serial_pool:
+                self._run_scheduled(snapshot, routed_pool, serial_pool)
         finally:
             self.stop()
+
+    def _run_scheduled(self, snapshot: WorkerSnapshot, routed_pool: ThreadPoolExecutor, serial_pool: ThreadPoolExecutor) -> None:
+        active: dict[Future[list[SourceRunStats]], list[NonMainstreamMediaSource]] = {}
+        latest: dict[str, SourceRunStats] = {}
+        last_heartbeat_at = 0.0
+        while not self._stop_event.is_set():
+            self._wake_event.clear()
+            now = time.monotonic()
+            completed = False
+            if self._config_changed.is_set() or self._snapshot_reload_due(now):
+                self._config_changed.clear()
+                snapshot = self.load_snapshot()
+                print(f"[odaily] non-mainstream media config loaded. sources={len(snapshot.sources)}")
+            enabled = {source.site_key for source in snapshot.sources}
+            for future in list(active):
+                if not future.done():
+                    continue
+                active.pop(future)
+                stats = future.result()
+                completed = True
+                for item in stats:
+                    if item.source.site_key in enabled:
+                        latest[item.source.site_key] = item
+                        self._next_due[item.source.site_key] = time.monotonic() + source_interval_seconds(item.source, snapshot.settings) + random.uniform(0, snapshot.settings.jitter_seconds)
+                        if item.seeded_count:
+                            snapshot.sources = [replace(source, seeded_at=utc_now()) if source.site_key == item.source.site_key and source.seeded_at is None else source for source in snapshot.sources]
+                    print(
+                        "[odaily] non-mainstream media "
+                        f"site={item.source.site_key} status={item.status} "
+                        f"candidates={item.candidate_count} seeded={item.seeded_count} "
+                        f"new={item.new_count} saved={item.saved_count} error={item.error or '-'}"
+                    )
+            running = {source.site_key for group in active.values() for source in group}
+            due_sources = [source for source in snapshot.sources if source.site_key not in running and self._next_due.get(source.site_key, 0) <= now]
+            groups = [[source] for source in due_sources if source.site_key in ROUTED_MEDIA_SITES]
+            serial_due = [source for source in due_sources if source.site_key not in ROUTED_MEDIA_SITES]
+            if serial_due and not any(key not in ROUTED_MEDIA_SITES for key in running):
+                groups.append(serial_due)
+            for group in groups:
+                pool = routed_pool if group[0].site_key in ROUTED_MEDIA_SITES else serial_pool
+                for source in group:
+                    self._next_due[source.site_key] = float("inf")
+                future = pool.submit(self._process_sources, group)
+                active[future] = group
+                future.add_done_callback(lambda _: self._wake_event.set())
+            if completed or now - last_heartbeat_at >= 60.0:
+                self._record_heartbeat(stats=[item for key, item in latest.items() if key in enabled], source_count=len(snapshot.sources))
+                last_heartbeat_at = now
+            if not self._stop_event.is_set():
+                self._wake_event.wait(self._sleep_seconds(snapshot))
 
     def _sleep_seconds(self, snapshot: WorkerSnapshot) -> float:
         now = time.monotonic()
@@ -209,7 +241,13 @@ class NonMainstreamMediaWorker:
 
     def process_source(self, source: NonMainstreamMediaSource) -> SourceRunStats:
         started_at = utc_now()
-        if source.proxy_enabled and self.proxy_pool is not None:
+        if source.site_key in ROUTED_MEDIA_SITES:
+            try:
+                stats = self._process_source_inner(source)
+            except Exception as exc:
+                stats = SourceRunStats(source=source, status="fetch_failed", error=str(exc))
+            stats = replace(stats, proxy_enabled=False, proxy_recovered=None, proxy_used=None)
+        elif source.proxy_enabled and self.proxy_pool is not None:
             with proxy_pool_context(self.proxy_pool, enabled=True):
                 try:
                     inner = self._process_source_inner(source)
@@ -290,13 +328,27 @@ class NonMainstreamMediaWorker:
                 status="unsupported_method",
                 error=f"unsupported capture_method: {site.capture_method}",
             )
-        pages = fetch_discovered_pages(
-            site,
-            timeout_seconds=self.request_timeout_seconds,
-            max_attempts=self.max_attempts,
-            backoff_seconds=self.backoff_seconds,
-        )
+        pending = self._pending_pages.get(source.site_key, {})
+        pending = {key: entry for key, entry in pending.items() if entry[1] > time.monotonic()}
+        discovery_error = None
+        try:
+            pages = fetch_discovered_pages(
+                site,
+                timeout_seconds=self.request_timeout_seconds,
+                max_attempts=self.max_attempts,
+                backoff_seconds=self.backoff_seconds,
+            )
+        except Exception as exc:
+            if source.site_key not in ROUTED_MEDIA_SITES or not pending:
+                raise
+            pages = []
+            discovery_error = str(exc)
+        if source.site_key in ROUTED_MEDIA_SITES:
+            pages = merge_discovery_pages(pages, [entry[0] for entry in pending.values()])
+            self._pending_pages[source.site_key] = pending
         if not pages:
+            if source.site_key == "forbes_digital_assets":
+                return SourceRunStats(source=source, status="success")
             return SourceRunStats(source=source, status="parse_empty", error="no detail pages discovered")
         discovered_ids = [page.source_item_id for page in pages]
         if source.seeded_at is None:
@@ -322,6 +374,8 @@ class NonMainstreamMediaWorker:
         for page in pages:
             self._record_processing_heartbeat(source=source, processed_items=new_count + len(detail_errors))
             if page.source_item_id not in unseen:
+                continue
+            if source.site_key in ROUTED_MEDIA_SITES and page.published_at is not None and not evaluate_source_freshness(page.published_at, window_seconds=self.processing_freshness_window_seconds).is_fresh:
                 continue
             if self._is_excluded(source, title_texts=[page.title], body_texts=[page.excerpt]):
                 self.repository.mark_seen(source, page.source_item_id, seeded=False)
@@ -400,14 +454,21 @@ class NonMainstreamMediaWorker:
             if self.repository.mark_seen(source, article.canonical_url, seeded=False):
                 new_count += 1
                 saved_count += 1
-        status = "success" if not detail_errors else "parse_failed"
+        if source.site_key in ROUTED_MEDIA_SITES:
+            now = time.monotonic()
+            self._pending_pages[source.site_key] = {
+                page.source_item_id: (page, pending.get(page.source_item_id, (page, now + self.processing_freshness_window_seconds))[1])
+                for page in pages if page.detail_url in detail_errors or page.source_item_id in detail_errors
+            }
+        status = "fetch_failed" if discovery_error else "parse_failed" if detail_errors else "success"
+        error = "; ".join(part for part in (discovery_error, f"{len(detail_errors)} detail page(s) failed" if detail_errors else None) if part)
         return SourceRunStats(
             source=source,
             status=status,
             candidate_count=len(pages),
             new_count=new_count,
             saved_count=saved_count,
-            error=f"{len(detail_errors)} detail page(s) failed" if detail_errors else None,
+            error=error or None,
             metadata={
                 "detail_errors": detail_errors,
                 **(classified_counts if source.source_group == SOURCE_GROUP_MIXED_SOURCE else {}),
@@ -641,27 +702,20 @@ class NonMainstreamMediaWorker:
             ],
         }
         try:
-            self._heartbeat.send(
-                status=status,
-                success=ok,
-                error=heartbeat_error,
-                metadata=metadata,
-            )
+            with self._heartbeat_lock:
+                self._heartbeat.send(status=status, success=ok, error=heartbeat_error, metadata=metadata)
         except Exception as exc:
             print(f"[odaily] non-mainstream media heartbeat failed: {exc}")
 
     def _record_processing_heartbeat(self, *, source: NonMainstreamMediaSource, processed_items: int) -> None:
         """Keep long serial source batches visible to the supervisor."""
         try:
-            self._heartbeat.send(
-                status="ok",
-                success=True,
-                metadata={
-                    "phase": "processing",
-                    "current_site": source.site_key,
-                    "processed_items": processed_items,
-                },
-            )
+            with self._heartbeat_lock:
+                self._heartbeat.send(
+                    status="ok",
+                    success=True,
+                    metadata={"phase": "processing", "current_site": source.site_key, "processed_items": processed_items},
+                )
         except Exception as exc:
             print(f"[odaily] non-mainstream media processing heartbeat failed: {exc}")
 

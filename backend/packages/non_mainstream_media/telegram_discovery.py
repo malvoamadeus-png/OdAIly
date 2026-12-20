@@ -5,8 +5,11 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
@@ -20,7 +23,7 @@ from packages.common.heartbeat import HeartbeatThrottle
 from packages.common.source_exclusions import SourceExclusionMatcher, media_source_exclusion_scopes
 from packages.local_pipeline.client import LocalPipelineClient
 
-from .fetcher import fetch_article, get_site_registry
+from .fetcher import ROUTED_MEDIA_SITES, fetch_article, get_site_registry, normalize_url
 from .models import (
     DISCOVERY_MODE_TELEGRAM_PRIMARY_DIRECT_FALLBACK,
     DiscoveredPage,
@@ -319,6 +322,7 @@ class TelegramDiscoveryWorker:
         self.channel_name = normalize_channel_target(settings.channel)
         self._last_message_id = 0
         self._retry_tasks: dict[str, RetryTask] = {}
+        self._retry_lock = threading.Lock()
         self._last_registry_sync_monotonic: float | None = None
         self._heartbeat = HeartbeatThrottle(
             component="non_mainstream_media_telegram",
@@ -372,17 +376,19 @@ class TelegramDiscoveryWorker:
     ) -> None:
         if retry_attempt > self.settings.retry_max_attempts:
             return
-        self._retry_tasks[self._retry_key(site_key, url)] = RetryTask(
-            source=source,
-            site_key=site_key,
-            url=url,
-            message_id=message_id,
-            retry_attempt=retry_attempt,
-            next_attempt_monotonic=self._now() + self.settings.retry_delay_seconds,
-        )
+        with self._retry_lock:
+            self._retry_tasks[self._retry_key(site_key, url)] = RetryTask(
+                source=source,
+                site_key=site_key,
+                url=url,
+                message_id=message_id,
+                retry_attempt=retry_attempt,
+                next_attempt_monotonic=self._now() + self.settings.retry_delay_seconds,
+            )
 
     def _clear_retry(self, site_key: str, url: str) -> None:
-        self._retry_tasks.pop(self._retry_key(site_key, url), None)
+        with self._retry_lock:
+            self._retry_tasks.pop(self._retry_key(site_key, url), None)
 
     def _build_page(self, url: str, *, title: str | None = None) -> DiscoveredPage:
         return DiscoveredPage(
@@ -467,6 +473,9 @@ class TelegramDiscoveryWorker:
             except Exception as exc:
                 return False, str(exc)
         try:
+            if site_key in ROUTED_MEDIA_SITES and not self.repository.unseen_source_item_ids(site_key, [normalize_url(url)]):
+                self._clear_retry(site_key, url)
+                return True, None
             article = self.fetch_article_fn(
                 site,
                 self._build_page(url, title=title),
@@ -532,12 +541,13 @@ class TelegramDiscoveryWorker:
             "error": error,
         }
 
-    def process_retry_tasks(self) -> list[dict[str, Any]]:
+    def process_retry_tasks(self, site_key: str | None = None) -> list[dict[str, Any]]:
         now = self._now()
-        due = sorted(
-            (task for task in self._retry_tasks.values() if task.next_attempt_monotonic <= now),
-            key=lambda item: (item.next_attempt_monotonic, item.site_key, item.url),
-        )
+        with self._retry_lock:
+            due = sorted(
+                (task for task in self._retry_tasks.values() if task.next_attempt_monotonic <= now and (site_key is None or task.site_key == site_key)),
+                key=lambda item: (item.next_attempt_monotonic, item.site_key, item.url),
+            )
         events: list[dict[str, Any]] = []
         for task in due:
             ok, error = self._attempt_fetch(source=task.source, site_key=task.site_key, url=task.url)
@@ -618,7 +628,7 @@ class TelegramDiscoveryWorker:
 
     async def run_forever(self) -> None:
         try:
-            from telethon import TelegramClient
+            from telethon import TelegramClient, events
         except ModuleNotFoundError as exc:
             raise RuntimeError("telegram discovery requires telethon to be installed") from exc
 
@@ -632,6 +642,7 @@ class TelegramDiscoveryWorker:
             connection_retries=self.settings.connection_retries,
             retry_delay=1,
         )
+        consumers: list[asyncio.Task[None]] = []
         try:
             await self._ensure_login(client)
             entity = await client.get_entity(self.channel_name)
@@ -639,24 +650,63 @@ class TelegramDiscoveryWorker:
                 self._last_message_id = int(getattr(message, "id", 0) or 0)
                 break
             self._maybe_sync_registry(force=True)
+            sources = self._telegram_sources()
+            incoming: dict[str, asyncio.Queue[tuple[Any, dict[str, NonMainstreamMediaSource]]]] = {
+                site_key: asyncio.Queue() for site_key in TARGET_SITES
+            }
+            received: OrderedDict[int, None] = OrderedDict()
+
+            def enqueue(message: Any) -> None:
+                message_id = int(getattr(message, "id", 0) or 0)
+                site_key = extract_site_key(message_text(message))
+                if message_id in received or site_key is None or site_key not in sources:
+                    return
+                received[message_id] = None
+                if len(received) > 4096:
+                    received.popitem(last=False)
+                incoming[site_key].put_nowait((message, sources))
+                sent_at = getattr(message, "date", None)
+                if isinstance(sent_at, datetime) and sent_at.tzinfo is not None:
+                    delay = max(0.0, (datetime.now(UTC) - sent_at).total_seconds())
+                    print(f"[odaily] telegram discovery status=discovered site_key={site_key} message_id={message_id} channel_delay_seconds={delay:.3f}")
+
+            async def on_new_message(event: Any) -> None:
+                enqueue(event.message)
+
+            async def consume_messages(site_key: str) -> None:
+                queue = incoming[site_key]
+                while True:
+                    try:
+                        message, current_sources = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    except TimeoutError:
+                        for event in await asyncio.to_thread(self.process_retry_tasks, site_key):
+                            self._print_event(event)
+                        continue
+                    self._print_event(await asyncio.to_thread(self.handle_message, message, sources=current_sources))
+                    queue.task_done()
+
+            client.add_event_handler(on_new_message, events.NewMessage(chats=entity))
+            consumers = [asyncio.create_task(consume_messages(site_key)) for site_key in incoming]
             print(
                 "[odaily] telegram discovery worker started "
                 f"channel={self.channel_name} last_message_id={self._last_message_id}"
             )
             while True:
+                for consumer in consumers:
+                    if consumer.done():
+                        consumer.result()
                 self._maybe_sync_registry()
                 sources = self._telegram_sources()
                 async for message in client.iter_messages(entity, min_id=self._last_message_id, reverse=True, limit=50):
                     self._last_message_id = max(self._last_message_id, int(getattr(message, "id", 0) or 0))
-                    self._print_event(self.handle_message(message, sources=sources))
-                for event in self.process_retry_tasks():
-                    self._print_event(event)
+                    enqueue(message)
                 self._heartbeat.send(
                     status="ok",
                     success=True,
                     metadata={
                         "last_message_id": self._last_message_id,
                         "retry_queue_size": len(self._retry_tasks),
+                        "incoming_queue_size": sum(queue.qsize() for queue in incoming.values()),
                         "sources": sorted(sources.keys()),
                     },
                 )
@@ -674,4 +724,8 @@ class TelegramDiscoveryWorker:
             )
             raise
         finally:
+            for consumer in consumers:
+                consumer.cancel()
+            if consumers:
+                await asyncio.gather(*consumers, return_exceptions=True)
             await client.disconnect()

@@ -82,6 +82,8 @@ class DiscoveredPage:
     excerpt: str | None = None
     published_at: datetime | None = None
     published_at_raw: str | None = None
+    supplied_content: str | None = None
+    supplied_content_url: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source_item_id", normalize_inline_text(self.source_item_id))
