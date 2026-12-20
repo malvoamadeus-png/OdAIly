@@ -99,7 +99,15 @@ PRNEWSWIRE_APAC_RSS_URL = "https://www.prnewswire.com/apac/rss/news-releases-lis
 PRNEWSWIRE_APAC_SITEMAP_URL = "https://www.prnewswire.com/apac/sitemap-news.xml?page=1"
 PRNEWSWIRE_ASIA_RSS_URL = "https://en.prnasia.com/story/industry-group/all-0.rss"
 PRNEWSWIRE_ASIA_APAC_LIST_URL = "https://en.prnasia.com/apac_releases/recent_0.shtml"
-ROUTED_MEDIA_SITES = frozenset({"coindesk", "decrypt", "forbes_digital_assets", "prnewswire_apac"})
+BUSINESS_WIRE_LIST_URL = "https://markets.financialcontent.com/stocks/news/bizwire"
+GLOBENEWSWIRE_BASE_URL = "https://www.globenewswire.com"
+GLOBENEWSWIRE_RSS_BASE_URL = "https://rss.globenewswire.com"
+GLOBENEWSWIRE_RSS_URLS = (
+    f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies",
+    f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/subjectcode/90-Clinical%20Study/feedTitle/GlobeNewswire%20-%20Clinical%20Study",
+    f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/subjectcode/27-Mergers%20and%20Acquisitions/feedTitle/GlobeNewswire%20-%20Mergers%20and%20Acquisitions",
+)
+ROUTED_MEDIA_SITES = frozenset({"coindesk", "decrypt", "forbes_digital_assets", "prnewswire_apac", "business_wire", "globenewswire"})
 TREASURY_BASE_URL = "https://home.treasury.gov"
 TREASURY_PRESS_RELEASES_URL = f"{TREASURY_BASE_URL}/news/press-releases"
 WSJ_BASE_URL = "https://www.wsj.com"
@@ -280,6 +288,26 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         display_name="PR Newswire APAC",
         homepage_url=PRNEWSWIRE_APAC_BASE_URL,
         list_url=PRNEWSWIRE_APAC_LIST_URL,
+        capture_method="html_request",
+        pipeline_mode="write_flow",
+        source_group=SOURCE_GROUP_MIXED_SOURCE,
+        interval_seconds=30,
+    ),
+    "business_wire": SiteDefinition(
+        site_key="business_wire",
+        display_name="Business Wire",
+        homepage_url=BUSINESS_WIRE_LIST_URL,
+        list_url=BUSINESS_WIRE_LIST_URL,
+        capture_method="html_request",
+        pipeline_mode="write_flow",
+        source_group=SOURCE_GROUP_MIXED_SOURCE,
+        interval_seconds=30,
+    ),
+    "globenewswire": SiteDefinition(
+        site_key="globenewswire",
+        display_name="GlobeNewswire",
+        homepage_url=GLOBENEWSWIRE_BASE_URL,
+        list_url=GLOBENEWSWIRE_RSS_URLS[0],
         capture_method="html_request",
         pipeline_mode="write_flow",
         source_group=SOURCE_GROUP_MIXED_SOURCE,
@@ -858,6 +886,23 @@ def fetch_routed_discovery(site: SiteDefinition, *, timeout_seconds: float) -> l
             lambda: read(site.list_url, discover_decrypt_pages, "jina"),
             lambda: sitemap(DECRYPT_NEWS_SITEMAP_URL, is_decrypt, "jina"),
         )
+    if site.site_key in {"business_wire", "globenewswire"}:
+        if site.site_key == "business_wire":
+            urls = [site.list_url, *(f"{site.list_url}?CurrentPage={page}&provider=bizwire" for page in (1, 2))]
+            parser = discover_business_wire_pages
+        else:
+            urls = GLOBENEWSWIRE_RSS_URLS
+            parser = discover_globenewswire_pages
+        groups = []
+        errors = []
+        for url in urls:
+            try:
+                groups.append(first_valid(lambda: read(url, parser)))
+            except Exception as exc:
+                errors.append(str(exc))
+        if not groups:
+            raise RuntimeError(f"{site.display_name} discovery failed: " + "; ".join(errors))
+        return merge_discovery_pages(*groups)
     groups = []
     errors = []
     for attempt in (
@@ -902,6 +947,13 @@ def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_
         parser, routes = parse_decrypt_article, [(url, "direct"), (url + "?amp=1", "direct"), (url, "jina"), (url, "jina_fresh")]
     elif site.site_key == "prnewswire_apac":
         parser, routes = parse_prnewswire_article, [(url, "direct"), (url, "jina"), (url, "jina_fresh")]
+    elif site.site_key == "business_wire":
+        parser, routes = parse_wire_article, [(url, "direct")]
+    elif site.site_key == "globenewswire":
+        if not is_globenewswire_release_url(url):
+            raise ValueError(f"invalid GlobeNewswire detail URL: {url}")
+        request_url = GLOBENEWSWIRE_RSS_BASE_URL + urlparse(url).path
+        parser, routes = parse_wire_article, [(request_url, "direct")]
     else:
         parser, routes = parse_forbes_article, [(url, "direct")]
     errors = []
@@ -916,9 +968,13 @@ def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_
                 raise ValueError("article body is empty or article metadata is incomplete")
             expected = normalize_url(page.detail_url)
             canonical = normalize_url(article.canonical_url)
+            if site.site_key == "globenewswire" and is_globenewswire_release_url(canonical):
+                canonical = GLOBENEWSWIRE_BASE_URL + urlparse(canonical).path
+                if canonical == expected:
+                    article = replace(article, canonical_url=expected, metadata={**article.metadata, "content_source_url": request_url})
             if canonical.replace("://www.", "://", 1) != expected.replace("://www.", "://", 1):
                 raise ValueError(f"article canonical mismatch: {article.canonical_url}")
-            label = "amp" if request_url != url else route
+            label = "amp" if site.site_key == "decrypt" and request_url != url else route
             return replace(article, metadata={**article.metadata, "capture_route": label, "capture_elapsed_seconds": round(time.monotonic() - started_at, 3)})
         except Exception as exc:
             errors.append(f"{route}: {exc}")
@@ -1467,6 +1523,42 @@ def discover_prnewswire_rss_pages(xml_text: str) -> list[DiscoveredPage]:
         base_url=PRNEWSWIRE_APAC_BASE_URL,
         href_patterns=(r"^https://www\.prnewswire\.com/apac/news-releases/.+\.html/$",),
     )
+
+
+def is_globenewswire_release_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and parsed.netloc in {"www.globenewswire.com", "rss.globenewswire.com"} and bool(
+        re.fullmatch(r"/news-release/\d{4}/\d{2}/\d{2}/\d+/\d+/[^/]+/[^/]+\.html/?", parsed.path)
+    )
+
+
+def discover_globenewswire_pages(xml_text: str) -> list[DiscoveredPage]:
+    pages = discover_rss_pages(
+        xml_text, base_url=GLOBENEWSWIRE_BASE_URL,
+        href_patterns=(r"^https://(?:www|rss)\.globenewswire\.com/news-release/",),
+    )
+    results = []
+    for page in pages:
+        if is_globenewswire_release_url(page.detail_url):
+            url = GLOBENEWSWIRE_BASE_URL + urlparse(page.detail_url).path
+            results.append(replace(page, detail_url=url, source_item_id=url))
+    return merge_discovery_pages(results)
+
+
+def discover_business_wire_pages(html: str) -> list[DiscoveredPage]:
+    soup = BeautifulSoup(html, "html.parser")
+    results = []
+    for anchor in soup.select("div.headline .title a[href]"):
+        url = normalize_url(urljoin(BUSINESS_WIRE_LIST_URL, str(anchor["href"])))
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.netloc != "markets.financialcontent.com" or not re.fullmatch(
+            r"/stocks/article/bizwire-\d{4}-\d{1,2}-\d{1,2}-.+/", parsed.path
+        ):
+            continue
+        title = clean_inline_text(anchor.get_text(" ", strip=True))
+        if title:
+            results.append(DiscoveredPage(source_item_id=url, detail_url=url, title=title))
+    return merge_discovery_pages(results)
 
 
 def discover_bloomberg_rss_pages(
@@ -2502,6 +2594,34 @@ def parse_prnewswire_article(html: str, *, page_url: str, source_item_id: str) -
         content_format="prnewswire_article",
         raw_payload={"page_url": page_url, "canonical_url": canonical},
         metadata=metadata,
+    )
+
+
+def parse_wire_article(html: str, *, page_url: str, source_item_id: str) -> ParsedArticle:
+    soup = BeautifulSoup(html, "html.parser")
+    structured = find_structured_content(soup)
+    canonical = select_attr(soup, "link[rel='canonical']", "href") or structured.get("url")
+    title = clean_inline_text(str(structured.get("headline") or select_meta_content(soup, "property", "og:title") or ""))
+    published_at_raw = structured.get("datePublished") or select_meta_content(soup, "property", "og:article:published_time")
+    published_at = parse_published_at(published_at_raw)
+    body_node = soup.select_one("[itemprop='articleBody']")
+    body = clean_inline_text(body_node.get_text(" ", strip=True)) if body_node is not None else ""
+    if not canonical or not title or not published_at or not body:
+        raise ValueError(f"press release body or metadata is incomplete for {page_url}")
+    canonical = normalize_url(str(canonical))
+    return ParsedArticle(
+        source_item_id=source_item_id,
+        canonical_url=canonical,
+        title=title,
+        content=body,
+        published_at=published_at,
+        author_names=normalize_string_list(structured.get("author"), field_name="name"),
+        categories=normalize_string_list(structured.get("articleSection")),
+        tags=normalize_keywords(structured.get("keywords")),
+        excerpt=clean_inline_text(str(structured.get("description") or select_meta_content(soup, "property", "og:description") or body[:240])),
+        content_format="press_release_article",
+        raw_payload={"page_url": page_url, "canonical_url": canonical},
+        metadata={"canonical_url": canonical, "published_at_raw": published_at_raw, "structured_type": structured.get("@type")},
     )
 
 

@@ -19,6 +19,8 @@ COINDESK_URL = "https://www.coindesk.com/markets/2026/12/20/sample-story/"
 DECRYPT_URL = "https://decrypt.co/123456/sample-story/"
 PR_URL = "https://www.prnewswire.com/apac/news-releases/sample-story-302123456.html/"
 NOW = datetime(2026, 12, 20, 6, 0, tzinfo=UTC)
+BW_URL = "https://markets.financialcontent.com/stocks/article/bizwire-2026-12-20-sample-story/"
+GN_URL = "https://www.globenewswire.com/news-release/2026/12/20/3424804/0/en/sample-story.html/"
 
 
 def article_html(url: str, body: str, *, attributes: str = "") -> str:
@@ -118,6 +120,59 @@ def test_routed_article_rejects_different_canonical_even_with_body(monkeypatch):
     monkeypatch.setattr(fetcher, "fetch_routed_payload", lambda *args, **kwargs: article_html(PR_URL.replace("sample-story", "another-story"), '<div class="release-body"><p>Different article.</p></div>'))
     with pytest.raises(RuntimeError, match="canonical mismatch"):
         fetcher.fetch_article(fetcher.get_site_registry()["prnewswire_apac"], DiscoveredPage(PR_URL, PR_URL), timeout_seconds=1)
+
+
+def wire_article_html(url):
+    return f'''<html><head><link rel="canonical" href="{url}">
+    <script type="application/ld+json">{{"@type":"NewsArticle","headline":"Sample release","datePublished":"2026-12-20T06:00:00Z"}}</script>
+    </head><body><div itemprop="articleBody"><p>Actual release.</p><table><tr><td>Revenue</td><td>42 million</td></tr></table></div>
+    <p>Unrelated page text.</p></body></html>'''
+
+
+def test_business_wire_uses_paginated_wire_only_list_and_full_body(monkeypatch):
+    calls = []
+    html = f'''<div class="headline"><div class="title"><a href="{BW_URL}">Sample release</a></div></div>
+    <div class="headline"><div class="title"><a href="{BW_URL.replace('bizwire-', 'gnwcq-')}">Other wire</a></div></div>'''
+
+    def read(url, **kwargs):
+        calls.append(url)
+        return wire_article_html(BW_URL) if "/article/" in url else html
+
+    monkeypatch.setattr(fetcher, "fetch_routed_payload", read)
+    site = fetcher.get_site_registry()["business_wire"]
+    assert site.source_group == "mixed_source" and site.pipeline_mode == "write_flow" and site.interval_seconds == 30
+    pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
+    assert [page.detail_url for page in pages] == [BW_URL]
+    assert len(calls) == 3 and "CurrentPage=2" in calls[-1]
+    article = fetcher.fetch_article(site, pages[0], timeout_seconds=1)
+    assert article.content == "Actual release. Revenue 42 million"
+    assert article.published_at == NOW
+    assert article.canonical_url == BW_URL
+
+
+def test_globenewswire_uses_official_rss_host_and_keeps_original_identity(monkeypatch):
+    calls = []
+    rss = f'''<rss><channel><item><title>Sample release</title><link>{GN_URL.rstrip('/')}</link>
+    <pubDate>Sun, 20 Dec 2026 06:00:00 GMT</pubDate><description>Only a summary.</description></item></channel></rss>'''
+    actual_url = GN_URL.replace("www.globenewswire.com", "rss.globenewswire.com")
+
+    def read(url, **kwargs):
+        calls.append(url)
+        return wire_article_html(actual_url) if "/news-release/" in url else rss
+
+    monkeypatch.setattr(fetcher, "fetch_routed_payload", read)
+    site = fetcher.get_site_registry()["globenewswire"]
+    assert site.source_group == "mixed_source" and site.pipeline_mode == "write_flow" and site.interval_seconds == 30
+    pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
+    assert len(calls) == 3 and [page.detail_url for page in pages] == [GN_URL]
+    article = fetcher.fetch_article(site, pages[0], timeout_seconds=1)
+    assert article.canonical_url == GN_URL and article.source_item_id == GN_URL
+    assert article.content == "Actual release. Revenue 42 million"
+    assert article.metadata["content_source_url"] == actual_url.rstrip("/")
+    assert article.metadata["capture_route"] == "direct"
+    monkeypatch.setattr(fetcher, "fetch_routed_payload", lambda *args, **kwargs: wire_article_html(actual_url.replace("3424804", "3424805")))
+    with pytest.raises(RuntimeError, match="canonical mismatch"):
+        fetcher.fetch_article(site, pages[0], timeout_seconds=1)
 
 
 def test_routed_sources_run_while_other_source_is_blocked(monkeypatch):
