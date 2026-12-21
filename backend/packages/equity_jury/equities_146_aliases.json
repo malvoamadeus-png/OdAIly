@@ -1,0 +1,2348 @@
+{
+  "version": "v1",
+  "generated_at": "2026-12-21",
+  "source_csv": "binance_us_equities_market_cap_2026-12-20.csv",
+  "filter_rule": "keep_P90_desc == True (market cap >= ~$2.63B, excludes ETFs/preferreds)",
+  "company_count": 146,
+  "law_firm_blacklist": [
+    "Hagens Berman",
+    "Halper Sadeh",
+    "Rosen Law Firm",
+    "Pomerantz LLP",
+    "Glancy Prongay",
+    "Schall Law Firm",
+    "Faruqi & Faruqi",
+    "Levi & Korsinsky",
+    "Bronstein, Gewirtz",
+    "Bragar Eagel",
+    "Robbins LLP",
+    "Kessler Topaz",
+    "Bernstein Liebhard",
+    "Johnson Fistel",
+    "Rigrodsky Law",
+    "Monteverde & Associates",
+    "Brodsky & Smith",
+    "Law Offices of Howard G. Smith",
+    "Law Offices of Frank R. Cruz",
+    "Portnoy Law Firm",
+    "Grabar Law Office",
+    "Shareholder Alert",
+    "INVESTOR ALERT",
+    "REMINDER: ",
+    "DEADLINE ALERT",
+    "CLASS ACTION UPDATE"
+  ],
+  "companies": [
+    {
+      "rank": 1,
+      "ticker": "AAPL",
+      "exchange": "NASDAQ",
+      "company_name": "Apple Inc.",
+      "binance_contracts": "AAPLUSDT",
+      "market_cap_usd_billions": 4908.3898,
+      "sector": "Electronic Technology",
+      "industry": "Telecommunications Equipment",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Apple",
+        "iPhone",
+        "iPad",
+        "MacBook",
+        "Apple Vision Pro",
+        "Apple Intelligence",
+        "Tim Cook"
+      ]
+    },
+    {
+      "rank": 2,
+      "ticker": "GOOGL",
+      "exchange": "NASDAQ",
+      "company_name": "Alphabet Inc.",
+      "binance_contracts": "GOOGLUSDT",
+      "market_cap_usd_billions": 3431.4304,
+      "sector": "Technology Services",
+      "industry": "Internet Software/Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Alphabet",
+        "Google",
+        "YouTube",
+        "Waymo",
+        "DeepMind",
+        "Gemini AI",
+        "Google Cloud",
+        "Sundar Pichai",
+        "Android"
+      ]
+    },
+    {
+      "rank": 3,
+      "ticker": "NVDA",
+      "exchange": "NASDAQ",
+      "company_name": "NVIDIA Corporation",
+      "binance_contracts": "NVDAUSDT",
+      "market_cap_usd_billions": 3389.28,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "NVIDIA",
+        "Blackwell",
+        "Rubin GPU",
+        "Hopper",
+        "CUDA",
+        "GeForce",
+        "Jensen Huang"
+      ]
+    },
+    {
+      "rank": 4,
+      "ticker": "MSFT",
+      "exchange": "NASDAQ",
+      "company_name": "Microsoft Corporation",
+      "binance_contracts": "MSFTUSDT",
+      "market_cap_usd_billions": 3357.7537,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Microsoft",
+        "Azure",
+        "Windows",
+        "Xbox",
+        "Copilot",
+        "Satya Nadella",
+        "LinkedIn",
+        "GitHub"
+      ]
+    },
+    {
+      "rank": 5,
+      "ticker": "AMZN",
+      "exchange": "NASDAQ",
+      "company_name": "Amazon.com, Inc.",
+      "binance_contracts": "AMZNUSDT",
+      "market_cap_usd_billions": 2858.7774,
+      "sector": "Retail Trade",
+      "industry": "Internet Retail",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Amazon.com",
+        "Amazon",
+        "AWS",
+        "Amazon Web Services",
+        "Prime Video",
+        "Kuiper",
+        "Andy Jassy"
+      ]
+    },
+    {
+      "rank": 6,
+      "ticker": "SPCX",
+      "exchange": "NASDAQ",
+      "company_name": "Space Exploration Technologies Corp",
+      "binance_contracts": "SPCXUSDT; SPCXUSD1",
+      "market_cap_usd_billions": 2091.4838,
+      "sector": "Communications",
+      "industry": "Specialty Telecommunications",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Space Exploration Technologies",
+        "SpaceX",
+        "Starlink",
+        "Starship",
+        "Falcon 9",
+        "Falcon Heavy",
+        "Gwynne Shotwell"
+      ]
+    },
+    {
+      "rank": 7,
+      "ticker": "ANT",
+      "exchange": "NASDAQ",
+      "company_name": "Anthropic, PBC Class A",
+      "binance_contracts": "ANTUSDT",
+      "market_cap_usd_billions": 2072.7653,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Anthropic",
+        "Claude AI",
+        "Claude Opus",
+        "Claude Sonnet",
+        "Claude Haiku",
+        "Claude Code",
+        "Claude Fable",
+        "Dario Amodei"
+      ]
+    },
+    {
+      "rank": 8,
+      "ticker": "AVGO",
+      "exchange": "NASDAQ",
+      "company_name": "Broadcom Inc.",
+      "binance_contracts": "AVGOUSDT",
+      "market_cap_usd_billions": 1870.774,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Broadcom",
+        "VMware",
+        "Hock Tan"
+      ]
+    },
+    {
+      "rank": 9,
+      "ticker": "META",
+      "exchange": "NASDAQ",
+      "company_name": "Meta Platforms, Inc.",
+      "binance_contracts": "METAUSDT",
+      "market_cap_usd_billions": 1821.2196,
+      "sector": "Technology Services",
+      "industry": "Internet Software/Services",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Meta Platforms",
+        "Facebook",
+        "Instagram",
+        "WhatsApp",
+        "Llama",
+        "Oculus",
+        "Mark Zuckerberg",
+        "Threads"
+      ]
+    },
+    {
+      "rank": 10,
+      "ticker": "TSM",
+      "exchange": "NYSE",
+      "company_name": "Taiwan Semiconductor Manufacturing Company Ltd.",
+      "binance_contracts": "TSMUSDT",
+      "market_cap_usd_billions": 1663.493,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Taiwan Semiconductor Manufacturing",
+        "TSMC",
+        "Taiwan Semiconductor"
+      ]
+    },
+    {
+      "rank": 11,
+      "ticker": "TSLA",
+      "exchange": "NASDAQ",
+      "company_name": "Tesla, Inc.",
+      "binance_contracts": "TSLAUSDT",
+      "market_cap_usd_billions": 1554.7383,
+      "sector": "Consumer Durables",
+      "industry": "Motor Vehicles",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Tesla",
+        "Cybertruck",
+        "Optimus",
+        "Model Y",
+        "Model 3",
+        "Megapack",
+        "FSD",
+        "Elon Musk",
+        "Robotaxi"
+      ]
+    },
+    {
+      "rank": 12,
+      "ticker": "LLY",
+      "exchange": "NYSE",
+      "company_name": "Eli Lilly and Company",
+      "binance_contracts": "LLYUSDT",
+      "market_cap_usd_billions": 1237.0797,
+      "sector": "Health Technology",
+      "industry": "Pharmaceuticals: Major",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Eli Lilly and",
+        "Eli Lilly",
+        "Mounjaro",
+        "Zepbound",
+        "tirzepatide",
+        "orforglipron",
+        "donanemab",
+        "Kisunla"
+      ]
+    },
+    {
+      "rank": 13,
+      "ticker": "BRK.B",
+      "exchange": "NYSE",
+      "company_name": "Berkshire Hathaway Inc. New",
+      "binance_contracts": "BRKBUSDT",
+      "market_cap_usd_billions": 1223.5952,
+      "sector": "Finance",
+      "industry": "Property/Casualty Insurance",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Berkshire Hathaway",
+        "Warren Buffett",
+        "Greg Abel",
+        "GEICO",
+        "BNSF"
+      ]
+    },
+    {
+      "rank": 14,
+      "ticker": "WMT",
+      "exchange": "NASDAQ",
+      "company_name": "Walmart Inc.",
+      "binance_contracts": "WMTUSDT",
+      "market_cap_usd_billions": 964.3113,
+      "sector": "Retail Trade",
+      "industry": "Specialty Stores",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Walmart",
+        "Sam's Club"
+      ]
+    },
+    {
+      "rank": 15,
+      "ticker": "MU",
+      "exchange": "NASDAQ",
+      "company_name": "Micron Technology, Inc.",
+      "binance_contracts": "MUUSDT",
+      "market_cap_usd_billions": 911.7264,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Micron Technology",
+        "Micron",
+        "HBM3E",
+        "HBM4"
+      ]
+    },
+    {
+      "rank": 16,
+      "ticker": "AMD",
+      "exchange": "NASDAQ",
+      "company_name": "Advanced Micro Devices, Inc.",
+      "binance_contracts": "AMDUSDT",
+      "market_cap_usd_billions": 841.1024,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Advanced Micro Devices",
+        "AMD",
+        "Ryzen",
+        "EPYC",
+        "Instinct MI",
+        "Lisa Su"
+      ]
+    },
+    {
+      "rank": 17,
+      "ticker": "JPM",
+      "exchange": "NYSE",
+      "company_name": "JP Morgan Chase & Co.",
+      "binance_contracts": "JPMUSDT",
+      "market_cap_usd_billions": 807.9161,
+      "sector": "Finance",
+      "industry": "Major Banks",
+      "strict_ticker_only": false,
+      "aliases": [
+        "JP Morgan Chase & Co",
+        "JPMorgan",
+        "JPMorgan Chase",
+        "JP Morgan",
+        "Jamie Dimon",
+        "Chase Bank"
+      ]
+    },
+    {
+      "rank": 18,
+      "ticker": "V",
+      "exchange": "NYSE",
+      "company_name": "Visa Inc.",
+      "binance_contracts": "VUSDT",
+      "market_cap_usd_billions": 793.4245,
+      "sector": "Finance",
+      "industry": "Finance/Rental/Leasing",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Visa",
+        "Visa Inc"
+      ]
+    },
+    {
+      "rank": 19,
+      "ticker": "SKHY",
+      "exchange": "NASDAQ",
+      "company_name": "SK hynix Inc.",
+      "binance_contracts": "SKHYUSDT",
+      "market_cap_usd_billions": 640.9663,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "SK hynix"
+      ]
+    },
+    {
+      "rank": 20,
+      "ticker": "XOM",
+      "exchange": "NYSE",
+      "company_name": "ExxonMobil Holdings Corporation",
+      "binance_contracts": "XOMUSDT",
+      "market_cap_usd_billions": 629.4648,
+      "sector": "Energy Minerals",
+      "industry": "Integrated Oil",
+      "strict_ticker_only": false,
+      "aliases": [
+        "ExxonMobil",
+        "Exxon Mobil",
+        "Exxon",
+        "Pioneer Natural Resources"
+      ]
+    },
+    {
+      "rank": 21,
+      "ticker": "JNJ",
+      "exchange": "NYSE",
+      "company_name": "Johnson & Johnson",
+      "binance_contracts": "JNJUSDT",
+      "market_cap_usd_billions": 611.7216,
+      "sector": "Health Technology",
+      "industry": "Pharmaceuticals: Major",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Johnson & Johnson",
+        "J&J",
+        "Janssen",
+        "Darzalex",
+        "Stelara"
+      ]
+    },
+    {
+      "rank": 22,
+      "ticker": "ASML",
+      "exchange": "NASDAQ",
+      "company_name": "ASML Holding N.V. - New York Registry Shares",
+      "binance_contracts": "ASMLUSDT",
+      "market_cap_usd_billions": 541.7098,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "ASML Holding N.V",
+        "ASML",
+        "High-NA EUV"
+      ]
+    },
+    {
+      "rank": 23,
+      "ticker": "CSCO",
+      "exchange": "NASDAQ",
+      "company_name": "Cisco Systems, Inc.",
+      "binance_contracts": "CSCOUSDT",
+      "market_cap_usd_billions": 516.3425,
+      "sector": "Electronic Technology",
+      "industry": "Telecommunications Equipment",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Cisco Systems",
+        "Cisco",
+        "Splunk"
+      ]
+    },
+    {
+      "rank": 24,
+      "ticker": "ABBV",
+      "exchange": "NYSE",
+      "company_name": "AbbVie Inc.",
+      "binance_contracts": "ABBVUSDT",
+      "market_cap_usd_billions": 504.0711,
+      "sector": "Health Technology",
+      "industry": "Pharmaceuticals: Major",
+      "strict_ticker_only": false,
+      "aliases": [
+        "AbbVie",
+        "Humira",
+        "Skyrizi",
+        "Rinvoq",
+        "Botox"
+      ]
+    },
+    {
+      "rank": 25,
+      "ticker": "PLTR",
+      "exchange": "NASDAQ",
+      "company_name": "Palantir Technologies Inc.",
+      "binance_contracts": "PLTRUSDT",
+      "market_cap_usd_billions": 492.1639,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Palantir Technologies",
+        "Palantir",
+        "Alex Karp",
+        "Foundry",
+        "Gotham",
+        "AIP"
+      ]
+    },
+    {
+      "rank": 26,
+      "ticker": "COST",
+      "exchange": "NASDAQ",
+      "company_name": "Costco Wholesale Corporation",
+      "binance_contracts": "COSTUSDT",
+      "market_cap_usd_billions": 461.9768,
+      "sector": "Retail Trade",
+      "industry": "Specialty Stores",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Costco Wholesale",
+        "Costco",
+        "Kirkland Signature"
+      ]
+    },
+    {
+      "rank": 27,
+      "ticker": "KO",
+      "exchange": "NYSE",
+      "company_name": "Coca-Cola Company (The)",
+      "binance_contracts": "KOUSDT",
+      "market_cap_usd_billions": 401.7116,
+      "sector": "Consumer Non-Durables",
+      "industry": "Beverages: Non-Alcoholic",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Coca-Cola",
+        "Coke"
+      ]
+    },
+    {
+      "rank": 28,
+      "ticker": "PANW",
+      "exchange": "NASDAQ",
+      "company_name": "Palo Alto Networks, Inc.",
+      "binance_contracts": "PANWUSDT",
+      "market_cap_usd_billions": 400.1965,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Palo Alto Networks",
+        "Nikesh Arora"
+      ]
+    },
+    {
+      "rank": 29,
+      "ticker": "ORCL",
+      "exchange": "NYSE",
+      "company_name": "Oracle Corporation",
+      "binance_contracts": "ORCLUSDT",
+      "market_cap_usd_billions": 378.1778,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Oracle",
+        "Oracle Cloud",
+        "OCI",
+        "Larry Ellison",
+        "NetSuite"
+      ]
+    },
+    {
+      "rank": 30,
+      "ticker": "MRK",
+      "exchange": "NYSE",
+      "company_name": "Merck & Company, Inc.",
+      "binance_contracts": "MRKUSDT",
+      "market_cap_usd_billions": 335.3228,
+      "sector": "Health Technology",
+      "industry": "Pharmaceuticals: Major",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Merck &",
+        "Merck",
+        "KEYTRUDA",
+        "pembrolizumab",
+        "intismeran",
+        "mRNA-4157",
+        "V940",
+        "Winrevair",
+        "MSD"
+      ]
+    },
+    {
+      "rank": 31,
+      "ticker": "HD",
+      "exchange": "NYSE",
+      "company_name": "Home Depot, Inc. (The)",
+      "binance_contracts": "HDUSDT",
+      "market_cap_usd_billions": 331.4865,
+      "sector": "Retail Trade",
+      "industry": "Home Improvement Chains",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Home Depot"
+      ]
+    },
+    {
+      "rank": 32,
+      "ticker": "BAC",
+      "exchange": "NYSE",
+      "company_name": "Bank of America Corporation",
+      "binance_contracts": "BACUSDT",
+      "market_cap_usd_billions": 321.2737,
+      "sector": "Finance",
+      "industry": "Major Banks",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Bank of America",
+        "BofA",
+        "Merrill Lynch",
+        "Brian Moynihan"
+      ]
+    },
+    {
+      "rank": 33,
+      "ticker": "INTC",
+      "exchange": "NASDAQ",
+      "company_name": "Intel Corporation",
+      "binance_contracts": "INTCUSDT",
+      "market_cap_usd_billions": 312.522,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Intel",
+        "Intel Foundry",
+        "Panther Lake",
+        "Xeon"
+      ]
+    },
+    {
+      "rank": 34,
+      "ticker": "UNH",
+      "exchange": "NYSE",
+      "company_name": "UnitedHealth Group Incorporated",
+      "binance_contracts": "UNHUSDT",
+      "market_cap_usd_billions": 311.1707,
+      "sector": "Health Services",
+      "industry": "Managed Health Care",
+      "strict_ticker_only": false,
+      "aliases": [
+        "UnitedHealth",
+        "UnitedHealthcare",
+        "Optum"
+      ]
+    },
+    {
+      "rank": 35,
+      "ticker": "ANET",
+      "exchange": "NYSE",
+      "company_name": "Arista Networks, Inc.",
+      "binance_contracts": "ANETUSDT",
+      "market_cap_usd_billions": 285.7816,
+      "sector": "Electronic Technology",
+      "industry": "Computer Peripherals",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Arista Networks",
+        "Arista"
+      ]
+    },
+    {
+      "rank": 36,
+      "ticker": "TXN",
+      "exchange": "NASDAQ",
+      "company_name": "Texas Instruments Incorporated",
+      "binance_contracts": "TXNUSDT",
+      "market_cap_usd_billions": 274.0397,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Texas Instruments"
+      ]
+    },
+    {
+      "rank": 37,
+      "ticker": "CRWD",
+      "exchange": "NASDAQ",
+      "company_name": "CrowdStrike Holdings, Inc.",
+      "binance_contracts": "CRWDUSDT",
+      "market_cap_usd_billions": 262.9464,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "CrowdStrike",
+        "Falcon platform",
+        "George Kurtz"
+      ]
+    },
+    {
+      "rank": 38,
+      "ticker": "IBM",
+      "exchange": "NYSE",
+      "company_name": "International Business Machines Corporation",
+      "binance_contracts": "IBMUSDT",
+      "market_cap_usd_billions": 261.4015,
+      "sector": "Technology Services",
+      "industry": "Information Technology Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "International Business Machines",
+        "IBM",
+        "Red Hat",
+        "watsonx"
+      ]
+    },
+    {
+      "rank": 39,
+      "ticker": "CAT",
+      "exchange": "NYSE",
+      "company_name": "Caterpillar, Inc.",
+      "binance_contracts": "CATUSDT",
+      "market_cap_usd_billions": 261.3366,
+      "sector": "Producer Manufacturing",
+      "industry": "Trucks/Construction/Farm Machinery",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Caterpillar"
+      ]
+    },
+    {
+      "rank": 40,
+      "ticker": "AMAT",
+      "exchange": "NASDAQ",
+      "company_name": "Applied Materials, Inc.",
+      "binance_contracts": "AMATUSDT",
+      "market_cap_usd_billions": 258.3825,
+      "sector": "Producer Manufacturing",
+      "industry": "Industrial Machinery",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Applied Materials"
+      ]
+    },
+    {
+      "rank": 41,
+      "ticker": "AMGN",
+      "exchange": "NASDAQ",
+      "company_name": "Amgen Inc.",
+      "binance_contracts": "AMGNUSDT",
+      "market_cap_usd_billions": 257.2251,
+      "sector": "Health Technology",
+      "industry": "Biotechnology",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Amgen",
+        "MariTide",
+        "Tezspire"
+      ]
+    },
+    {
+      "rank": 42,
+      "ticker": "NFLX",
+      "exchange": "NASDAQ",
+      "company_name": "Netflix, Inc.",
+      "binance_contracts": "NFLXUSDT",
+      "market_cap_usd_billions": 252.6622,
+      "sector": "Technology Services",
+      "industry": "Internet Software/Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Netflix"
+      ]
+    },
+    {
+      "rank": 43,
+      "ticker": "LRCX",
+      "exchange": "NASDAQ",
+      "company_name": "Lam Research Corporation",
+      "binance_contracts": "LRCXUSDT",
+      "market_cap_usd_billions": 246.3115,
+      "sector": "Producer Manufacturing",
+      "industry": "Industrial Machinery",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Lam Research"
+      ]
+    },
+    {
+      "rank": 44,
+      "ticker": "GS",
+      "exchange": "NYSE",
+      "company_name": "Goldman Sachs Group, Inc. (The)",
+      "binance_contracts": "GSUSDT",
+      "market_cap_usd_billions": 237.3586,
+      "sector": "Finance",
+      "industry": "Investment Banks/Brokers",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Goldman Sachs",
+        "David Solomon"
+      ]
+    },
+    {
+      "rank": 45,
+      "ticker": "DELL",
+      "exchange": "NYSE",
+      "company_name": "Dell Technologies Inc.",
+      "binance_contracts": "DELLUSDT",
+      "market_cap_usd_billions": 220.8863,
+      "sector": "Electronic Technology",
+      "industry": "Computer Processing Hardware",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Dell Technologies",
+        "Dell",
+        "Michael Dell"
+      ]
+    },
+    {
+      "rank": 46,
+      "ticker": "DIS",
+      "exchange": "NYSE",
+      "company_name": "Walt Disney Company (The)",
+      "binance_contracts": "DISUSDT",
+      "market_cap_usd_billions": 220.5408,
+      "sector": "Consumer Services",
+      "industry": "Movies/Entertainment",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Walt Disney",
+        "Disney",
+        "ESPN",
+        "Disney+",
+        "Hulu",
+        "Pixar"
+      ]
+    },
+    {
+      "rank": 47,
+      "ticker": "GEV",
+      "exchange": "NYSE",
+      "company_name": "GE Vernova Inc.",
+      "binance_contracts": "GEVUSDT",
+      "market_cap_usd_billions": 216.4158,
+      "sector": "Producer Manufacturing",
+      "industry": "Electrical Products",
+      "strict_ticker_only": false,
+      "aliases": [
+        "GE Vernova"
+      ]
+    },
+    {
+      "rank": 48,
+      "ticker": "SHOP",
+      "exchange": "NASDAQ",
+      "company_name": "Shopify Inc.",
+      "binance_contracts": "SHOPUSDT",
+      "market_cap_usd_billions": 213.2611,
+      "sector": "Commercial Services",
+      "industry": "Miscellaneous Commercial Services",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Shopify",
+        "Tobi Lütke"
+      ]
+    },
+    {
+      "rank": 49,
+      "ticker": "ARM",
+      "exchange": "NASDAQ",
+      "company_name": "Arm Holdings plc",
+      "binance_contracts": "ARMUSDT",
+      "market_cap_usd_billions": 208.9175,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Arm",
+        "Arm Holdings",
+        "Arm Ltd",
+        "Armv9",
+        "Rene Haas"
+      ]
+    },
+    {
+      "rank": 50,
+      "ticker": "BABA",
+      "exchange": "NYSE",
+      "company_name": "Alibaba Group Holding Limited",
+      "binance_contracts": "BABAUSDT",
+      "market_cap_usd_billions": 206.9728,
+      "sector": "Retail Trade",
+      "industry": "Internet Retail",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Alibaba",
+        "Alibaba Group",
+        "AliCloud",
+        "Alibaba Cloud",
+        "Taobao",
+        "Tmall",
+        "Qwen",
+        "Eddie Wu"
+      ]
+    },
+    {
+      "rank": 51,
+      "ticker": "MCD",
+      "exchange": "NYSE",
+      "company_name": "McDonald's Corporation",
+      "binance_contracts": "MCDUSDT",
+      "market_cap_usd_billions": 199.4548,
+      "sector": "Consumer Services",
+      "industry": "Restaurants",
+      "strict_ticker_only": true,
+      "aliases": [
+        "McDonald's",
+        "McDonalds"
+      ]
+    },
+    {
+      "rank": 52,
+      "ticker": "KLAC",
+      "exchange": "NASDAQ",
+      "company_name": "KLA Corporation",
+      "binance_contracts": "KLACUSDT",
+      "market_cap_usd_billions": 199.1187,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "KLA",
+        "KLA Corp",
+        "KLA Corporation"
+      ]
+    },
+    {
+      "rank": 53,
+      "ticker": "QCOM",
+      "exchange": "NASDAQ",
+      "company_name": "QUALCOMM Incorporated",
+      "binance_contracts": "QCOMUSDT",
+      "market_cap_usd_billions": 180.6695,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "QUALCOMM",
+        "Snapdragon",
+        "Cristiano Amon"
+      ]
+    },
+    {
+      "rank": 54,
+      "ticker": "NVO",
+      "exchange": "NYSE",
+      "company_name": "Novo Nordisk A/S",
+      "binance_contracts": "NVOUSDT",
+      "market_cap_usd_billions": 173.1434,
+      "sector": "Health Technology",
+      "industry": "Pharmaceuticals: Major",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Novo Nordisk",
+        "Ozempic",
+        "Wegovy",
+        "semaglutide",
+        "CagriSema",
+        "Novo's"
+      ]
+    },
+    {
+      "rank": 55,
+      "ticker": "APP",
+      "exchange": "NASDAQ",
+      "company_name": "Applovin Corporation",
+      "binance_contracts": "APPUSDT",
+      "market_cap_usd_billions": 162.9145,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Applovin",
+        "AXON 2"
+      ]
+    },
+    {
+      "rank": 56,
+      "ticker": "MRVL",
+      "exchange": "NASDAQ",
+      "company_name": "Marvell Technology, Inc.",
+      "binance_contracts": "MRVLUSDT",
+      "market_cap_usd_billions": 153.8606,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Marvell Technology",
+        "Marvell"
+      ]
+    },
+    {
+      "rank": 57,
+      "ticker": "SONY",
+      "exchange": "NYSE",
+      "company_name": "Sony Group Corporation",
+      "binance_contracts": "SONYUSDT",
+      "market_cap_usd_billions": 149.7731,
+      "sector": "Electronic Technology",
+      "industry": "Computer Processing Hardware",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Sony",
+        "PlayStation",
+        "PS5",
+        "PS6"
+      ]
+    },
+    {
+      "rank": 58,
+      "ticker": "PFE",
+      "exchange": "NYSE",
+      "company_name": "Pfizer, Inc.",
+      "binance_contracts": "PFEUSDT",
+      "market_cap_usd_billions": 146.9992,
+      "sector": "Health Technology",
+      "industry": "Pharmaceuticals: Major",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Pfizer",
+        "Comirnaty",
+        "Paxlovid",
+        "Albert Bourla",
+        "Seagen"
+      ]
+    },
+    {
+      "rank": 59,
+      "ticker": "BX",
+      "exchange": "NYSE",
+      "company_name": "Blackstone Inc.",
+      "binance_contracts": "BXUSDT",
+      "market_cap_usd_billions": 140.3112,
+      "sector": "Finance",
+      "industry": "Investment Managers",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Blackstone",
+        "Stephen Schwarzman",
+        "Jon Gray"
+      ]
+    },
+    {
+      "rank": 60,
+      "ticker": "FTNT",
+      "exchange": "NASDAQ",
+      "company_name": "Fortinet, Inc.",
+      "binance_contracts": "FTNTUSDT",
+      "market_cap_usd_billions": 139.4626,
+      "sector": "Technology Services",
+      "industry": "Information Technology Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Fortinet"
+      ]
+    },
+    {
+      "rank": 61,
+      "ticker": "IBKR",
+      "exchange": "NASDAQ",
+      "company_name": "Interactive Brokers Group, Inc.",
+      "binance_contracts": "IBKRUSDT",
+      "market_cap_usd_billions": 138.4375,
+      "sector": "Finance",
+      "industry": "Investment Banks/Brokers",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Interactive Brokers"
+      ]
+    },
+    {
+      "rank": 62,
+      "ticker": "WDC",
+      "exchange": "NASDAQ",
+      "company_name": "Western Digital Corporation",
+      "binance_contracts": "WDCUSDT",
+      "market_cap_usd_billions": 136.6654,
+      "sector": "Electronic Technology",
+      "industry": "Computer Peripherals",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Western Digital"
+      ]
+    },
+    {
+      "rank": 63,
+      "ticker": "NET",
+      "exchange": "NYSE",
+      "company_name": "Cloudflare, Inc.",
+      "binance_contracts": "NETUSDT",
+      "market_cap_usd_billions": 133.4083,
+      "sector": "Technology Services",
+      "industry": "Information Technology Services",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Cloudflare",
+        "Matthew Prince"
+      ]
+    },
+    {
+      "rank": 64,
+      "ticker": "ACN",
+      "exchange": "NYSE",
+      "company_name": "Accenture plc",
+      "binance_contracts": "ACNUSDT",
+      "market_cap_usd_billions": 131.0337,
+      "sector": "Technology Services",
+      "industry": "Information Technology Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Accenture"
+      ]
+    },
+    {
+      "rank": 65,
+      "ticker": "ETN",
+      "exchange": "NYSE",
+      "company_name": "Eaton Corporation, PLC",
+      "binance_contracts": "ETNUSDT",
+      "market_cap_usd_billions": 130.2796,
+      "sector": "Producer Manufacturing",
+      "industry": "Electrical Products",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Eaton",
+        "Eaton Corp",
+        "Eaton Corporation"
+      ]
+    },
+    {
+      "rank": 66,
+      "ticker": "CRM",
+      "exchange": "NYSE",
+      "company_name": "Salesforce, Inc.",
+      "binance_contracts": "CRMUSDT",
+      "market_cap_usd_billions": 125.4974,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Salesforce",
+        "Agentforce",
+        "Marc Benioff",
+        "Slack",
+        "Tableau"
+      ]
+    },
+    {
+      "rank": 67,
+      "ticker": "PDD",
+      "exchange": "NASDAQ",
+      "company_name": "PDD Holdings Inc.",
+      "binance_contracts": "PDDUSDT",
+      "market_cap_usd_billions": 124.5614,
+      "sector": "Retail Trade",
+      "industry": "Department Stores",
+      "strict_ticker_only": true,
+      "aliases": [
+        "PDD",
+        "PDD Holdings",
+        "Pinduoduo",
+        "Temu"
+      ]
+    },
+    {
+      "rank": 68,
+      "ticker": "UBER",
+      "exchange": "NYSE",
+      "company_name": "Uber Technologies, Inc.",
+      "binance_contracts": "UBERUSDT",
+      "market_cap_usd_billions": 122.1668,
+      "sector": "Transportation",
+      "industry": "Other Transportation",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Uber Technologies",
+        "Uber",
+        "Uber Eats",
+        "Dara Khosrowshahi"
+      ]
+    },
+    {
+      "rank": 69,
+      "ticker": "MDT",
+      "exchange": "NYSE",
+      "company_name": "Medtronic plc.",
+      "binance_contracts": "MDTUSDT",
+      "market_cap_usd_billions": 114.3123,
+      "sector": "Health Technology",
+      "industry": "Medical Specialties",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Medtronic"
+      ]
+    },
+    {
+      "rank": 70,
+      "ticker": "SNDK",
+      "exchange": "NASDAQ",
+      "company_name": "Sandisk Corporation",
+      "binance_contracts": "SNDKUSDT",
+      "market_cap_usd_billions": 105.0892,
+      "sector": "Electronic Technology",
+      "industry": "Computer Peripherals",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Sandisk"
+      ]
+    },
+    {
+      "rank": 71,
+      "ticker": "SNOW",
+      "exchange": "NYSE",
+      "company_name": "Snowflake Inc.",
+      "binance_contracts": "SNOWUSDT",
+      "market_cap_usd_billions": 105.0363,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Snowflake"
+      ]
+    },
+    {
+      "rank": 72,
+      "ticker": "MRNA",
+      "exchange": "NASDAQ",
+      "company_name": "Moderna, Inc.",
+      "binance_contracts": "MRNAUSDT",
+      "market_cap_usd_billions": 97.4165,
+      "sector": "Health Technology",
+      "industry": "Biotechnology",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Moderna",
+        "Spikevax",
+        "mRNA-4157",
+        "intismeran",
+        "V940",
+        "Stéphane Bancel",
+        "Stephane Bancel"
+      ]
+    },
+    {
+      "rank": 73,
+      "ticker": "CEG",
+      "exchange": "NASDAQ",
+      "company_name": "Constellation Energy Corporation",
+      "binance_contracts": "CEGUSDT",
+      "market_cap_usd_billions": 96.2247,
+      "sector": "Utilities",
+      "industry": "Electric Utilities",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Constellation Energy"
+      ]
+    },
+    {
+      "rank": 74,
+      "ticker": "GLW",
+      "exchange": "NYSE",
+      "company_name": "Corning Incorporated",
+      "binance_contracts": "GLWUSDT",
+      "market_cap_usd_billions": 96.1496,
+      "sector": "Electronic Technology",
+      "industry": "Electronic Components",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Corning"
+      ]
+    },
+    {
+      "rank": 75,
+      "ticker": "SNPS",
+      "exchange": "NASDAQ",
+      "company_name": "Synopsys, Inc.",
+      "binance_contracts": "SNPSUSDT",
+      "market_cap_usd_billions": 91.5061,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Synopsys",
+        "Ansys"
+      ]
+    },
+    {
+      "rank": 76,
+      "ticker": "CVNA",
+      "exchange": "NYSE",
+      "company_name": "Carvana Co.",
+      "binance_contracts": "CVNAUSDT",
+      "market_cap_usd_billions": 87.8858,
+      "sector": "Retail Trade",
+      "industry": "Specialty Stores",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Carvana Co",
+        "Carvana"
+      ]
+    },
+    {
+      "rank": 77,
+      "ticker": "NOW",
+      "exchange": "NYSE",
+      "company_name": "ServiceNow, Inc.",
+      "binance_contracts": "NOWUSDT",
+      "market_cap_usd_billions": 82.5106,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "ServiceNow",
+        "Bill McDermott"
+      ]
+    },
+    {
+      "rank": 78,
+      "ticker": "ADBE",
+      "exchange": "NASDAQ",
+      "company_name": "Adobe Inc.",
+      "binance_contracts": "ADBEUSDT",
+      "market_cap_usd_billions": 79.821,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Adobe",
+        "Photoshop",
+        "Firefly"
+      ]
+    },
+    {
+      "rank": 79,
+      "ticker": "VRT",
+      "exchange": "NYSE",
+      "company_name": "Vertiv Holdings, LLC",
+      "binance_contracts": "VRTUSDT",
+      "market_cap_usd_billions": 73.8584,
+      "sector": "Electronic Technology",
+      "industry": "Electronic Production Equipment",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Vertiv"
+      ]
+    },
+    {
+      "rank": 80,
+      "ticker": "MELI",
+      "exchange": "NASDAQ",
+      "company_name": "MercadoLibre, Inc.",
+      "binance_contracts": "MELIUSDT",
+      "market_cap_usd_billions": 73.847,
+      "sector": "Retail Trade",
+      "industry": "Internet Retail",
+      "strict_ticker_only": false,
+      "aliases": [
+        "MercadoLibre",
+        "Mercado Libre",
+        "Mercado Pago"
+      ]
+    },
+    {
+      "rank": 81,
+      "ticker": "DDOG",
+      "exchange": "NASDAQ",
+      "company_name": "Datadog, Inc.",
+      "binance_contracts": "DDOGUSDT",
+      "market_cap_usd_billions": 73.3509,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Datadog"
+      ]
+    },
+    {
+      "rank": 82,
+      "ticker": "HOOD",
+      "exchange": "NASDAQ",
+      "company_name": "Robinhood Markets, Inc.",
+      "binance_contracts": "HOODUSDT",
+      "market_cap_usd_billions": 65.8619,
+      "sector": "Finance",
+      "industry": "Investment Banks/Brokers",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Robinhood Markets",
+        "Robinhood",
+        "Vlad Tenev"
+      ]
+    },
+    {
+      "rank": 83,
+      "ticker": "HPE",
+      "exchange": "NYSE",
+      "company_name": "Hewlett Packard Enterprise Company",
+      "binance_contracts": "HPEUSDT",
+      "market_cap_usd_billions": 63.472,
+      "sector": "Electronic Technology",
+      "industry": "Computer Processing Hardware",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Hewlett Packard Enterprise",
+        "HPE",
+        "Juniper Networks"
+      ]
+    },
+    {
+      "rank": 84,
+      "ticker": "BE",
+      "exchange": "NYSE",
+      "company_name": "Bloom Energy Corporation",
+      "binance_contracts": "BEUSDT",
+      "market_cap_usd_billions": 62.9364,
+      "sector": "Electronic Technology",
+      "industry": "Electronic Production Equipment",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Bloom Energy"
+      ]
+    },
+    {
+      "rank": 85,
+      "ticker": "LITE",
+      "exchange": "NASDAQ",
+      "company_name": "Lumentum Holdings Inc.",
+      "binance_contracts": "LITEUSDT",
+      "market_cap_usd_billions": 62.6909,
+      "sector": "Producer Manufacturing",
+      "industry": "Electrical Products",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Lumentum"
+      ]
+    },
+    {
+      "rank": 86,
+      "ticker": "NU",
+      "exchange": "NYSE",
+      "company_name": "Nu Holdings Ltd.",
+      "binance_contracts": "NUUSDT",
+      "market_cap_usd_billions": 61.7397,
+      "sector": "Finance",
+      "industry": "Regional Banks",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Nu",
+        "Nu Holdings",
+        "Nubank"
+      ]
+    },
+    {
+      "rank": 87,
+      "ticker": "COHR",
+      "exchange": "NYSE",
+      "company_name": "Coherent Corp.",
+      "binance_contracts": "COHRUSDT",
+      "market_cap_usd_billions": 57.7759,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Coherent",
+        "Coherent Corp"
+      ]
+    },
+    {
+      "rank": 88,
+      "ticker": "RBLX",
+      "exchange": "NYSE",
+      "company_name": "Roblox Corporation",
+      "binance_contracts": "RBLXUSDT",
+      "market_cap_usd_billions": 51.424,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Roblox"
+      ]
+    },
+    {
+      "rank": 89,
+      "ticker": "OXY",
+      "exchange": "NYSE",
+      "company_name": "Occidental Petroleum Corporation",
+      "binance_contracts": "OXYUSDT",
+      "market_cap_usd_billions": 50.1347,
+      "sector": "Energy Minerals",
+      "industry": "Integrated Oil",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Occidental Petroleum",
+        "Occidental",
+        "Oxy"
+      ]
+    },
+    {
+      "rank": 90,
+      "ticker": "VST",
+      "exchange": "NYSE",
+      "company_name": "Vistra Corp.",
+      "binance_contracts": "VSTUSDT",
+      "market_cap_usd_billions": 47.4677,
+      "sector": "Utilities",
+      "industry": "Electric Utilities",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Vistra",
+        "Vistra Corp"
+      ]
+    },
+    {
+      "rank": 91,
+      "ticker": "NKE",
+      "exchange": "NYSE",
+      "company_name": "Nike, Inc.",
+      "binance_contracts": "NKEUSDT",
+      "market_cap_usd_billions": 47.1586,
+      "sector": "Consumer Non-Durables",
+      "industry": "Apparel/Footwear",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Nike",
+        "Jordan Brand"
+      ]
+    },
+    {
+      "rank": 92,
+      "ticker": "NOK",
+      "exchange": "NYSE",
+      "company_name": "Nokia Corporation Sponsored",
+      "binance_contracts": "NOKUSDT",
+      "market_cap_usd_billions": 46.6973,
+      "sector": "Electronic Technology",
+      "industry": "Telecommunications Equipment",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Nokia"
+      ]
+    },
+    {
+      "rank": 93,
+      "ticker": "ZS",
+      "exchange": "NASDAQ",
+      "company_name": "Zscaler, Inc.",
+      "binance_contracts": "ZSUSDT",
+      "market_cap_usd_billions": 46.6864,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Zscaler"
+      ]
+    },
+    {
+      "rank": 94,
+      "ticker": "PYPL",
+      "exchange": "NASDAQ",
+      "company_name": "PayPal Holdings, Inc.",
+      "binance_contracts": "PYPLUSDT",
+      "market_cap_usd_billions": 45.9936,
+      "sector": "Commercial Services",
+      "industry": "Miscellaneous Commercial Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "PayPal",
+        "Venmo",
+        "Braintree"
+      ]
+    },
+    {
+      "rank": 95,
+      "ticker": "EBAY",
+      "exchange": "NASDAQ",
+      "company_name": "eBay Inc.",
+      "binance_contracts": "EBAYUSDT",
+      "market_cap_usd_billions": 44.3741,
+      "sector": "Retail Trade",
+      "industry": "Internet Retail",
+      "strict_ticker_only": false,
+      "aliases": [
+        "eBay"
+      ]
+    },
+    {
+      "rank": 96,
+      "ticker": "ALAB",
+      "exchange": "NASDAQ",
+      "company_name": "Astera Labs, Inc.",
+      "binance_contracts": "ALABUSDT",
+      "market_cap_usd_billions": 42.0561,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Astera Labs"
+      ]
+    },
+    {
+      "rank": 97,
+      "ticker": "CIEN",
+      "exchange": "NYSE",
+      "company_name": "Ciena Corporation",
+      "binance_contracts": "CIENUSDT",
+      "market_cap_usd_billions": 41.577,
+      "sector": "Electronic Technology",
+      "industry": "Telecommunications Equipment",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Ciena"
+      ]
+    },
+    {
+      "rank": 98,
+      "ticker": "STM",
+      "exchange": "NYSE",
+      "company_name": "STMicroelectronics N.V.",
+      "binance_contracts": "STMUSDT",
+      "market_cap_usd_billions": 41.5295,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": true,
+      "aliases": [
+        "STMicroelectronics N.V",
+        "STMicroelectronics"
+      ]
+    },
+    {
+      "rank": 99,
+      "ticker": "RKLB",
+      "exchange": "NASDAQ",
+      "company_name": "Rocket Lab Corporation",
+      "binance_contracts": "RKLBUSDT",
+      "market_cap_usd_billions": 40.4218,
+      "sector": "Electronic Technology",
+      "industry": "Aerospace & Defense",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Rocket Lab",
+        "Electron rocket",
+        "Neutron rocket",
+        "Peter Beck"
+      ]
+    },
+    {
+      "rank": 100,
+      "ticker": "TTWO",
+      "exchange": "NASDAQ",
+      "company_name": "Take-Two Interactive Software, Inc.",
+      "binance_contracts": "TTWOUSDT",
+      "market_cap_usd_billions": 39.3167,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Take-Two Interactive Software",
+        "Take-Two",
+        "Rockstar Games",
+        "GTA 6",
+        "GTA VI",
+        "Grand Theft Auto"
+      ]
+    },
+    {
+      "rank": 101,
+      "ticker": "TER",
+      "exchange": "NASDAQ",
+      "company_name": "Teradyne, Inc.",
+      "binance_contracts": "TERUSDT",
+      "market_cap_usd_billions": 38.3255,
+      "sector": "Electronic Technology",
+      "industry": "Electronic Production Equipment",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Teradyne"
+      ]
+    },
+    {
+      "rank": 102,
+      "ticker": "FLEX",
+      "exchange": "NASDAQ",
+      "company_name": "Flex Ltd.",
+      "binance_contracts": "FLEXUSDT",
+      "market_cap_usd_billions": 32.8597,
+      "sector": "Electronic Technology",
+      "industry": "Electronic Production Equipment",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Flex Ltd"
+      ]
+    },
+    {
+      "rank": 103,
+      "ticker": "CBRS",
+      "exchange": "NASDAQ",
+      "company_name": "Cerebras Systems Inc.",
+      "binance_contracts": "CBRSUSDT",
+      "market_cap_usd_billions": 32.6781,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Cerebras Systems",
+        "Cerebras"
+      ]
+    },
+    {
+      "rank": 104,
+      "ticker": "TEAM",
+      "exchange": "NASDAQ",
+      "company_name": "Atlassian Corporation",
+      "binance_contracts": "TEAMUSDT",
+      "market_cap_usd_billions": 32.1591,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Atlassian",
+        "Jira",
+        "Confluence"
+      ]
+    },
+    {
+      "rank": 105,
+      "ticker": "CRWV",
+      "exchange": "NASDAQ",
+      "company_name": "CoreWeave, Inc.",
+      "binance_contracts": "CRWVUSDT",
+      "market_cap_usd_billions": 31.2591,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "CoreWeave"
+      ]
+    },
+    {
+      "rank": 106,
+      "ticker": "NBIS",
+      "exchange": "NASDAQ",
+      "company_name": "Nebius Group N.V.",
+      "binance_contracts": "NBISUSDT",
+      "market_cap_usd_billions": 31.0974,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Nebius"
+      ]
+    },
+    {
+      "rank": 107,
+      "ticker": "CCJ",
+      "exchange": "NYSE",
+      "company_name": "Cameco Corporation",
+      "binance_contracts": "CCJUSDT",
+      "market_cap_usd_billions": 29.5291,
+      "sector": "Non-Energy Minerals",
+      "industry": "Other Metals/Minerals",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Cameco"
+      ]
+    },
+    {
+      "rank": 108,
+      "ticker": "EQT",
+      "exchange": "NYSE",
+      "company_name": "EQT Corporation",
+      "binance_contracts": "EQTUSDT",
+      "market_cap_usd_billions": 29.357,
+      "sector": "Energy Minerals",
+      "industry": "Integrated Oil",
+      "strict_ticker_only": true,
+      "aliases": [
+        "EQT",
+        "EQT Corporation"
+      ]
+    },
+    {
+      "rank": 109,
+      "ticker": "BSP",
+      "exchange": "NASDAQ",
+      "company_name": "Bending Spoons S.p.A.",
+      "binance_contracts": "BSPUSDT",
+      "market_cap_usd_billions": 28.89,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Bending Spoons S.p.A",
+        "Bending Spoons",
+        "Evernote"
+      ]
+    },
+    {
+      "rank": 110,
+      "ticker": "ZM",
+      "exchange": "NASDAQ",
+      "company_name": "Zoom Communications, Inc.",
+      "binance_contracts": "ZMUSDT",
+      "market_cap_usd_billions": 25.4837,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Zoom Communications",
+        "Zoom Video"
+      ]
+    },
+    {
+      "rank": 111,
+      "ticker": "MSTR",
+      "exchange": "NASDAQ",
+      "company_name": "Strategy Inc",
+      "binance_contracts": "MSTRUSDT",
+      "market_cap_usd_billions": 24.9823,
+      "sector": "Finance",
+      "industry": "Financial Conglomerates",
+      "strict_ticker_only": false,
+      "aliases": [
+        "MicroStrategy",
+        "Strategy Inc",
+        "Strategy Incorporated",
+        "Michael Saylor"
+      ]
+    },
+    {
+      "rank": 112,
+      "ticker": "COIN",
+      "exchange": "NASDAQ",
+      "company_name": "Coinbase Global, Inc.",
+      "binance_contracts": "COINUSDT",
+      "market_cap_usd_billions": 24.8004,
+      "sector": "Finance",
+      "industry": "Investment Banks/Brokers",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Coinbase Global",
+        "Coinbase",
+        "Brian Armstrong",
+        "Base network"
+      ]
+    },
+    {
+      "rank": 113,
+      "ticker": "MDB",
+      "exchange": "NASDAQ",
+      "company_name": "MongoDB, Inc.",
+      "binance_contracts": "MDBUSDT",
+      "market_cap_usd_billions": 21.768,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "MongoDB"
+      ]
+    },
+    {
+      "rank": 114,
+      "ticker": "RDDT",
+      "exchange": "NYSE",
+      "company_name": "Reddit, Inc.",
+      "binance_contracts": "RDDTUSDT",
+      "market_cap_usd_billions": 20.8232,
+      "sector": "Technology Services",
+      "industry": "Internet Software/Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Reddit"
+      ]
+    },
+    {
+      "rank": 115,
+      "ticker": "CRDO",
+      "exchange": "NASDAQ",
+      "company_name": "Credo Technology Group Holding Ltd",
+      "binance_contracts": "CRDOUSDT",
+      "market_cap_usd_billions": 19.3649,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Credo Technology"
+      ]
+    },
+    {
+      "rank": 116,
+      "ticker": "RIVN",
+      "exchange": "NASDAQ",
+      "company_name": "Rivian Automotive, Inc.",
+      "binance_contracts": "RIVNUSDT",
+      "market_cap_usd_billions": 18.4,
+      "sector": "Consumer Durables",
+      "industry": "Motor Vehicles",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Rivian Automotive",
+        "Rivian"
+      ]
+    },
+    {
+      "rank": 117,
+      "ticker": "QNT",
+      "exchange": "NASDAQ",
+      "company_name": "Quantinuum Inc.",
+      "binance_contracts": "QNTXUSDT",
+      "market_cap_usd_billions": 17.9957,
+      "sector": "Electronic Technology",
+      "industry": "Computer Processing Hardware",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Quantinuum"
+      ]
+    },
+    {
+      "rank": 118,
+      "ticker": "SMCI",
+      "exchange": "NASDAQ",
+      "company_name": "Super Micro Computer, Inc.",
+      "binance_contracts": "SMCIUSDT",
+      "market_cap_usd_billions": 17.2379,
+      "sector": "Electronic Technology",
+      "industry": "Computer Processing Hardware",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Super Micro Computer",
+        "Super Micro",
+        "Supermicro"
+      ]
+    },
+    {
+      "rank": 119,
+      "ticker": "AKAM",
+      "exchange": "NASDAQ",
+      "company_name": "Akamai Technologies, Inc.",
+      "binance_contracts": "AKAMUSDT",
+      "market_cap_usd_billions": 17.1878,
+      "sector": "Technology Services",
+      "industry": "Data Processing Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Akamai Technologies",
+        "Akamai"
+      ]
+    },
+    {
+      "rank": 120,
+      "ticker": "SOFI",
+      "exchange": "NASDAQ",
+      "company_name": "SoFi Technologies, Inc.",
+      "binance_contracts": "SOFIUSDT",
+      "market_cap_usd_billions": 17.0406,
+      "sector": "Finance",
+      "industry": "Finance/Rental/Leasing",
+      "strict_ticker_only": false,
+      "aliases": [
+        "SoFi Technologies",
+        "SoFi"
+      ]
+    },
+    {
+      "rank": 121,
+      "ticker": "IONQ",
+      "exchange": "NYSE",
+      "company_name": "IonQ, Inc.",
+      "binance_contracts": "IONQUSDT",
+      "market_cap_usd_billions": 16.997,
+      "sector": "Electronic Technology",
+      "industry": "Computer Processing Hardware",
+      "strict_ticker_only": false,
+      "aliases": [
+        "IonQ"
+      ]
+    },
+    {
+      "rank": 122,
+      "ticker": "TEM",
+      "exchange": "NASDAQ",
+      "company_name": "Tempus AI, Inc.",
+      "binance_contracts": "TEMUSDT",
+      "market_cap_usd_billions": 13.3235,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Tempus AI",
+        "Tempus"
+      ]
+    },
+    {
+      "rank": 123,
+      "ticker": "FRHC",
+      "exchange": "NASDAQ",
+      "company_name": "Freedom Holding Corp.",
+      "binance_contracts": "FRHCUSDT",
+      "market_cap_usd_billions": 12.5485,
+      "sector": "Finance",
+      "industry": "Investment Banks/Brokers",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Freedom Holding"
+      ]
+    },
+    {
+      "rank": 124,
+      "ticker": "CRCL",
+      "exchange": "NYSE",
+      "company_name": "Circle Internet Group, Inc.",
+      "binance_contracts": "CRCLUSDT",
+      "market_cap_usd_billions": 11.6937,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "Circle Internet",
+        "Jeremy Allaire",
+        "USDC"
+      ]
+    },
+    {
+      "rank": 125,
+      "ticker": "ASTS",
+      "exchange": "NASDAQ",
+      "company_name": "AST SpaceMobile, Inc.",
+      "binance_contracts": "ASTSUSDT",
+      "market_cap_usd_billions": 10.9699,
+      "sector": "Communications",
+      "industry": "Specialty Telecommunications",
+      "strict_ticker_only": false,
+      "aliases": [
+        "AST SpaceMobile"
+      ]
+    },
+    {
+      "rank": 126,
+      "ticker": "GME",
+      "exchange": "NYSE",
+      "company_name": "GameStop Corporation",
+      "binance_contracts": "GMEUSDT",
+      "market_cap_usd_billions": 10.8197,
+      "sector": "Retail Trade",
+      "industry": "Electronics/Appliance Stores",
+      "strict_ticker_only": true,
+      "aliases": [
+        "GameStop",
+        "Ryan Cohen"
+      ]
+    },
+    {
+      "rank": 127,
+      "ticker": "PAYP",
+      "exchange": "NASDAQ",
+      "company_name": "PayPay Corporation - American Depository Shares",
+      "binance_contracts": "PAYPUSDT",
+      "market_cap_usd_billions": 9.7741,
+      "sector": "Commercial Services",
+      "industry": "Miscellaneous Commercial Services",
+      "strict_ticker_only": true,
+      "aliases": [
+        "PayPay"
+      ]
+    },
+    {
+      "rank": 128,
+      "ticker": "TWST",
+      "exchange": "NASDAQ",
+      "company_name": "Twist Bioscience Corporation",
+      "binance_contracts": "TWSTUSDT",
+      "market_cap_usd_billions": 8.8891,
+      "sector": "Health Technology",
+      "industry": "Biotechnology",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Twist Bioscience"
+      ]
+    },
+    {
+      "rank": 129,
+      "ticker": "GTLB",
+      "exchange": "NASDAQ",
+      "company_name": "GitLab Inc.",
+      "binance_contracts": "GTLBUSDT",
+      "market_cap_usd_billions": 8.5545,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": false,
+      "aliases": [
+        "GitLab"
+      ]
+    },
+    {
+      "rank": 130,
+      "ticker": "DKNG",
+      "exchange": "NASDAQ",
+      "company_name": "DraftKings Inc.",
+      "binance_contracts": "DKNGUSDT",
+      "market_cap_usd_billions": 8.4959,
+      "sector": "Consumer Services",
+      "industry": "Movies/Entertainment",
+      "strict_ticker_only": false,
+      "aliases": [
+        "DraftKings"
+      ]
+    },
+    {
+      "rank": 131,
+      "ticker": "BMNR",
+      "exchange": "NYSE",
+      "company_name": "BitMine Immersion Technologies, Inc.",
+      "binance_contracts": "BMNRUSDT",
+      "market_cap_usd_billions": 7.9371,
+      "sector": "Finance",
+      "industry": "Financial Conglomerates",
+      "strict_ticker_only": false,
+      "aliases": [
+        "BitMine Immersion Technologies",
+        "BitMine",
+        "BitMine Immersion"
+      ]
+    },
+    {
+      "rank": 132,
+      "ticker": "HUT",
+      "exchange": "NASDAQ",
+      "company_name": "Hut 8 Corp.",
+      "binance_contracts": "HUTUSDT",
+      "market_cap_usd_billions": 7.6716,
+      "sector": "Technology Services",
+      "industry": "Data Processing Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Hut 8"
+      ]
+    },
+    {
+      "rank": 133,
+      "ticker": "BB",
+      "exchange": "NYSE",
+      "company_name": "BlackBerry Limited",
+      "binance_contracts": "BBXUSDT",
+      "market_cap_usd_billions": 7.4288,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "BlackBerry"
+      ]
+    },
+    {
+      "rank": 134,
+      "ticker": "MP",
+      "exchange": "NYSE",
+      "company_name": "MP Materials Corp.",
+      "binance_contracts": "MPUSDT",
+      "market_cap_usd_billions": 6.259,
+      "sector": "Non-Energy Minerals",
+      "industry": "Other Metals/Minerals",
+      "strict_ticker_only": true,
+      "aliases": [
+        "MP Materials"
+      ]
+    },
+    {
+      "rank": 135,
+      "ticker": "IREN",
+      "exchange": "NASDAQ",
+      "company_name": "IREN Limited",
+      "binance_contracts": "IRENUSDT",
+      "market_cap_usd_billions": 6.0174,
+      "sector": "Technology Services",
+      "industry": "Data Processing Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "IREN",
+        "IREN Limited",
+        "Iris Energy"
+      ]
+    },
+    {
+      "rank": 136,
+      "ticker": "NIO",
+      "exchange": "NYSE",
+      "company_name": "NIO Inc.",
+      "binance_contracts": "NIOUSDT",
+      "market_cap_usd_billions": 5.961,
+      "sector": "Consumer Durables",
+      "industry": "Motor Vehicles",
+      "strict_ticker_only": false,
+      "aliases": [
+        "NIO",
+        "NIO Inc"
+      ]
+    },
+    {
+      "rank": 137,
+      "ticker": "VKTX",
+      "exchange": "NASDAQ",
+      "company_name": "Viking Therapeutics, Inc.",
+      "binance_contracts": "VKTXUSDT",
+      "market_cap_usd_billions": 4.9453,
+      "sector": "Health Technology",
+      "industry": "Pharmaceuticals: Major",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Viking Therapeutics",
+        "VK2735"
+      ]
+    },
+    {
+      "rank": 138,
+      "ticker": "PATH",
+      "exchange": "NYSE",
+      "company_name": "UiPath, Inc.",
+      "binance_contracts": "PATHUSDT",
+      "market_cap_usd_billions": 4.7825,
+      "sector": "Technology Services",
+      "industry": "Packaged Software",
+      "strict_ticker_only": true,
+      "aliases": [
+        "UiPath"
+      ]
+    },
+    {
+      "rank": 139,
+      "ticker": "OKLO",
+      "exchange": "NYSE",
+      "company_name": "Oklo Inc.",
+      "binance_contracts": "OKLOUSDT",
+      "market_cap_usd_billions": 4.2749,
+      "sector": "Producer Manufacturing",
+      "industry": "Industrial Machinery",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Oklo"
+      ]
+    },
+    {
+      "rank": 140,
+      "ticker": "APLD",
+      "exchange": "NASDAQ",
+      "company_name": "Applied Digital Corporation",
+      "binance_contracts": "APLDUSDT",
+      "market_cap_usd_billions": 3.7103,
+      "sector": "Technology Services",
+      "industry": "Data Processing Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Applied Digital"
+      ]
+    },
+    {
+      "rank": 141,
+      "ticker": "AAOI",
+      "exchange": "NASDAQ",
+      "company_name": "Applied Optoelectronics, Inc.",
+      "binance_contracts": "AAOIUSDT",
+      "market_cap_usd_billions": 3.3072,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Applied Optoelectronics"
+      ]
+    },
+    {
+      "rank": 142,
+      "ticker": "AMC",
+      "exchange": "NYSE",
+      "company_name": "AMC Entertainment Holdings, Inc.",
+      "binance_contracts": "AMCUSDT",
+      "market_cap_usd_billions": 3.2759,
+      "sector": "Consumer Services",
+      "industry": "Movies/Entertainment",
+      "strict_ticker_only": true,
+      "aliases": [
+        "AMC Entertainment",
+        "AMC Theatres"
+      ]
+    },
+    {
+      "rank": 143,
+      "ticker": "HIMS",
+      "exchange": "NYSE",
+      "company_name": "Hims & Hers Health, Inc.",
+      "binance_contracts": "HIMSUSDT",
+      "market_cap_usd_billions": 3.12,
+      "sector": "Health Services",
+      "industry": "Medical/Nursing Services",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Hims & Hers Health",
+        "Hims & Hers",
+        "Hims"
+      ]
+    },
+    {
+      "rank": 144,
+      "ticker": "ONDS",
+      "exchange": "NASDAQ",
+      "company_name": "Ondas Inc",
+      "binance_contracts": "ONDSUSDT",
+      "market_cap_usd_billions": 2.768,
+      "sector": "Electronic Technology",
+      "industry": "Telecommunications Equipment",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Ondas",
+        "Ondas Holdings",
+        "Ondas Inc"
+      ]
+    },
+    {
+      "rank": 145,
+      "ticker": "AXTI",
+      "exchange": "NASDAQ",
+      "company_name": "AXT Inc",
+      "binance_contracts": "AXTIUSDT",
+      "market_cap_usd_billions": 2.7091,
+      "sector": "Electronic Technology",
+      "industry": "Electronic Production Equipment",
+      "strict_ticker_only": false,
+      "aliases": [
+        "AXT",
+        "AXT Inc",
+        "AXT, Inc."
+      ]
+    },
+    {
+      "rank": 146,
+      "ticker": "PENG",
+      "exchange": "NASDAQ",
+      "company_name": "Penguin Solutions, Inc.",
+      "binance_contracts": "PENGUSDT",
+      "market_cap_usd_billions": 2.632,
+      "sector": "Electronic Technology",
+      "industry": "Semiconductors",
+      "strict_ticker_only": false,
+      "aliases": [
+        "Penguin Solutions"
+      ]
+    }
+  ]
+}

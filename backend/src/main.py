@@ -134,6 +134,15 @@ def parse_args() -> argparse.Namespace:
     local_classifier.add_argument("--model-dir", default=None, help="Override ODAILY_LOCAL_MODEL_DIR.")
     local_classifier.add_argument("--threads", type=int, default=2, help="ONNX intra-op CPU threads. Defaults to 2.")
 
+    equity_jury = subparsers.add_parser(
+        "equity-jury-server",
+        help="Run the local 3-model ONNX equity news jury loopback server.",
+    )
+    equity_jury.add_argument("--host", default="127.0.0.1", help="Bind host. Defaults to 127.0.0.1.")
+    equity_jury.add_argument("--port", type=int, default=8789, help="Bind port. Defaults to 8789.")
+    equity_jury.add_argument("--model-dir", default=None, help="Override ODAILY_EQUITY_JURY_MODEL_DIR.")
+    equity_jury.add_argument("--threads", type=int, default=2, help="ONNX intra-op CPU threads. Defaults to 2.")
+
     self_upgrade_replay = subparsers.add_parser(
         "ai-text-self-upgrade-replay",
         help="Replay text and fact review cases inside an explicit ISO 8601 time window.",
@@ -1106,6 +1115,17 @@ def local_pipeline_server_command(args: argparse.Namespace) -> int:
 
 def local_classifier_server_command(args: argparse.Namespace) -> int:
     from packages.local_classifier.server import run_server
+
+    return run_server(
+        host=args.host,
+        port=args.port,
+        model_dir=args.model_dir,
+        intra_op_threads=args.threads,
+    )
+
+
+def equity_jury_server_command(args: argparse.Namespace) -> int:
+    from packages.equity_jury.server import run_server
 
     return run_server(
         host=args.host,
@@ -2423,6 +2443,8 @@ def main() -> int:
             return local_pipeline_server_command(args)
         if args.command == "local-classifier-server":
             return local_classifier_server_command(args)
+        if args.command == "equity-jury-server":
+            return equity_jury_server_command(args)
         if args.command == "ai-text-self-upgrade-replay":
             return ai_text_self_upgrade_replay_command(args)
         if args.command == "local-pipeline-skip-legacy":

@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from packages.equity_jury.client import score_remote
+from packages.equity_jury.matcher import EquityAliasMatcher
+from packages.equity_jury.runtime import compose_jury_verdict
+from packages.equity_jury.server import _Handler
+
+
+def test_matcher_loads_146_companies_and_filters_spam() -> None:
+    matcher = EquityAliasMatcher.from_file()
+    assert matcher.company_count == 146
+
+    spam = matcher.match(
+        "BILL Stock Alert: Halper Sadeh LLC is Investigating Whether BILL Holdings is Obtaining a Fair Price"
+    )
+    assert spam.is_spam is True
+    assert spam.matched is False
+
+    hit_mrk = matcher.match(
+        "Merck and Moderna Announce Phase 2 INTerpath-005 Trial Results",
+        "Evaluating intismeran autogene plus KEYTRUDA.",
+    )
+    assert hit_mrk.matched is True
+    assert "MRK" in hit_mrk.matched_tickers
+    assert "MRNA" in hit_mrk.matched_tickers
+
+    hit_brand = matcher.match("Hims & Hers Adds Novo's Glemway Following FDA Approval")
+    assert "HIMS" in hit_brand.matched_tickers
+    assert "NVO" in hit_brand.matched_tickers
+
+    # Ensure generic word "strategy" does not falsely trigger MSTR
+    no_mstr = matcher.match("Taimei Technology Unveils AI-Driven Drug Development Strategy")
+    assert "MSTR" not in no_mstr.matched_tickers
+
+
+def test_compose_jury_verdict_uses_fb_for_direction_only() -> None:
+    verdict = compose_jury_verdict(
+        {
+            "fb": {"positive": 0.03, "negative": 0.73, "neutral": 0.24},
+            "dr": {"positive": 0.99, "negative": 0.00, "neutral": 0.01},  # flipped direction
+            "tw": {"positive": 0.19, "negative": 0.07, "neutral": 0.74},
+        },
+        weights={"fb": 0.40, "dr": 0.30, "tw": 0.30},
+        threshold=0.75,
+        vote_charge_cutoff=0.50,
+        direction_juror="fb",
+    )
+    assert verdict["direction_hint"] == "negative"
+    assert verdict["votes"] == 2
+    assert verdict["passed"] is False  # 0.4*0.76 + 0.3*0.99 + 0.3*0.26 = 0.679
+    assert abs(verdict["heat"] - 0.679) < 0.001
+
+    high = compose_jury_verdict(
+        {
+            "fb": {"positive": 0.71, "negative": 0.04, "neutral": 0.25},
+            "dr": {"positive": 0.99, "negative": 0.00, "neutral": 0.01},
+            "tw": {"positive": 0.68, "negative": 0.02, "neutral": 0.30},
+        },
+        weights={"fb": 0.40, "dr": 0.30, "tw": 0.30},
+        threshold=0.75,
+        vote_charge_cutoff=0.50,
+        direction_juror="fb",
+    )
+    assert high["passed"] is True
+    assert high["votes"] == 3
+    assert high["direction_hint"] == "positive"
+
+
+class _FakeEngine:
+    version = "equity-jury-v1"
+    jurors = {"fb": None, "dr": None, "tw": None}
+    weights = {"fb": 0.4, "dr": 0.3, "tw": 0.3}
+    default_threshold = 0.75
+    max_length = 256
+
+    def health(self):
+        return {"status": "ok", "version": self.version, "jurors": ["dr", "fb", "tw"]}
+
+    def score(self, text: str, *, threshold: float | None = None):
+        thr = self.default_threshold if threshold is None else threshold
+        return {
+            "model_version": self.version,
+            "heat": 0.81,
+            "passed": 0.81 >= thr,
+            "threshold": thr,
+            "votes": 3,
+            "direction_hint": "positive",
+            "jurors": {},
+            "latency_ms": 1.2,
+        }
+
+
+def test_http_server_and_client_roundtrip() -> None:
+    handler = type("FakeHandler", (_Handler,), {"engine": _FakeEngine()})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        res = score_remote(
+            title="Test headline",
+            content="Test body",
+            url=f"http://127.0.0.1:{port}",
+            timeout_seconds=2.0,
+        )
+        assert res is not None
+        assert res["heat"] == 0.81
+        assert res["passed"] is True
+        assert res["direction_hint"] == "positive"
+    finally:
+        server.shutdown()
+        server.server_close()
