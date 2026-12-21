@@ -4440,6 +4440,9 @@ function NonMainstreamSourceRow({
           </div>
           <div className="sourceIdentityMeta">
             <span>{source.site_key}</span>
+            {source.pipeline_mode === 'write_flow' && ['fortune_crypto', 'bloomberg_news'].includes(source.site_key) && (
+              <span>全文优先，缺正文时提醒</span>
+            )}
             {proxyBadgeText && (
               <span className={source.proxy_recovered === false ? 'sourceProxyBadge warn' : 'sourceProxyBadge'}>
                 {proxyBadgeText}

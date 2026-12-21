@@ -360,7 +360,7 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         homepage_url="https://fortune.com/section/crypto/",
         list_url="https://fortune.com/section/crypto/",
         capture_method="html_request",
-        pipeline_mode="alert_only",
+        pipeline_mode="write_flow",
     ),
     "the_block": SiteDefinition(
         site_key="the_block",
@@ -377,7 +377,7 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         homepage_url=BLOOMBERG_BASE_URL,
         list_url=BLOOMBERG_NEWS_RSS_URL,
         capture_method="html_request",
-        pipeline_mode="alert_only",
+        pipeline_mode="write_flow",
         source_group=SOURCE_GROUP_MIXED_SOURCE,
     ),
 }
@@ -3728,7 +3728,8 @@ def is_news_bitcoin_feed_item_relevant(*, title: str, detail_url: str, categorie
 
 
 def is_fortune_crypto_relevant(title: str, url: str) -> bool:
-    if "/crypto/" in urlparse(url).path.lower():
+    path = urlparse(url).path.lower()
+    if "/crypto/" in path or re.search(r"(?:/|-)(?:stablecoins?|bitcoin|ethereum|crypto|blockchain)(?:-|/|$)", path):
         return True
     return bool(FORTUNE_CRYPTO_PATTERN.search(title))
 

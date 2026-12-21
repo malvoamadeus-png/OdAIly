@@ -63,11 +63,11 @@ def test_bloomberg_rss_parser_extracts_fields_and_deduplicates_urls() -> None:
     assert page.published_at_raw == "Tue, 27 Oct 2026 01:00:00 GMT"
 
 
-def test_bloomberg_site_is_registered_in_mixed_alert_only_group() -> None:
+def test_bloomberg_site_is_registered_in_mixed_write_flow_group() -> None:
     site = get_site_registry()["bloomberg_news"]
 
     assert site.list_url == "https://www.bloomberg.com/feeds/news.rss"
-    assert site.pipeline_mode == "alert_only"
+    assert site.pipeline_mode == "write_flow"
     assert site.source_group == "mixed_source"
 
 
@@ -137,6 +137,7 @@ def test_bloomberg_first_poll_seeds_then_new_items_enter_alert_pipeline(monkeypa
     assert task["source"] == "external_media_alert"
     assert task["source_url"] == new.detail_url
     assert task["content"] == new.excerpt
+    assert task["metadata"]["pipeline_mode"] == "alert_only"
     assert task["metadata"]["site_key"] == "bloomberg_news"
     assert task["metadata"]["source_group"] == "mixed_source"
     assert pipeline.jobs[0]["job_type"] == "alert_only"
@@ -344,3 +345,79 @@ def test_bloomberg_feed_shows_matching_topic_badge(tmp_path: Path) -> None:
         "Crypto / 特朗普 / AI",
     }
     assert row["meta_json"]["bloomberg_categories"] == ["crypto", "trump", "ai"]
+
+@pytest.mark.parametrize("key", ["fortune_crypto", "bloomberg_news"])
+def test_public_fulltext_and_unmatched_alert_in_one_round(monkeypatch, key):
+    from email.utils import format_datetime
+    from packages.non_mainstream_media.public_text import SWISS, FORTUNE
+
+    site = get_site_registry()[key]
+    assert site.pipeline_mode == "write_flow"
+    repo = InMemoryNonMainstreamMediaRepository()
+    repo.sync_sources([site])
+    client = RecordingPipelineClient()
+    classifier = SimpleNamespace(model="test", classify_fulltext=lambda **kw: SimpleNamespace(target="ai", reason=None))
+    worker = NonMainstreamMediaWorker(repository=repo, site_registry={key: site},
+                                    pipeline_client=client, mixed_classifier=classifier)
+    now = datetime.now(UTC)
+    url = site.homepage_url.rstrip("/") + "/story"
+    pages = [DiscoveredPage("old", "old", title="Old")]
+    monkeypatch.setattr("packages.non_mainstream_media.worker.fetch_discovered_pages", lambda *a, **kw: list(pages))
+    assert worker.process_source(repo.list_sources()[0]).seeded_count == 1
+    pages.extend([DiscoveredPage(url, url, title="Story", published_at=now),
+                  DiscoveredPage(url+"2", url+"2", title="Other", excerpt="Summary", published_at=now)])
+    body = "<p>" + "Article text " * 30 + "</p>"
+    partner = "https://www.swissinfo.ch/eng/story/123"
+    payloads = {
+        FORTUNE: f"""<rss xmlns:content="urn:content"><channel><item><title>Story</title>
+        <link>https://fortune.com/section/crypto/story/</link><pubDate>{format_datetime(now)}</pubDate>
+        <content:encoded><![CDATA[{body*3}]]></content:encoded></item></channel></rss>""",
+        SWISS: f'<main><a href="{partner}">Read more: Story</a></main>',
+        partner: f"""<h1>Story</h1><time datetime="{now.isoformat()}"></time>
+        <div class="article-main"><p>(Bloomberg) Lead</p>{body*3}<p>&copy;2026 Bloomberg L.P.</p></div>""",
+    }
+    calls = []
+    def fetch(url, **kwargs):
+        calls.append(url)
+        if url not in payloads:
+            raise TimeoutError()
+        return payloads[url]
+    monkeypatch.setattr("packages.non_mainstream_media.worker.fetch_html", fetch)
+    result = worker.process_source(repo.list_sources()[0])
+    assert result.saved_count == 2
+    assert result.metadata["alert_fallback_count"] == 1
+    assert [j["job_type"] for j in client.jobs] == ["write_flow", "alert_only"]
+    full, alert = repo.tasks
+    assert full["source_url"] == url and len(full["content"]) > 800
+    assert full["source"] == ("ai_source" if key == "bloomberg_news" else "non_mainstream_media")
+    assert full["metadata"]["fulltext_url"] == (partner if key == "bloomberg_news" else FORTUNE)
+    assert alert["metadata"]["pipeline_mode"] == "alert_only"
+    assert worker.process_source(repo.list_sources()[0]).saved_count == 0
+    assert len(calls) == 2
+
+
+def test_fortune_old_slug_is_discovered_but_not_replayed():
+    from packages.non_mainstream_media.public_text import old_fortune_url
+    from packages.non_mainstream_media.fetcher import discover_fortune_pages
+
+    url = "https://fortune.com/2020/01/02/digital-id-stablecoin-news/"
+    pages = discover_fortune_pages(f'<a href="{url}">Digital ID update</a>')
+    assert old_fortune_url(pages[0].detail_url)
+
+
+@pytest.mark.parametrize("bad", ["time", "attribution", "title", "truncated"])
+def test_swissinfo_rejects_unverified_reprints(bad):
+    from packages.non_mainstream_media.public_text import PublicTextLookup, SWISS
+
+    url = "https://www.swissinfo.ch/eng/story/123"
+    page = DiscoveredPage("a", "a", title="Story", published_at=datetime.now(UTC))
+    stamp = "2000-01-01T00:00:00Z" if bad == "time" else page.published_at.isoformat()
+    title = "Different" if bad == "title" else page.title
+    credit = "" if bad == "attribution" else "(Bloomberg)"
+    end = "" if bad == "truncated" else "<p>&copy;2026 Bloomberg L.P.</p>"
+    data = {
+        SWISS: f'<main><a href="{url}">Read more: Story</a></main>',
+        url: f"""<h1>{title}</h1><time datetime="{stamp}"></time><div class="article-main">
+        <p>{credit} Lead</p><p>{"body " * 200}</p><p>More</p>{end}</div>""",
+    }
+    assert PublicTextLookup(lambda u, **kw: data[u], 4).bloomberg(page) is None

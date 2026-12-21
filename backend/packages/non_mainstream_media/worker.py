@@ -20,7 +20,9 @@ from packages.common.source_exclusions import (
 )
 from packages.local_pipeline.client import LocalPipelineClient
 from .classifier import MixedSourceClassifier, build_mixed_source_classifier
+from . import public_text
 from .fetcher import (
+    fetch_html,
     ROUTED_MEDIA_SITES,
     fetch_article,
     fetch_discovered_pages,
@@ -357,6 +359,8 @@ class NonMainstreamMediaWorker:
         unseen = self.repository.unseen_source_item_ids(source.site_key, discovered_ids)
         new_count = 0
         saved_count = 0
+        lookup = public_text.PublicTextLookup(fetch_html, self.request_timeout_seconds) if source.site_key in public_text.SITES else None
+        fallback_pages = []
         detail_errors: dict[str, str] = {}
         classified_counts = {
             "classified_crypto": 0,
@@ -373,13 +377,25 @@ class NonMainstreamMediaWorker:
                 self.repository.mark_seen(source, page.source_item_id, seeded=False)
                 continue
             try:
-                article = fetch_article(
-                    site,
-                    page,
-                    timeout_seconds=self.request_timeout_seconds,
-                    max_attempts=self.max_attempts,
-                    backoff_seconds=self.backoff_seconds,
-                )
+                if lookup:
+                    if source.site_key == "fortune_crypto" and public_text.old_fortune_url(page.detail_url):
+                        self.repository.mark_seen(source, page.source_item_id, seeded=False)
+                        continue
+                    article = lookup.lookup(source.site_key, page)
+                    if article is None:
+                        fallback_pages.append(page)
+                        continue
+                    if not evaluate_source_freshness(article.published_at, window_seconds=self.processing_freshness_window_seconds).is_fresh:
+                        self.repository.mark_seen(source, page.source_item_id, seeded=False)
+                        continue
+                else:
+                    article = fetch_article(
+                        site,
+                        page,
+                        timeout_seconds=self.request_timeout_seconds,
+                        max_attempts=self.max_attempts,
+                        backoff_seconds=self.backoff_seconds,
+                    )
             except Exception as exc:
                 detail_errors[page.detail_url] = str(exc)
                 continue
@@ -452,6 +468,11 @@ class NonMainstreamMediaWorker:
                 page.source_item_id: (page, pending.get(page.source_item_id, (page, now + self.processing_freshness_window_seconds))[1])
                 for page in pages if page.detail_url in detail_errors or page.source_item_id in detail_errors
             }
+        if fallback_pages:
+            alerts = self._save_alert_only_tasks(replace(source, pipeline_mode="alert_only"), fallback_pages)
+            new_count += alerts.new_count
+            saved_count += alerts.saved_count
+            detail_errors.update(alerts.metadata["item_errors"])
         status = "fetch_failed" if discovery_error else "parse_failed" if detail_errors else "success"
         error = "; ".join(part for part in (discovery_error, f"{len(detail_errors)} detail page(s) failed" if detail_errors else None) if part)
         return SourceRunStats(
@@ -463,6 +484,7 @@ class NonMainstreamMediaWorker:
             error=error or None,
             metadata={
                 "detail_errors": detail_errors,
+                **({"alert_fallback_count": len(fallback_pages), "lookup_errors": lookup.errors} if lookup else {}),
                 **(classified_counts if source.source_group == SOURCE_GROUP_MIXED_SOURCE else {}),
             },
         )
