@@ -1,0 +1,1942 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OdAIly 近期进展 & 下一步想法汇报</title>
+  <style>
+    :root {
+      --bg: #f4f6f8;
+      --surface: #ffffff;
+      --surface-subtle: #f8fafc;
+      --border: #e5e7eb;
+      --border-strong: #d1d5db;
+      --ink: #111827;
+      --ink-2: #374151;
+      --ink-3: #6b7280;
+      --ink-4: #9ca3af;
+      --green: #059669;
+      --green-bg: #ecfdf5;
+      --green-border: #a7f3d0;
+      --amber: #d97706;
+      --amber-bg: #fffbeb;
+      --amber-border: #fde68a;
+      --red: #dc2626;
+      --red-bg: #fef2f2;
+      --red-border: #fecaca;
+      --blue: #2563eb;
+      --blue-bg: #eff6ff;
+      --blue-border: #bfdbfe;
+      --radius: 14px;
+      --radius-sm: 10px;
+      --shadow: 0 1px 2px rgba(17, 24, 39, 0.04), 0 4px 16px rgba(17, 24, 39, 0.03);
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; font-family: var(--mono); }
+
+    /* Sticky Top Nav */
+    .topnav {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(255, 255, 255, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topnav-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      overflow-x: auto;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      white-space: nowrap;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 0 4px var(--green-bg);
+    }
+    .nav-links {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .nav-link {
+      text-decoration: none;
+      color: var(--ink-3);
+      font-size: 13px;
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: 999px;
+      white-space: nowrap;
+      transition: background 0.15s, color 0.15s;
+    }
+    .nav-link:hover { background: var(--surface-subtle); color: var(--ink); }
+    .nav-link.active { background: var(--ink); color: #fff; }
+
+    /* Container */
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 36px 24px 80px;
+      display: flex;
+      flex-direction: column;
+      gap: 44px;
+    }
+
+    /* Hero */
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 40px 40px 36px;
+      box-shadow: var(--shadow);
+      position: relative;
+      overflow: hidden;
+    }
+    .hero::before {
+      content: "";
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 4px;
+      background: linear-gradient(90deg, var(--green) 0%, #10b981 45%, var(--amber) 100%);
+    }
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--green);
+      background: var(--green-bg);
+      border: 1px solid var(--green-border);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+    .hero h1 {
+      font-size: clamp(28px, 4vw, 40px);
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      font-weight: 800;
+      margin-bottom: 14px;
+    }
+    .hero-sub {
+      font-size: 16px;
+      color: var(--ink-2);
+      max-width: 720px;
+      margin-bottom: 28px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .kpi {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 18px 20px;
+    }
+    .kpi-num {
+      font-size: 32px;
+      font-weight: 800;
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+      margin-bottom: 6px;
+      font-variant-numeric: tabular-nums;
+    }
+    .kpi-num.green { color: var(--green); }
+    .kpi-num.amber { color: var(--amber); }
+    .kpi-num.dark { color: var(--ink); }
+    .kpi-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-2);
+      margin-bottom: 2px;
+    }
+    .kpi-note {
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    /* Manifesto strip */
+    .manifesto-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      padding-top: 22px;
+      border-top: 1px dashed var(--border-strong);
+    }
+    .manifesto-box {
+      padding: 16px 18px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: #fff;
+    }
+    .manifesto-box.bias {
+      background: var(--amber-bg);
+      border-color: var(--amber-border);
+      grid-column: 1 / -1;
+      display: flex;
+      gap: 14px;
+      align-items: flex-start;
+    }
+    .manifesto-tag {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-3);
+      margin-bottom: 4px;
+    }
+    .manifesto-box.bias .manifesto-tag { color: var(--amber); }
+    .manifesto-text { font-size: 15px; font-weight: 700; color: var(--ink); }
+    .manifesto-desc { font-size: 13.5px; color: var(--ink-2); margin-top: 3px; }
+    .bias-badge {
+      flex-shrink: 0;
+      background: var(--amber);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 10px;
+      border-radius: 8px;
+      margin-top: 2px;
+    }
+
+    /* Section */
+    section { scroll-margin-top: 76px; }
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    .section-kicker {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--green);
+      letter-spacing: 0.04em;
+      margin-bottom: 4px;
+      font-family: var(--mono);
+    }
+    .section-title {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+    }
+    .section-lead {
+      font-size: 14.5px;
+      color: var(--ink-3);
+      margin-top: 4px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      box-shadow: var(--shadow);
+    }
+    .card + .card { margin-top: 16px; }
+
+    /* Pills & Buttons */
+    .seg-control {
+      display: inline-flex;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .seg-btn {
+      border: 0;
+      background: transparent;
+      color: var(--ink-3);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.15s;
+      font-family: inherit;
+    }
+    .seg-btn:hover { color: var(--ink); }
+    .seg-btn.active {
+      background: #fff;
+      color: var(--ink);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .badge.green { background: var(--green-bg); color: var(--green); border-color: var(--green-border); }
+    .badge.amber { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-border); }
+    .badge.red { background: var(--red-bg); color: var(--red); border-color: var(--red-border); }
+    .badge.blue { background: var(--blue-bg); color: var(--blue); border-color: var(--blue-border); }
+    .badge.gray { background: var(--surface-subtle); color: var(--ink-3); border-color: var(--border); }
+
+    /* MRNA Chart */
+    .chart-wrap {
+      width: 100%;
+      overflow-x: auto;
+      padding: 6px 0 4px;
+    }
+    .chart-svg {
+      width: 100%;
+      min-width: 660px;
+      height: auto;
+      display: block;
+    }
+    .pt-group { cursor: pointer; }
+    .pt-group circle.hit { fill: transparent; }
+    .pt-group circle.ring {
+      transition: r 0.15s, opacity 0.15s;
+    }
+    .pt-group:hover circle.ring, .pt-group.selected circle.ring {
+      opacity: 0.25;
+      r: 13;
+    }
+
+    .event-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .event-pill {
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--ink-2);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: inherit;
+      transition: all 0.15s;
+    }
+    .event-pill:hover { border-color: var(--border-strong); background: #fff; }
+    .event-pill.active {
+      background: var(--ink);
+      color: #fff;
+      border-color: var(--ink);
+    }
+    .event-pill.active .ep-time { color: #d1d5db; }
+    .ep-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .ep-time { font-family: var(--mono); color: var(--ink-3); font-size: 11.5px; }
+
+    .event-detail {
+      margin-top: 14px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 16px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .event-detail-main { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 240px; }
+    .event-detail-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .event-detail-desc { font-size: 13.5px; color: var(--ink-2); }
+    .event-detail-metrics {
+      display: flex;
+      gap: 18px;
+      align-items: baseline;
+      flex-wrap: wrap;
+    }
+    .metric-mini { text-align: right; }
+    .metric-mini .val { font-family: var(--mono); font-size: 20px; font-weight: 800; line-height: 1.2; }
+    .metric-mini .lbl { font-size: 11px; color: var(--ink-3); }
+
+    .conclusion-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 18px;
+    }
+    .conclusion-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 16px 18px;
+      background: #fff;
+      border-top: 3px solid var(--green);
+    }
+    .conclusion-card.warn { border-top-color: var(--red); }
+    .conclusion-card.gold { border-top-color: var(--amber); }
+    .conclusion-num { font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--ink-3); margin-bottom: 5px; }
+    .conclusion-text { font-size: 14.5px; font-weight: 700; color: var(--ink); line-height: 1.45; }
+    .conclusion-sub { font-size: 12.5px; color: var(--ink-3); margin-top: 6px; }
+
+    /* Problems */
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .problem-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--red);
+      border-radius: var(--radius);
+      padding: 22px 24px;
+      box-shadow: var(--shadow);
+    }
+    .problem-card.amber { border-left-color: var(--amber); }
+    .problem-title {
+      font-size: 18px;
+      font-weight: 800;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .problem-body { font-size: 14px; color: var(--ink-2); }
+    .problem-quote {
+      margin-top: 12px;
+      font-size: 13px;
+      color: var(--ink-3);
+      background: var(--surface-subtle);
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+
+    /* Solutions */
+    .plan-step-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .plan-step-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 18px;
+      font-weight: 800;
+    }
+    .step-chip {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: var(--ink);
+      color: #fff;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .step-chip.green { background: var(--green); }
+    .step-chip.amber { background: var(--amber); }
+    .step-chip.blue { background: var(--blue); }
+
+    /* Gate comparison */
+    .gate-compare {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    .gate-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 16px;
+      background: var(--surface-subtle);
+    }
+    .gate-box.after {
+      background: var(--green-bg);
+      border-color: var(--green-border);
+    }
+    .gate-box h4 { font-size: 13px; font-weight: 700; margin-bottom: 10px; color: var(--ink-2); }
+    .gate-box.after h4 { color: var(--green); }
+    .pipe-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+    }
+    .pipe-node {
+      background: #fff;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-weight: 600;
+    }
+    .pipe-node.drop { color: var(--red); border-color: var(--red-border); background: var(--red-bg); text-decoration: line-through; }
+    .pipe-node.keep { color: var(--green); border-color: var(--green-border); background: #fff; }
+    .pipe-node.new { color: #065f46; border-color: var(--green); background: #d1fae5; font-weight: 700; }
+    .pipe-arrow { color: var(--ink-4); font-weight: 700; }
+
+    /* Collapsible details */
+    details.dense {
+      margin-top: 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      overflow: hidden;
+    }
+    details.dense summary {
+      padding: 11px 15px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-2);
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      user-select: none;
+    }
+    details.dense summary::-webkit-details-marker { display: none; }
+    details.dense summary::after {
+      content: "展开详情 ＋";
+      font-size: 12px;
+      color: var(--ink-3);
+      font-weight: 500;
+    }
+    details.dense[open] summary::after { content: "收起 －"; }
+    details.dense[open] summary { border-bottom: 1px solid var(--border); background: #fff; }
+    .dense-body { padding: 15px; font-size: 13px; color: var(--ink-2); background: #fff; }
+
+    /* Mini coverage bars */
+    .bar-list { display: flex; flex-direction: column; gap: 9px; margin-top: 8px; }
+    .bar-row { display: grid; grid-template-columns: 140px 1fr 90px; align-items: center; gap: 12px; font-size: 12.5px; }
+    .bar-track { height: 10px; background: var(--surface-subtle); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; background: var(--green); border-radius: 999px; }
+    .bar-fill.blue { background: var(--blue); }
+    .bar-fill.amber { background: var(--amber); }
+    .bar-val { font-family: var(--mono); font-size: 12px; color: var(--ink-2); text-align: right; }
+
+    /* Three axes */
+    .three-col {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .sub-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 18px;
+      background: #fff;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .sub-card.highlight {
+      border-color: var(--amber-border);
+      background: linear-gradient(180deg, #fffbeb 0%, #ffffff 42%);
+    }
+    .sub-card.done {
+      border-color: var(--green-border);
+      background: linear-gradient(180deg, #ecfdf5 0%, #ffffff 42%);
+    }
+    .sub-card h4 { font-size: 15px; font-weight: 800; line-height: 1.35; }
+    .sub-card p { font-size: 13.5px; color: var(--ink-2); }
+
+    /* Cold zone diagram */
+    .cold-flow {
+      margin-top: 14px;
+      padding: 16px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      display: grid;
+      grid-template-columns: 1fr auto 1.2fr auto 1.2fr;
+      align-items: center;
+      gap: 10px;
+    }
+    .cf-box {
+      background: #fff;
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 11px 13px;
+      font-size: 12.5px;
+    }
+    .cf-box strong { display: block; font-size: 13px; margin-bottom: 2px; }
+    .cf-box.cold { background: #f1f5f9; border-color: #cbd5e1; color: #334155; }
+    .cf-box.hot { background: var(--green-bg); border-color: var(--green-border); color: #065f46; }
+    .cf-split { display: flex; flex-direction: column; gap: 8px; }
+    .cf-arrow { text-align: center; color: var(--ink-4); font-weight: 700; font-size: 16px; }
+
+    /* Tradeoff switcher */
+    .tradeoff-panel {
+      margin-top: 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 16px 18px;
+      background: var(--surface-subtle);
+    }
+    .tradeoff-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .to-item {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .to-item .lbl { font-size: 11.5px; color: var(--ink-3); font-weight: 600; margin-bottom: 3px; }
+    .to-item .val { font-size: 14px; font-weight: 700; }
+
+    /* Comparison table */
+    .cmp-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    .cmp-table th, .cmp-table td {
+      padding: 12px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    .cmp-table th {
+      background: var(--surface-subtle);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-3);
+      letter-spacing: 0.02em;
+    }
+    .cmp-table tr:last-child td { border-bottom: 0; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+
+    /* X Agent metabolism cards */
+    .meta-loop {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .meta-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 18px;
+      background: #fff;
+      position: relative;
+    }
+    .meta-card::before {
+      content: "";
+      position: absolute;
+      top: 0; left: 0; right: 0; height: 3px;
+      border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+    }
+    .meta-card.in::before { background: var(--green); }
+    .meta-card.prune::before { background: var(--red); }
+    .meta-card.audit::before { background: var(--blue); }
+    .meta-card h4 { font-size: 15px; font-weight: 800; margin: 8px 0 6px; }
+    .meta-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--ink-2);
+      margin-top: 8px;
+    }
+    .meta-list li {
+      padding-left: 14px;
+      position: relative;
+    }
+    .meta-list li::before {
+      content: "·";
+      position: absolute;
+      left: 3px;
+      font-weight: 900;
+      color: var(--ink-4);
+    }
+    .code-tag {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 1px 6px;
+      color: var(--ink-2);
+    }
+
+    /* Faust Interactive 6-step flow */
+    .faust-steps {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .f-step {
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      border-radius: var(--radius-sm);
+      padding: 12px 10px;
+      cursor: pointer;
+      text-align: left;
+      transition: all 0.15s;
+      font-family: inherit;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      position: relative;
+    }
+    .f-step:hover { border-color: var(--border-strong); background: #fff; }
+    .f-step.active {
+      background: var(--ink);
+      color: #fff;
+      border-color: var(--ink);
+      box-shadow: 0 6px 16px rgba(17, 24, 39, 0.14);
+      transform: translateY(-2px);
+    }
+    .f-step-num {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--green);
+    }
+    .f-step.active .f-step-num { color: #6ee7b7; }
+    .f-step-name { font-size: 13px; font-weight: 700; line-height: 1.3; }
+    .f-step-sub { font-size: 11px; color: var(--ink-3); line-height: 1.3; }
+    .f-step.active .f-step-sub { color: #d1d5db; }
+
+    .faust-detail {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: #fff;
+      padding: 20px 22px;
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 20px;
+    }
+    .fd-left h3 { font-size: 18px; font-weight: 800; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .fd-left p { font-size: 14px; color: var(--ink-2); margin-bottom: 10px; }
+    .fd-right {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 14px 16px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .fd-right h5 { font-size: 11.5px; font-weight: 700; color: var(--ink-3); margin-bottom: 8px; letter-spacing: 0.03em; }
+    .fd-kv { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-bottom: 1px dashed var(--border); }
+    .fd-kv:last-child { border-bottom: 0; }
+    .fd-kv span:first-child { color: var(--ink-3); flex-shrink: 0; }
+    .fd-kv span:last-child { font-weight: 600; text-align: right; color: var(--ink); }
+
+    /* Verdict Matrix */
+    .verdict-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .v-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px;
+      background: #fff;
+    }
+    .v-card.up-writer { border-top: 3px solid var(--blue); }
+    .v-card.up-auditor { border-top: 3px solid var(--green); }
+    .v-card.no-up { border-top: 3px solid var(--ink-4); background: var(--surface-subtle); }
+    .v-code { font-family: var(--mono); font-size: 11.5px; font-weight: 700; margin-bottom: 4px; color: var(--ink); word-break: break-word; }
+    .v-desc { font-size: 12.5px; color: var(--ink-2); margin-bottom: 8px; }
+    .v-target { font-size: 11.5px; font-weight: 700; }
+
+    /* Diff viewer */
+    .diff-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      background: #fff;
+      margin-top: 12px;
+    }
+    .diff-bar {
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+    }
+    .diff-content { padding: 14px 16px; font-size: 13.5px; line-height: 1.75; }
+    .diff-del {
+      background: #fee2e2;
+      color: #991b1b;
+      text-decoration: line-through;
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    .diff-add {
+      background: #dcfce7;
+      color: #166534;
+      padding: 1px 4px;
+      border-radius: 4px;
+      font-weight: 600;
+    }
+    .diff-fold {
+      color: var(--ink-4);
+      font-size: 12px;
+      text-align: center;
+      padding: 6px;
+      margin: 6px 0;
+      background: var(--surface-subtle);
+      border-radius: 6px;
+      font-family: var(--mono);
+    }
+    .diff-split {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border-top: 1px solid var(--border);
+    }
+    .diff-col { padding: 14px 16px; font-size: 13px; line-height: 1.7; }
+    .diff-col:first-child { border-right: 1px solid var(--border); background: #fffafa; }
+    .diff-col:last-child { background: #f8fef9; }
+    .diff-col-lbl { font-size: 11px; font-weight: 700; color: var(--ink-3); margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.04em; }
+
+    /* Action / Decision Footer */
+    .decision-card {
+      background: var(--ink);
+      color: #fff;
+      border-radius: 18px;
+      padding: 32px;
+      box-shadow: 0 12px 32px rgba(17, 24, 39, 0.14);
+    }
+    .decision-card h2 { font-size: 22px; font-weight: 800; margin-bottom: 6px; }
+    .decision-card > p { font-size: 14px; color: #d1d5db; margin-bottom: 20px; }
+    .decision-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .decision-item {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 12px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .decision-item.boss {
+      background: rgba(217, 119, 6, 0.14);
+      border-color: rgba(251, 191, 36, 0.45);
+    }
+    .decision-item h4 { font-size: 15px; font-weight: 700; color: #fff; }
+    .decision-item p { font-size: 13px; color: #d1d5db; line-height: 1.55; }
+    .d-tag {
+      align-self: flex-start;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      color: #f3f4f6;
+    }
+    .decision-item.boss .d-tag { background: var(--amber); color: #fff; }
+
+    .footer-note {
+      text-align: center;
+      font-size: 12px;
+      color: var(--ink-4);
+      margin-top: -20px;
+    }
+
+    @media (max-width: 900px) {
+      .hero { padding: 26px 20px; }
+      .kpi-grid, .conclusion-grid, .two-col, .three-col, .meta-loop, .gate-compare, .decision-list, .tradeoff-grid {
+        grid-template-columns: 1fr;
+      }
+      .manifesto-grid { grid-template-columns: 1fr; }
+      .manifesto-box.bias { flex-direction: column; }
+      .cold-flow { grid-template-columns: 1fr; }
+      .cf-arrow { transform: rotate(90deg); }
+      .faust-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .faust-detail { grid-template-columns: 1fr; }
+      .verdict-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .diff-split { grid-template-columns: 1fr; }
+      .diff-col:first-child { border-right: 0; border-bottom: 1px solid var(--border); }
+      .bar-row { grid-template-columns: 110px 1fr 78px; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Top Navigation -->
+  <nav class="topnav">
+    <div class="topnav-inner">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>OdAIly 进展 & 想法汇报</span>
+      </div>
+      <div class="nav-links">
+        <a class="nav-link active" href="#top">开场</a>
+        <a class="nav-link" href="#mrna">mRNA 复盘</a>
+        <a class="nav-link" href="#problems">卡点</a>
+        <a class="nav-link" href="#plans">怎么破</a>
+        <a class="nav-link" href="#xagent">X Agent 自我升级</a>
+        <a class="nav-link" href="#faust">浮士德逻辑</a>
+        <a class="nav-link" href="#decisions">待拍板</a>
+      </div>
+    </div>
+  </nav>
+
+  <main class="container">
+
+    <!-- HERO -->
+    <section id="top" class="hero">
+      <div class="hero-eyebrow">2026-12-21 · 内部口语版汇报（可边看边聊）</div>
+      <h1>处理端已经压到 25 秒极限了，<br/>接下来卡在「人」和「信息量」上。</h1>
+      <p class="hero-sub">
+        这几天把“收集到信息”之后的全链路（价值判断 → 查重 → 写稿 → 发布）又抠了一遍，从头到尾压到了极限 <strong>25 秒</strong>。系统端基本榨干了，这篇主要想用 mRNA 这一仗的账本，顺便聊聊后面怎么放宽美股闸门、怎么给海量信息分流，以及咱们代码里跑着的两套“自我升级”。
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-num green">25s</div>
+          <div class="kpi-label">收集后 → 最终发布极限</div>
+          <div class="kpi-note">判断价值到发出全链路，处理端已到底</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-num amber">9m 30s</div>
+          <div class="kpi-label">mRNA 案例：直推 vs 编辑时差</div>
+          <div class="kpi-note">19:46:04（采集+25s） vs 19:55:34 编辑发稿</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-num dark">146 家</div>
+          <div class="kpi-label">准备放闸的美股合约公司</div>
+          <div class="kpi-note">币安 USDⓈ-M 有合约且市值 &gt; $25 亿（140 家渠道已核实）</div>
+        </div>
+      </div>
+
+      <div class="manifesto-grid">
+        <div class="manifesto-box">
+          <div class="manifesto-tag">理念 1 · 我们是谁</div>
+          <div class="manifesto-text">新兴资产新闻平台</div>
+          <div class="manifesto-desc">不只是传统币圈通稿搬运，凡是币圈能交易的新兴资产（比如美股合约），都该在射程里。</div>
+        </div>
+        <div class="manifesto-box">
+          <div class="manifesto-tag">理念 2 · 竞争坐标</div>
+          <div class="manifesto-text">播报型媒体里最快，交易媒体里最稳</div>
+          <div class="manifesto-desc">要比传统播报快讯快出一个身位，要比 6551、方程式这类偏交易的消息源更稳、更少翻车。</div>
+        </div>
+        <div class="manifesto-box bias">
+          <div class="bias-badge">个人偏好先说在前</div>
+          <div>
+            <div class="manifesto-tag">南枳的明确取向（整套优化都带着这个底色）</div>
+            <div class="manifesto-text">纯粹以交易为导向：读者不关心项目的技术进展和小升级，只关心能让人去下单开合约的信息 / 八卦。</div>
+            <div class="manifesto-desc">所以后面谈“大砍原有内容”“项目进展冷处理”“美股高相关直推”，其实都是顺着这一个原则推出来的。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 1: MRNA CASE -->
+    <section id="mrna">
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">01 / CASE STUDY · MRNA</div>
+          <h2 class="section-title">先看账本：mRNA 那天到底发生了什么</h2>
+          <p class="section-lead">点图上的圆点或下面时间按钮，看每个时刻的价格、相对信源涨幅和我们当时在干嘛。</p>
+        </div>
+        <div class="seg-control" id="chart-mode-ctrl">
+          <button class="seg-btn active" data-mode="zoom">放大黄金 35 分钟 (19:45–20:20)</button>
+          <button class="seg-btn" data-mode="full">拉远看真开盘 (含 22:30)</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="chart-wrap">
+          <svg id="mrna-svg" class="chart-svg" viewBox="0 0 880 330" aria-label="MRNA 价格与发布时点对比图"></svg>
+        </div>
+
+        <div class="event-pills" id="mrna-pills"></div>
+
+        <div class="event-detail" id="mrna-detail">
+          <div class="event-detail-main">
+            <div class="event-detail-title" id="md-title"></div>
+            <div class="event-detail-desc" id="md-desc"></div>
+          </div>
+          <div class="event-detail-metrics">
+            <div class="metric-mini">
+              <div class="val" id="md-price"></div>
+              <div class="lbl">当时价格</div>
+            </div>
+            <div class="metric-mini">
+              <div class="val" id="md-pct"></div>
+              <div class="lbl">相对信源 (224.38)</div>
+            </div>
+            <div class="metric-mini">
+              <div class="val" id="md-elapsed"></div>
+              <div class="lbl">距信源发布</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="conclusion-grid">
+          <div class="conclusion-card">
+            <div class="conclusion-num">结论 1</div>
+            <div class="conclusion-text">系统抓到 → 真正发出去之间，还有巨大的交易时间和价差空间</div>
+            <div class="conclusion-sub">我们 39 秒就采集到了（233.34），到最高点 313.7 还有 <strong>7 分 23 秒</strong>。就算加上 25 秒处理极限，理论上 19:46:04 就能推出去。</div>
+          </div>
+          <div class="conclusion-card warn">
+            <div class="conclusion-num">结论 2</div>
+            <div class="conclusion-text">编辑对美股毫无经验，只能后验看涨幅决定发不发</div>
+            <div class="conclusion-sub">19:55:34 才发，已经比最高点（19:53:02）<strong>晚了 2 分 32 秒</strong>；读者看到时价格 307.34，接下来 10 分钟内就掉回 272。</div>
+          </div>
+          <div class="conclusion-card gold">
+            <div class="conclusion-num">结论 3</div>
+            <div class="conclusion-text">币圈美股合约存在非常明确的抢跑溢价空间</div>
+            <div class="conclusion-sub">美股还没开盘就已经拉到 <strong>313.7</strong>；等到 22:30 真正开盘只有 263，后面就在 240–260 震荡（盘前冲高比真开盘溢价约 +19.3%）。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: PROBLEMS -->
+    <section id="problems">
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">02 / BOTTLENECKS</div>
+          <h2 class="section-title">现在还卡着的两个真问题</h2>
+          <p class="section-lead">机器跑得再快，后面这两个口子不改，效率还是会被拖死。</p>
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="problem-card">
+          <div class="problem-title">
+            <span class="badge red">卡点 1</span>
+            编辑经验 & 能力问题
+          </div>
+          <div class="problem-body">
+            美股、生物医药、工业订单、FDA 审批这些东西，币圈值班编辑基本没经验。遇到非 Crypto 的大消息不敢第一时间发，只能等行情拉起来了再“后验追发”。
+          </div>
+          <div class="problem-quote">
+            说白了：<strong>处理端省下来的 25 秒，全耗在人工犹豫的那 9 分钟里了。</strong>
+          </div>
+        </div>
+        <div class="problem-card amber">
+          <div class="problem-title">
+            <span class="badge amber">卡点 2</span>
+            海量信息堆积问题
+          </div>
+          <div class="problem-body">
+            我们接的渠道越来越多了，写出来的快讯、挂在后台等审核的条目也越堆越多。编辑每天光看这些常规进展就已经淹没掉了，根本没精力挑真正能交易的大新闻。
+          </div>
+          <div class="problem-quote">
+            而且注意：<strong>下面一旦把美股闸门放开，信息量还会再暴涨一波。</strong>必须先想好怎么“泄洪”。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: PLANS -->
+    <section id="plans">
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">03 / PROPOSAL</div>
+          <h2 class="section-title">想法：我们具体能怎么做？</h2>
+          <p class="section-lead">核心思路很简单——<strong>先放闸把值钱的放进来，再把不值钱的切走/冷处理，最后让美股高价值消息绕开人工瓶颈。</strong></p>
+        </div>
+      </div>
+
+      <!-- Step 1: Gate -->
+      <div class="card">
+        <div class="plan-step-head">
+          <div class="plan-step-title">
+            <span class="step-chip green">1</span>
+            放宽混合信源闸门：把 146 家美股合约公司全放进来
+          </div>
+          <span class="badge green">信源底座已摸底完成</span>
+        </div>
+        <p style="font-size:14px;color:var(--ink-2);margin-bottom:14px;">
+          之前接的混合信源（Bloomberg、Business Wire、GlobeNewswire 等）套了 <span class="code-tag">Crypto / AI / discard</span> 闸门，非 Crypto/AI 直接丢弃。像 mRNA 这种医疗大消息就会在门口被误杀。放闸后，只要命中<strong>「币安有美股合约 + 市值 &gt; $25 亿」的 146 家公司</strong>，相关新闻全部放行。
+        </p>
+
+        <div class="gate-compare">
+          <div class="gate-box">
+            <h4>以前：窄闸门（会误杀美股）</h4>
+            <div class="pipe-row">
+              <span class="pipe-node">Bloomberg / BW 等</span>
+              <span class="pipe-arrow">→</span>
+              <span class="pipe-node keep">Crypto</span>
+              <span class="pipe-node keep">AI</span>
+              <span class="pipe-node drop">非相关美股 (丢弃)</span>
+            </div>
+          </div>
+          <div class="gate-box after">
+            <h4>放闸后：新增 146 家美股通道</h4>
+            <div class="pipe-row">
+              <span class="pipe-node">Bloomberg / BW 等</span>
+              <span class="pipe-arrow">→</span>
+              <span class="pipe-node keep">Crypto</span>
+              <span class="pipe-node keep">AI</span>
+              <span class="pipe-node new">146 家美股合约 ✓</span>
+            </div>
+          </div>
+        </div>
+
+        <details class="dense">
+          <summary>查看代码库已完成的「146 家美股官方通稿渠道覆盖」摸底数据（2026-12-20）</summary>
+          <div class="dense-body">
+            <p style="margin-bottom:10px;">
+              基于币安 USDⓈ-M 合约 <span class="code-tag">exchangeInfo</span> 与市值快照筛出 <strong>146 家</strong>公司，逐家核查通稿平台后：<strong>前四家并集已覆盖 140 家（95.9%）</strong>。剩下 6 家（SPCX、AAPL、GOOGL、ANT、GS、PAYP）以及仅核实到联合样本的 2 家（TSM、GEV），直接补盯官网 IR 和官方 X（例如 SpaceX 在 8-K 里明说了主要走官网 + <span class="code-tag">@SpaceX</span>）。
+            </p>
+            <div class="bar-list">
+              <div class="bar-row">
+                <span>Business Wire</span>
+                <div class="bar-track"><div class="bar-fill" style="width:48.6%"></div></div>
+                <span class="bar-val">71 家 · 48.6%</span>
+              </div>
+              <div class="bar-row">
+                <span>PR Newswire</span>
+                <div class="bar-track"><div class="bar-fill blue" style="width:30.1%"></div></div>
+                <span class="bar-val">44 家 · 30.1%</span>
+              </div>
+              <div class="bar-row">
+                <span>GlobeNewswire</span>
+                <div class="bar-track"><div class="bar-fill amber" style="width:20.5%"></div></div>
+                <span class="bar-val">30 家 · 20.5%</span>
+              </div>
+              <div class="bar-row">
+                <span>ACCESS Newswire</span>
+                <div class="bar-track"><div class="bar-fill" style="width:2.1%;background:#6b7280"></div></div>
+                <span class="bar-val">3 家 · 2.1%</span>
+              </div>
+              <div class="bar-row" style="font-weight:700;padding-top:4px;border-top:1px dashed var(--border)">
+                <span>四家去重并集</span>
+                <div class="bar-track"><div class="bar-fill" style="width:95.9%"></div></div>
+                <span class="bar-val">140/146 · 95.9%</span>
+              </div>
+            </div>
+            <p style="margin-top:10px;font-size:12px;color:var(--ink-3);">
+              注：有 8 家同时命中两个平台，单项不可直接相加；来源见仓库调研文档 <span class="code-tag">2026-12-20-币安美股合约公司官方新闻源覆盖调研.md</span>。
+            </p>
+          </div>
+        </details>
+      </div>
+
+      <!-- Step 2: Flood Control -->
+      <div class="card">
+        <div class="plan-step-head">
+          <div class="plan-step-title">
+            <span class="step-chip blue">2</span>
+            放闸后数量暴涨怎么办？三板斧泄洪
+          </div>
+          <span class="badge blue">给编辑和用户同时减负</span>
+        </div>
+
+        <div class="three-col">
+          <div class="sub-card">
+            <span class="badge gray" style="align-self:flex-start">做法 a</span>
+            <h4>分区 + 分用户推送</h4>
+            <p>参考<strong>律动</strong>现在的处理方式：把资讯按领域/资产分区，让不同偏好的用户订阅自己关心的流，别把所有人闷在同一个全量信息流里硬扛噪音。</p>
+          </div>
+          <div class="sub-card">
+            <span class="badge red" style="align-self:flex-start">做法 b</span>
+            <h4>大砍原有低价值内容</h4>
+            <p>直接不发！尤其是现在越来越没人看、也不触发下单的各种项目常规进展、小版本升级、例行合作通稿。腾出来的版面和编辑精力，全让给高交易价值信息。</p>
+          </div>
+          <div class="sub-card">
+            <span class="badge green" style="align-self:flex-start">做法 c</span>
+            <h4>Crypto 项目进展做「冷处理专区」</h4>
+            <p>OdAIly 本身已经在做项目追踪了。常规进展<strong>不走编辑审核，直接发进冷区</strong>（用户必须主动点进这个分区才能看到）；同时挂一个 AI 分类器，把真重要的捞出来给编辑决定要不要推主区。</p>
+          </div>
+        </div>
+
+        <div class="cold-flow" aria-label="Crypto 项目进展冷处理分流示意图">
+          <div class="cf-box">
+            <strong>项目追踪源</strong>
+            OdAIly 已有采集能力<br/>持续产出项目动态
+          </div>
+          <div class="cf-arrow">→</div>
+          <div class="cf-box" style="border-color:var(--blue-border);background:var(--blue-bg)">
+            <strong>AI 分类器分流</strong>
+            判断是“例行进展”还是“可能影响交易的大事”
+          </div>
+          <div class="cf-arrow">→</div>
+          <div class="cf-split">
+            <div class="cf-box cold">
+              <strong>🧊 冷处理专区（多数）</strong>
+              不审直接发，不推送<br/>想看的人主动点进分区
+            </div>
+            <div class="cf-box hot">
+              <strong>🔥 正常主分区（少数）</strong>
+              推给编辑拍一下<br/>决定要不要拉回主区 & 推送
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 3: US Equities -->
+      <div class="card">
+        <div class="plan-step-head">
+          <div class="plan-step-title">
+            <span class="step-chip amber">3</span>
+            美股信息线：从「抓得快」走到「敢直推」
+          </div>
+          <span class="badge amber">终极版需老板拍板</span>
+        </div>
+
+        <div class="three-col">
+          <div class="sub-card done">
+            <span class="badge green" style="align-self:flex-start">已完成</span>
+            <h4>a. 采集速度升级</h4>
+            <p>已经做了一轮采集优化，相比友商能以更快的速度拿到美股相关一手消息。加上 146 家官方源摸底，入口基本铺好了。</p>
+          </div>
+          <div class="sub-card">
+            <span class="badge blue" style="align-self:flex-start">正在做</span>
+            <h4>b. 信息价值匹配系统</h4>
+            <p>专门补编辑不懂美股的短板：自动识别公告涉及哪个合约标的、是什么事件类型、历史交易冲击力多大，先给系统一套替代人眼的标尺。</p>
+          </div>
+          <div class="sub-card highlight">
+            <span class="badge amber" style="align-self:flex-start">终极版 · 需决策</span>
+            <h4>c. 高交易相关直接推</h4>
+            <p>不经过编辑，直接发 & 推！但明牌标注：<strong>「AI 发布 · 本条以速度为主，准确性不保证」</strong>（参考方程式现在的做法）。</p>
+          </div>
+        </div>
+
+        <div class="tradeoff-panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <strong style="font-size:13.5px">拍板权衡对比：两种模式到底差在哪？</strong>
+            <div class="seg-control" id="tradeoff-ctrl">
+              <button class="seg-btn" data-mode="manual">继续走人工审核</button>
+              <button class="seg-btn active" data-mode="ai">AI 标注免责直推（建议）</button>
+            </div>
+          </div>
+          <div class="tradeoff-grid" id="tradeoff-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: X AGENT SELF-UPGRADE -->
+    <section id="xagent">
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">04 / X AGENT · SOURCE METABOLISM</div>
+          <h2 class="section-title">X Agent 里的“类浮士德自我升级”是什么？</h2>
+          <p class="section-lead">翻了一遍代码：它跟浮士德不是一套东西，但思路很像——<strong>浮士德进化的是「写作/审核规则」，X Agent 进化的是「监控账号池」。</strong></p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="table-wrap" style="margin-bottom:18px">
+          <table class="cmp-table">
+            <thead>
+              <tr>
+                <th style="width:18%">对比维度</th>
+                <th style="width:41%">X Agent 这套（账号池新陈代谢）</th>
+                <th style="width:41%">浮士德（Prompt 规则自我进化）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>进化对象</strong></td>
+                <td>监控哪些 X 账号（进高质量早期源，清低效噪音号）</td>
+                <td>Writer1 写作、文本/事实审查者各自的 Prompt 规则</td>
+              </tr>
+              <tr>
+                <td><strong>触发信号</strong></td>
+                <td>热点爆到 8 个账号时反挖源头 + 每周体检边缘低效号</td>
+                <td>AI 稿被审出 <span class="code-tag">flagged</span> + 编辑人工拒绝审核意见</td>
+              </tr>
+              <tr>
+                <td><strong>自动化程度</strong></td>
+                <td><strong>半自动（人点一下确认）</strong>：自动找号、自动体检出证据和建议，但启停开关不自动覆盖人工决定</td>
+                <td><strong>已改为全自动锁定（最新提交）</strong>：低峰自动归纳、校验哈希后直接生效，人只管事后看 Diff</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p style="font-size:14px;color:var(--ink-2)">
+          用人话说：X Agent 原来的账号池很容易<strong>越攒越脏、好源头漏掉、死号赖着不走</strong>。这次升级等于给它装了「自动进水 + 自动排污 + 每周体检」三件事：
+        </p>
+
+        <div class="meta-loop">
+          <div class="meta-card in">
+            <span class="badge green">入口 · 自动拓新</span>
+            <h4>大热话题反挖早期信源</h4>
+            <p style="font-size:12.5px;color:var(--ink-3)">代码：<span class="code-tag">hottopic/source_discovery.py</span></p>
+            <ul class="meta-list">
+              <li>普通热点门槛是 24h ≥ 5 个独立账号；一旦冲到 <strong>≥ 8 个</strong>，自动按话题去重触发。</li>
+              <li>通过 Webhook 调 <strong>Grok</strong>，反查最多 <strong>3 个</strong>最早报道/转述/解读该事件的账号。</li>
+              <li><strong>FxTwitter</strong> 核验原帖 + 拉近 30 天最多 30 条本人内容（需 ≥ 8 条且跨 ≥ 3 天）。</li>
+              <li>用 <span class="code-tag">odaily-deepseek-fast</span> 做画像：必须能指出 <strong>≥ 3 起独立事件</strong>，排除一次爆款和广告号。</li>
+              <li>进控制台「热点信源待审核」，<strong>人点批准</strong>后自动开启热点订阅。</li>
+            </ul>
+          </div>
+
+          <div class="meta-card prune">
+            <span class="badge red">出口 · 硬清理</span>
+            <h4>低命中账号定期清退</h4>
+            <p style="font-size:12.5px;color:var(--ink-3)">代码：<span class="code-tag">prune_hottopic_accounts_20261217.sql</span></p>
+            <ul class="meta-list">
+              <li>保留门槛（满足任一即可）：<strong>进入 ≥ 16 个永久热点</strong>，或者<strong>包含率 ≥ 6%</strong>（另豁免已开市场情绪的账号）。</li>
+              <li>两项都达不到且无市场情绪订阅的账号，从活动目录剔除。</li>
+              <li>不是真毁尸灭迹：被移除账号的快照会保留在 <span class="code-tag">x_agent_pruned_accounts</span>，历史热点和投资线索引用不断链。</li>
+            </ul>
+          </div>
+
+          <div class="meta-card audit">
+            <span class="badge blue">巡检 · 每周体检</span>
+            <h4>AI 边缘账号内容体检</h4>
+            <p style="font-size:12.5px;color:var(--ink-3)">代码：<span class="code-tag">x_agent/account_audit.py</span></p>
+            <ul class="meta-list">
+              <li>每 <strong>7 天</strong>自动增量体检「低效推荐池」（发言 ≥ 10 条，卡在 16–17 个热点或 6%–8% 边缘区间，以及靠市场情绪豁免留下的低效号）。</li>
+              <li>直接读库内最近 <strong>15–20 条</strong>历史发言，<strong>不额外消耗 FxTwitter 请求</strong>。</li>
+              <li>给出 <span class="code-tag">disable_modules / switch_modules / keep</span> 建议 + 原帖抽样 + 一句话理由。</li>
+              <li>管理员点「采纳」才改开关；点「忽略」进 <strong>30 天冷却期</strong>不重复烦人。</li>
+            </ul>
+          </div>
+        </div>
+
+        <details class="dense">
+          <summary>顺带一提：旁边还有一个「AI 审阅」模块（也走每天 04:30–08:30 低峰窗口）</summary>
+          <div class="dense-body">
+            它独立在 X Agent 之外（文档：<span class="code-tag">控制台-AI审阅.md</span>），回看近 3 天两类事件——<strong>“竞品先发、我们 AI 后发”</strong>和<strong>“≥ 2 家竞品发了、我们没发”</strong>——顺着竞品文章里明确链接的原始 X 账号或网站域名去反挖一手信源，只把判断为「优先考虑」的推给人看。同样只提建议、不自动改账号或媒体配置（同一信源被驳回 3 次后永久不再推荐）。
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- SECTION 5: FAUST LOGIC -->
+    <section id="faust">
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">05 / FAUST · AI TEXT SELF-UPGRADE</div>
+          <h2 class="section-title">浮士德（Faust）自我升级的完整逻辑</h2>
+          <p class="section-lead">一句话概括：<strong>抓冲突案例 → 低峰复盘判责 → 提炼可复用通用规则 → 自动改 Prompt 并锁定生效。</strong>点下面 6 步看每一环怎么防跑偏。</p>
+        </div>
+        <span class="badge green">最新提交 d24088d · 已切自动锁定</span>
+      </div>
+
+      <div class="card">
+        <div class="faust-steps" id="faust-steps"></div>
+        <div class="faust-detail" id="faust-detail"></div>
+
+        <!-- Verdict routing matrix -->
+        <div style="margin-top:20px;padding-top:18px;border-top:1px dashed var(--border-strong)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <strong style="font-size:14.5px">判责 → 升级路由表（防瞎改、防错怪）</strong>
+            <span style="font-size:12px;color:var(--ink-3)">人工拒绝的案例，只有 <code>auditor_false_positive</code> 能触发升级审核者 Prompt</span>
+          </div>
+          <div class="verdict-grid">
+            <div class="v-card up-writer">
+              <div class="v-code">writer1_error</div>
+              <div class="v-desc">审核意见成立，且问题在 Writer1 草稿里就已经存在。</div>
+              <div class="v-target" style="color:var(--blue)">→ 可升级 writer1:&lt;模板&gt;（仅限 AI 稿冲突）</div>
+            </div>
+            <div class="v-card up-auditor">
+              <div class="v-code">auditor_false_positive</div>
+              <div class="v-desc">有直接证据证明审核过度、误报或超出该审核者职责（如把原文没提当造假）。</div>
+              <div class="v-target" style="color:var(--green)">→ 可升级 auditor.text / fact_auditor.*</div>
+            </div>
+            <div class="v-card no-up">
+              <div class="v-code">reviewer_correct_unattributed</div>
+              <div class="v-desc">审核没错，但没法归因给 Writer1（比如确认是人工稿，或来源未知）。</div>
+              <div class="v-target" style="color:var(--ink-3)">× 不触发任何 Prompt 升级</div>
+            </div>
+            <div class="v-card no-up">
+              <div class="v-code">inconclusive</div>
+              <div class="v-desc">现有证据不足以判断审核意见对错，或者证据互相冲突。</div>
+              <div class="v-target" style="color:var(--ink-3)">× 不归责、不升级</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Simulated Word-style Diff -->
+        <div class="diff-box">
+          <div class="diff-bar">
+            <div>
+              <strong>控制台现在的界面长这样：只读看改动（Word 风格 Diff）</strong>
+              <span class="badge gray" style="margin-left:6px">示意示例 · 非生产实录</span>
+            </div>
+            <div class="seg-control" id="diff-mode-ctrl">
+              <button class="seg-btn active" data-mode="inline">内联红删绿增</button>
+              <button class="seg-btn" data-mode="split">左右对照</button>
+            </div>
+          </div>
+          <div id="diff-render"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- DECISIONS -->
+    <section id="decisions">
+      <div class="decision-card">
+        <h2>最后：今天想跟老板拍板 / 对齐的三件事</h2>
+        <p>前两件主要是方向对齐，第三件需要老板明确拍板（牵涉速度 vs 准确性的平台调性取舍）。</p>
+        <div class="decision-list">
+          <div class="decision-item">
+            <span class="d-tag">对齐 1</span>
+            <h4>放宽混合信源闸门</h4>
+            <p>把币安有合约、市值 &gt; $25 亿的 146 家美股公司相关新闻全放进来，不再被 Crypto/AI 窄闸门误杀。四家通稿平台已摸底覆盖 95.9%。</p>
+          </div>
+          <div class="decision-item">
+            <span class="d-tag">对齐 2</span>
+            <h4>内容大砍 + 冷处理专区</h4>
+            <p>顺着“交易导向”大砍越来越不重要的常规进展；Crypto 项目进展不审直接进冷区，AI 分类器把大事捞出来给编辑决定推不推，同时推进分用户推送。</p>
+          </div>
+          <div class="decision-item boss">
+            <span class="d-tag">需要老板拍板</span>
+            <h4>美股高相关消息直接推</h4>
+            <p>终极版要不要绕开编辑，让高交易相关美股消息在 25 秒极限下直推，并明牌标注<strong>「AI 发布，速度为主，准确性不保证」</strong>（方程式做法）？</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <p class="footer-note">
+      整理自 OdAIly 汇报口述 + 仓库最新文档与代码（提交参考：<span class="code-tag">d24088d</span> / <span class="code-tag">60a8ebe</span> / <span class="code-tag">29233f5</span> / <span class="code-tag">06679d6</span>） · 离线单文件 HTML，可直接投屏或发微信打开
+    </p>
+  </main>
+
+  <script>
+    // ---------- 1. MRNA Interactive Chart ----------
+    const mrnaPoints = [
+      {
+        id: 'src',
+        time: '19:45:00',
+        elapsedSec: 0,
+        elapsedLabel: '0s (起点)',
+        price: 224.38,
+        title: '信源发布',
+        badge: '起点',
+        badgeClass: 'gray',
+        color: '#6b7280',
+        desc: '一手消息发出，价格还在起步位置 224.38。'
+      },
+      {
+        id: 'cap',
+        time: '19:45:39',
+        elapsedSec: 39,
+        elapsedLabel: '+39s',
+        price: 233.34,
+        title: 'OdAIly 采集到',
+        badge: '采集极快',
+        badgeClass: 'green',
+        color: '#059669',
+        desc: '只比信源晚 39 秒我们就抓到了，价格刚启动到 233.34（+3.99%）。按现在 25 秒处理极限算，19:46:04 就能推给用户。'
+      },
+      {
+        id: 'peak',
+        time: '19:53:02',
+        elapsedSec: 482,
+        elapsedLabel: '+8m 02s',
+        price: 313.70,
+        title: '抵达最高价',
+        badge: '盘前顶峰',
+        badgeClass: 'amber',
+        color: '#d97706',
+        desc: '从我们采集到算起，足足给了 7 分 23 秒的交易窗口，一路拉到 313.70（较信源 +39.81%，较采集价 +34.44%）。'
+      },
+      {
+        id: 'edit',
+        time: '19:55:34',
+        elapsedSec: 634,
+        elapsedLabel: '+10m 34s',
+        price: 307.34,
+        title: '值班编辑才发布',
+        badge: '已过顶 2m32s',
+        badgeClass: 'red',
+        color: '#dc2626',
+        desc: '因为对美股没经验、只能后验看涨幅发稿，等真正发出去已经错过最高点 2 分 32 秒，比我们理论 25s 直推晚了整整 9 分 30 秒。'
+      },
+      {
+        id: 'dip',
+        time: '20:05',
+        elapsedSec: 1200,
+        elapsedLabel: '+20m',
+        price: 272.00,
+        title: '迅速回落',
+        badge: '高点回撤 -13.3%',
+        badgeClass: 'red',
+        color: '#dc2626',
+        desc: '编辑发完不到 10 分钟，价格就从 307.34 砸回 272.00（较高点回撤 13.29%）。追进来的基本吃套。'
+      },
+      {
+        id: 'rebound',
+        time: '20:17',
+        elapsedSec: 1920,
+        elapsedLabel: '+32m',
+        price: 296.00,
+        title: '二次反弹',
+        badge: '盘前博弈',
+        badgeClass: 'blue',
+        color: '#2563eb',
+        desc: '情绪反复，反弹到 296.00，但没再摸到前高 313.70。'
+      },
+      {
+        id: 'open',
+        time: '22:30',
+        elapsedSec: 9900,
+        elapsedLabel: '+2h 45m',
+        price: 263.00,
+        title: '真正的开盘价',
+        badge: '溢价回归',
+        badgeClass: 'gray',
+        color: '#374151',
+        desc: '等到美股真正开盘，价格只有 263.00，随后在 240–260 区间震荡。对比盘前最高 313.70，币圈美股合约的抢跑溢价清清楚楚。'
+      }
+    ];
+
+    let mrnaMode = 'zoom';
+    let selectedPtId = 'edit';
+
+    function pctFromSrc(price) {
+      const p = ((price - 224.38) / 224.38) * 100;
+      return (p >= 0 ? '+' : '') + p.toFixed(1) + '%';
+    }
+
+    function renderMrnaChart() {
+      const svg = document.getElementById('mrna-svg');
+      const W = 880, H = 330;
+      const padL = 56, padR = 34, padT = 50, padB = 46;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const yMin = 210, yMax = 328;
+
+      const yOf = (val) => padT + plotH * (1 - (val - yMin) / (yMax - yMin));
+
+      const pts = mrnaMode === 'zoom' ? mrnaPoints.slice(0, 6) : mrnaPoints;
+
+      // X mapping
+      function xOfSec(sec) {
+        if (mrnaMode === 'zoom') {
+          // Linear 0..2100 (19:45 -> 20:20)
+          return padL + (sec / 2100) * plotW;
+        } else {
+          // Piecewise broken axis: 0..2100 takes 68% width, gap takes 8%, 22:30 + oscillation takes 24%
+          if (sec <= 2100) {
+            return padL + (sec / 2100) * (plotW * 0.68);
+          }
+          // 22:30 placed at 78%
+          return padL + plotW * 0.78;
+        }
+      }
+
+      // Build grid lines
+      const yTicks = [220, 240, 260, 280, 300, 320];
+      let out = `
+        <defs>
+          <linearGradient id="areaGreen" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#059669" stop-opacity="0.16"/>
+            <stop offset="100%" stop-color="#059669" stop-opacity="0.01"/>
+          </linearGradient>
+        </defs>
+      `;
+
+      // Horizontal grid
+      yTicks.forEach(t => {
+        const y = yOf(t).toFixed(1);
+        out += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#e5e7eb" stroke-dasharray="${t === 220 ? '0' : '3 4'}" />`;
+        out += `<text x="${padL - 10}" y="${Number(y) + 4}" text-anchor="end" font-size="11" fill="#9ca3af" font-family="ui-monospace, monospace">${t}</text>`;
+      });
+
+      // Highlight Golden Trading Window (19:45:39 -> 19:53:02)
+      const gx1 = xOfSec(39), gx2 = xOfSec(482);
+      out += `<rect x="${gx1.toFixed(1)}" y="${padT}" width="${(gx2 - gx1).toFixed(1)}" height="${plotH}" fill="#ecfdf5" opacity="0.9" />`;
+      out += `<text x="${((gx1 + gx2) / 2).toFixed(1)}" y="${padT + 14}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#059669">黄金交易窗口 7m23s</text>`;
+
+      // Theoretical 25s push marker (19:46:04 = 64s) — vertical line only, NO fake price!
+      const tx = xOfSec(64);
+      out += `<line x1="${tx.toFixed(1)}" y1="${padT - 8}" x2="${tx.toFixed(1)}" y2="${padT + plotH}" stroke="#059669" stroke-width="1.6" stroke-dasharray="4 3" />`;
+      out += `<rect x="${(tx - 6).toFixed(1)}" y="10" width="218" height="24" rx="5" fill="#059669" />`;
+      out += `<text x="${(tx + 4).toFixed(1)}" y="26" font-size="10.5" font-weight="700" fill="#fff">19:46:04 理论直推（采集+25s · 未记成交价）</text>`;
+
+      // In full mode, draw broken axis & 240-260 oscillation band
+      if (mrnaMode === 'full') {
+        const bx = padL + plotW * 0.72;
+        out += `<line x1="${bx - 5}" y1="${padT}" x2="${bx - 5}" y2="${padT + plotH}" stroke="#d1d5db" stroke-dasharray="3 3" />`;
+        out += `<line x1="${bx + 5}" y1="${padT}" x2="${bx + 5}" y2="${padT + plotH}" stroke="#d1d5db" stroke-dasharray="3 3" />`;
+        out += `<text x="${bx}" y="${padT + plotH / 2}" text-anchor="middle" font-size="10" fill="#9ca3af" transform="rotate(-90 ${bx} ${padT + plotH / 2})">略过约 2 小时</text>`;
+
+        // 240-260 oscillation box after 22:30
+        const ox = xOfSec(9900);
+        const oy1 = yOf(260), oy2 = yOf(240);
+        out += `<rect x="${ox.toFixed(1)}" y="${oy1.toFixed(1)}" width="${(W - padR - ox).toFixed(1)}" height="${(oy2 - oy1).toFixed(1)}" fill="#e5e7eb" opacity="0.65" rx="4" />`;
+        out += `<text x="${((ox + W - padR) / 2).toFixed(1)}" y="${((oy1 + oy2) / 2 + 4).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#4b5563">240–260 震荡</text>`;
+      }
+
+      // Main price polyline & area
+      const lineCoords = pts.map(p => [xOfSec(p.elapsedSec), yOf(p.price)]);
+      const solidCoords = mrnaMode === 'full' ? lineCoords.slice(0, 6) : lineCoords;
+      const solidPath = solidCoords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' ');
+      const areaPath = solidPath + ` L${solidCoords[solidCoords.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} L${solidCoords[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+
+      out += `<path d="${areaPath}" fill="url(#areaGreen)" />`;
+      out += `<path d="${solidPath}" fill="none" stroke="#111827" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" />`;
+
+      if (mrnaMode === 'full') {
+        const last = lineCoords[5], openPt = lineCoords[6];
+        out += `<line x1="${last[0].toFixed(1)}" y1="${last[1].toFixed(1)}" x2="${openPt[0].toFixed(1)}" y2="${openPt[1].toFixed(1)}" stroke="#6b7280" stroke-width="2" stroke-dasharray="5 5" />`;
+      }
+
+      // Axis baseline & time ticks
+      out += `<line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#d1d5db" />`;
+      const xLabels = mrnaMode === 'zoom'
+        ? [[0,'19:45'], [300,'19:50'], [600,'19:55'], [900,'20:00'], [1200,'20:05'], [1500,'20:10'], [1800,'20:15'], [2100,'20:20']]
+        : [[0,'19:45'], [600,'19:55'], [1200,'20:05'], [1920,'20:17'], [9900,'22:30 开盘']];
+      xLabels.forEach(([sec, label]) => {
+        const x = xOfSec(sec).toFixed(1);
+        out += `<text x="${x}" y="${padT + plotH + 20}" text-anchor="middle" font-size="11" fill="#6b7280" font-family="ui-monospace, monospace">${label}</text>`;
+      });
+
+      // Data points & non-overlapping labels
+      const labelOffsets = mrnaMode === 'zoom' ? {
+        src: { dx: 0, dy: 20, anchor: 'start' },
+        cap: { dx: 12, dy: 6, anchor: 'start' },
+        peak: { dx: -4, dy: -12, anchor: 'middle' },
+        edit: { dx: 12, dy: -8, anchor: 'start' },
+        dip: { dx: 0, dy: 22, anchor: 'middle' },
+        rebound: { dx: 0, dy: -12, anchor: 'middle' },
+        open: { dx: 0, dy: -12, anchor: 'middle' }
+      } : {
+        src: { dx: 0, dy: 20, anchor: 'start' },
+        cap: { dx: 10, dy: 6, anchor: 'start' },
+        peak: { dx: -8, dy: -11, anchor: 'middle' },
+        edit: { dx: 12, dy: -6, anchor: 'start' },
+        dip: { dx: 0, dy: 22, anchor: 'middle' },
+        rebound: { dx: 0, dy: -12, anchor: 'middle' },
+        open: { dx: 0, dy: -12, anchor: 'middle' }
+      };
+
+      pts.forEach(p => {
+        const cx = xOfSec(p.elapsedSec);
+        const cy = yOf(p.price);
+        const off = labelOffsets[p.id] || { dx: 0, dy: -12, anchor: 'middle' };
+        const isSel = p.id === selectedPtId;
+        const shortLabel = p.id === 'edit' ? `编辑发 ${p.price}` : p.id === 'peak' ? `最高 ${p.price}` : `${p.price}`;
+
+        out += `
+          <g class="pt-group ${isSel ? 'selected' : ''}" data-pt="${p.id}" tabindex="0">
+            <circle class="hit" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="16" />
+            <circle class="ring" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isSel ? 12 : 8}" fill="${p.color}" opacity="${isSel ? 0.22 : 0}" />
+            <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isSel ? 6.5 : 5}" fill="${p.color}" stroke="#fff" stroke-width="2" />
+            <text x="${(cx + off.dx).toFixed(1)}" y="${(cy + off.dy).toFixed(1)}" text-anchor="${off.anchor}" font-size="${p.id === 'peak' || p.id === 'edit' ? 11.5 : 10.5}" font-weight="${p.id === 'peak' || p.id === 'edit' ? 700 : 600}" fill="${p.id === 'edit' ? '#dc2626' : p.id === 'peak' ? '#b45309' : '#374151'}" font-family="ui-monospace, monospace">${shortLabel}</text>
+          </g>
+        `;
+      });
+
+      svg.innerHTML = out;
+
+      svg.querySelectorAll('.pt-group').forEach(g => {
+        g.addEventListener('click', () => selectMrnaPoint(g.getAttribute('data-pt')));
+        g.addEventListener('mouseenter', () => selectMrnaPoint(g.getAttribute('data-pt')));
+      });
+    }
+
+    function renderMrnaPills() {
+      const wrap = document.getElementById('mrna-pills');
+      wrap.innerHTML = mrnaPoints.map(p => `
+        <button class="event-pill ${p.id === selectedPtId ? 'active' : ''}" data-pt="${p.id}">
+          <span class="ep-dot" style="background:${p.color}"></span>
+          <span class="ep-time">${p.time}</span>
+          <span>${p.title}</span>
+        </button>
+      `).join('');
+      wrap.querySelectorAll('.event-pill').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const id = btn.getAttribute('data-pt');
+          if (id === 'open' && mrnaMode === 'zoom') {
+            mrnaMode = 'full';
+            document.querySelectorAll('#chart-mode-ctrl .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === 'full'));
+          }
+          selectMrnaPoint(id);
+        });
+      });
+    }
+
+    function selectMrnaPoint(id) {
+      selectedPtId = id;
+      const p = mrnaPoints.find(x => x.id === id) || mrnaPoints[0];
+      document.getElementById('md-title').innerHTML = `<span class="tabular" style="color:var(--ink-3);font-size:13px">${p.time}</span> ${p.title} <span class="badge ${p.badgeClass}">${p.badge}</span>`;
+      document.getElementById('md-desc').textContent = p.desc;
+      document.getElementById('md-price').textContent = p.price.toFixed(2);
+      const pctEl = document.getElementById('md-pct');
+      pctEl.textContent = p.id === 'src' ? '基准' : pctFromSrc(p.price);
+      pctEl.style.color = p.id === 'src' ? 'var(--ink-3)' : 'var(--green)';
+      document.getElementById('md-elapsed').textContent = p.elapsedLabel;
+      renderMrnaChart();
+      renderMrnaPills();
+    }
+
+    document.querySelectorAll('#chart-mode-ctrl .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        mrnaMode = btn.dataset.mode;
+        if (mrnaMode === 'zoom' && selectedPtId === 'open') selectedPtId = 'edit';
+        document.querySelectorAll('#chart-mode-ctrl .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+        renderMrnaChart();
+      });
+    });
+
+    selectMrnaPoint('edit');
+
+    // ---------- 2. Tradeoff Switcher ----------
+    const tradeoffs = {
+      manual: [
+        { lbl: '发布速度', val: '慢 · 卡在人工判断', color: 'var(--red)' },
+        { lbl: '准确性 / 名誉风险', val: '相对稳，编辑兜底', color: 'var(--green)' },
+        { lbl: '结果预判（看 mRNA）', val: '继续错过 7m23s 窗口', color: 'var(--ink-2)' }
+      ],
+      ai: [
+        { lbl: '发布速度', val: '快 · 贴近 25 秒极限', color: 'var(--green)' },
+        { lbl: '准确性 / 名誉风险', val: '明牌免责：速度优先不保准确', color: 'var(--amber)' },
+        { lbl: '结果预判（看 mRNA）', val: '抢在主升浪启动时推给交易者', color: 'var(--green)' }
+      ]
+    };
+    function renderTradeoff(mode) {
+      const grid = document.getElementById('tradeoff-grid');
+      grid.innerHTML = tradeoffs[mode].map(item => `
+        <div class="to-item">
+          <div class="lbl">${item.lbl}</div>
+          <div class="val" style="color:${item.color}">${item.val}</div>
+        </div>
+      `).join('');
+    }
+    document.querySelectorAll('#tradeoff-ctrl .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#tradeoff-ctrl .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+        renderTradeoff(btn.dataset.mode);
+      });
+    });
+    renderTradeoff('ai');
+
+    // ---------- 3. Faust 6-step Interactive Flow ----------
+    const faustSteps = [
+      {
+        num: 'STEP 01',
+        name: '问题收集',
+        sub: '自动 flagged + 人工拒绝',
+        badge: '双入口不漏样',
+        badgeClass: 'blue',
+        summary: '两条路进浮士德待办池：一是 AI 写的稿子被「文本审查者」或「事实审查者」标红（flagged）且能对上 Writer1 草稿的；二是值班编辑在后台点“拒绝审核意见”的——这个会写进持久 outbox，就算一时对不上 Writer1 也先把审核快照存下来，不漏样本。',
+        plain: '人话：只要审核跟 AI 写稿打架了，或者编辑觉得审核在瞎挑刺，都会被记在小本本上。',
+        meta: [
+          ['扫描来源', 'text_auditor + fact_auditor'],
+          ['人工拒绝入队', 'outbox → 每 30 秒消费'],
+          ['去重隔离', '文本 MD5 / 事实 SHA-256'],
+          ['防误重建', '删除写永久 case_key 墓碑']
+        ]
+      },
+      {
+        num: 'STEP 02',
+        name: '低峰集中调度',
+        sub: '04:30–08:30 窗口',
+        badge: '不抢白天配额',
+        badgeClass: 'gray',
+        summary: '虽然待办随时入队让后台能立刻看到，但真正调大模型复盘和归纳全部锁在北京时间 04:30–08:30 低峰窗口里跑，窗口外绝不发起 OAuth/Codex 请求。主模型挂了或限流，自动切到备用 DeepSeek Flash。',
+        plain: '人话：白天留着算力抢快讯速度，凌晨大家都睡了，浮士德再起来集中反思。',
+        meta: [
+          ['执行窗口', '北京时间 04:30 – 08:30'],
+          ['主模型', 'gpt-6.1-terra'],
+          ['自动兜底', 'odaily-deepseek-auditor (max)'],
+          ['思考等级', '文本 medium / 事实与归纳 high']
+        ]
+      },
+      {
+        num: 'STEP 03',
+        name: '逐案判责',
+        sub: '默认正确不再人审',
+        badge: '核心裁决',
+        badgeClass: 'amber',
+        summary: '浮士德当“第三方裁判”逐条核查原审核意见到底成不成立。尤其盯紧事实审查者有没有犯“原文没提 = 造假”的毛病，或者抓着不影响交易决策的细节瞎报。现在的流程默认浮士德的逐案结论是对的，不再卡在等人工复核这一步。',
+        plain: '人话：以前还要人再判一次浮士德对不对，积压太慢；现在直接信任裁判结果往下走。',
+        meta: [
+          ['Prompt 版本', 'faust_v6'],
+          ['四种判决', '写错 / 误报 / 未归因 / 证据不足'],
+          ['关键原则', '原文未提及 ≠ 已证伪'],
+          ['人工复核', '已取消（历史决定仅只读）']
+        ]
+      },
+      {
+        num: 'STEP 04',
+        name: '48h 规则归纳',
+        sub: '最多 40 案 · 禁个案',
+        badge: '只留通用规则',
+        badgeClass: 'green',
+        summary: '每 48 小时在低峰窗口拿最多 40 条没归纳过的案子，提炼能迁移到未来新事件的通用规则。Prompt 里下了死命令：不准把具体人名、项目、数字、日期或原句塞进规则。而且每个目标 Prompt 每轮最多合并成 1 条修改，防打架。',
+        plain: '人话：不是把错题抄进小抄，而是提炼一条以后遇到陌生题也能用的解题纪律。',
+        meta: [
+          ['归纳周期', '每 48 小时（锚定次两日 05:00）'],
+          ['单轮上限', '最多 40 条未归纳案例'],
+          ['修改操作', 'insert_after / replace / delete'],
+          ['安全约束', '锚点必须逐字且唯一匹配']
+        ]
+      },
+      {
+        num: 'STEP 05',
+        name: '自动锁定激活',
+        sub: 'system:faust_auto',
+        badge: '最新改动 d24088d',
+        badgeClass: 'green',
+        summary: '这是最近最关键的一步升级：新归纳出的修订写入时直接标 approved（操作人 system:faust_auto），紧接着校验目标 Prompt 的版本和内容哈希。只要没有并发改动，就立刻激活生效（activated）；要是刚好有人改过，就稳妥标成 stale 不硬覆盖。',
+        plain: '人话：以前是“浮士德提方案 → 等人点头”；现在改成“没撞车就直接上线生效”。',
+        meta: [
+          ['审批人标记', 'system:faust_auto'],
+          ['并发保护', '校验版本 + 内容哈希 → stale'],
+          ['断点恢复', 'worker 每 30 秒补激活'],
+          ['生效去向', 'Writer1 模板 / 审核者活动版']
+        ]
+      },
+      {
+        num: 'STEP 06',
+        name: '只读看 Diff',
+        sub: 'Word 风格修订对比',
+        badge: '可审计可回溯',
+        badgeClass: 'blue',
+        summary: '控制台页面不再放“接受 / 拒绝”按钮，改成纯粹的修订账本。点开任意一条改动，默认是 Word 风格的内联红删绿增（自动折叠没改的长段），也可以切成左右对照、展开全文，并附带支持这条规则的原始案例证据。',
+        plain: '人话：人不用天天批作业了，但随时能查浮士德到底往 Prompt 里写了什么新规矩。',
+        meta: [
+          ['默认视图', '内联红删绿增 + 折叠长段'],
+          ['可选视图', '左右对照 / 展开全文'],
+          ['溯源信息', '目标 Prompt + 归纳理由 + 案例'],
+          ['管理权限', '只读查账（不再审批）']
+        ]
+      }
+    ];
+
+    let activeFaust = 0;
+    function renderFaust() {
+      const stepsEl = document.getElementById('faust-steps');
+      stepsEl.innerHTML = faustSteps.map((s, idx) => `
+        <button class="f-step ${idx === activeFaust ? 'active' : ''}" data-idx="${idx}">
+          <span class="f-step-num">${s.num}</span>
+          <span class="f-step-name">${s.name}</span>
+          <span class="f-step-sub">${s.sub}</span>
+        </button>
+      `).join('');
+      stepsEl.querySelectorAll('.f-step').forEach(btn => {
+        btn.addEventListener('click', () => {
+          activeFaust = Number(btn.dataset.idx);
+          renderFaust();
+        });
+      });
+
+      const s = faustSteps[activeFaust];
+      document.getElementById('faust-detail').innerHTML = `
+        <div class="fd-left">
+          <h3>${s.name} <span class="badge ${s.badgeClass}">${s.badge}</span></h3>
+          <p>${s.summary}</p>
+          <p style="background:var(--amber-bg);border:1px solid var(--amber-border);padding:9px 12px;border-radius:8px;font-size:13px;color:var(--ink);margin:0">
+            <strong>💡 ${s.plain}</strong>
+          </p>
+        </div>
+        <div class="fd-right">
+          <h5>代码里的真实约束 / 参数</h5>
+          ${s.meta.map(([k, v]) => `<div class="fd-kv"><span>${k}</span><span class="tabular" style="font-family:inherit">${v}</span></div>`).join('')}
+        </div>
+      `;
+    }
+    renderFaust();
+
+    // ---------- 4. Simulated Word-style Diff ----------
+    let diffMode = 'inline';
+    function renderDiff() {
+      const el = document.getElementById('diff-render');
+      if (diffMode === 'inline') {
+        el.innerHTML = `
+          <div class="diff-content">
+            <div style="font-size:12px;color:var(--ink-3);margin-bottom:8px">
+              目标：<span class="code-tag">fact_auditor.comparison</span> · 操作：<span class="code-tag">replace</span> · 状态：<span class="badge green">activated · system:faust_auto</span>
+            </div>
+            <div class="diff-fold">⋯ 已折叠未变动的 42 行 Prompt 规则 ⋯</div>
+            <p>
+              当稿件包含具体事实主张时，必须逐条与已关联来源核对。
+              <span class="diff-del">若来源未提及该主张，则直接标记为事实错误（flagged）。</span>
+              <span class="diff-add">“来源未提及”不能单独证明主张为假；仅当涉及金额、资产规模、地址归属等影响交易决策或名誉且缺少可核验依据时，才标为证据不足（不得表述为已证伪）。</span>
+            </p>
+            <div class="diff-fold">⋯ 已折叠未变动的 18 行输出格式说明 ⋯</div>
+          </div>
+        `;
+      } else {
+        el.innerHTML = `
+          <div style="padding:8px 14px;font-size:12px;color:var(--ink-3);background:#fff;border-bottom:1px solid var(--border)">
+            目标：<span class="code-tag">fact_auditor.comparison</span> · 操作：<span class="code-tag">replace</span> · 状态：<span class="badge green">activated · system:faust_auto</span>
+          </div>
+          <div class="diff-split">
+            <div class="diff-col">
+              <div class="diff-col-lbl">改动前 (v14)</div>
+              当稿件包含具体事实主张时，必须逐条与已关联来源核对。<span class="diff-del">若来源未提及该主张，则直接标记为事实错误（flagged）。</span>
+            </div>
+            <div class="diff-col">
+              <div class="diff-col-lbl">改动后 (v15 · 已自动激活)</div>
+              当稿件包含具体事实主张时，必须逐条与已关联来源核对。<span class="diff-add">“来源未提及”不能单独证明主张为假；仅当涉及金额、资产规模、地址归属等影响交易决策或名誉且缺少可核验依据时，才标为证据不足（不得表述为已证伪）。</span>
+            </div>
+          </div>
+        `;
+      }
+    }
+    document.querySelectorAll('#diff-mode-ctrl .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        diffMode = btn.dataset.mode;
+        document.querySelectorAll('#diff-mode-ctrl .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+        renderDiff();
+      });
+    });
+    renderDiff();
+
+    // ---------- 5. Active nav on scroll ----------
+    const navLinks = Array.from(document.querySelectorAll('.nav-link'));
+    const sections = navLinks.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          const id = '#' + entry.target.id;
+          navLinks.forEach(a => a.classList.toggle('active', a.getAttribute('href') === id));
+        }
+      });
+    }, { rootMargin: '-20% 0px -65% 0px' });
+    sections.forEach(s => observer.observe(s));
+  </script>
+</body>
+</html>
