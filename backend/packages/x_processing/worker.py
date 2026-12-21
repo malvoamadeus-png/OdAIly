@@ -1535,6 +1535,15 @@ class XProcessingWorker:
             )
             return
 
+        if bool(task.metadata.get("equity_jury_direct_publish")):
+            self._complete_equity_jury_direct_publish(
+                task=task,
+                pipeline=pipeline,
+                publisher_channel=publisher_channel or "equity_jury",
+                decided_at=decided_at,
+            )
+            return
+
         publisher_settings = self.repository.get_publisher_settings()
         context_output = {
             "source": task.source,
@@ -1749,6 +1758,93 @@ class XProcessingWorker:
             task.id,
             release_reason="auto_published" if should_publish else "ready_review",
         )
+
+    def _complete_equity_jury_direct_publish(
+        self,
+        *,
+        task: TaskRecord,
+        pipeline: PipelineRecord,
+        publisher_channel: str,
+        decided_at: datetime,
+    ) -> None:
+        """Direct publish path for items that passed the 3-model equity jury + full-site dedup."""
+        jury_meta = task.metadata.get("equity_jury") if isinstance(task.metadata.get("equity_jury"), dict) else {}
+        hard_blocked_term = publisher_hard_blocked_term(task=task, pipeline=pipeline)
+        should_publish = hard_blocked_term is None
+        reason_code = "equity_jury_direct_publish" if should_publish else "hard_blocked_term"
+        publisher_model_used = str(jury_meta.get("model_version") or "equity-jury-v1")
+        context_output: dict[str, Any] = {
+            "source": task.source,
+            "publisher_channel": publisher_channel,
+            "equity_jury": jury_meta,
+            "decision": "pass" if should_publish else "reject",
+            "reason": (
+                publisher_hard_block_reason(hard_blocked_term)
+                if hard_blocked_term is not None
+                else f"3模型陪审团过线（heat={jury_meta.get('heat')}）且查重通过，跳过发布者直接发布。"
+            ),
+        }
+        if hard_blocked_term is not None:
+            context_output["hard_blocked_term"] = hard_blocked_term
+        self._assert_current_claim(task)
+        delivery_key = f"odaily-task-{task.id}"
+        push_result = self.push_client.push(
+            title=pipeline.final_title,
+            content=pipeline.final_content,
+            dry_run=self.settings.dry_run,
+            source_url=None if should_omit_publish_source_url(task) else task.source_url,
+            is_publish=should_publish,
+            is_push=False,
+            idempotency_key=delivery_key,
+            origin_key=newsflash_origin_key_for_task(task),
+            outlet_category=newsflash_outlet_category_for_task(task),
+            duplicate_result=pipeline.search_result,
+        )
+        push_payload = push_result.model_dump(mode="json")
+        if not push_result.ok:
+            error = push_result.error or "push failed"
+            self.repository.complete_publish(
+                task.id,
+                publisher_channel=publisher_channel,
+                publisher_model=publisher_model_used,
+                publisher_category=None,
+                publisher_decision="failed",
+                publisher_reason_code="push_failed",
+                publisher_output=context_output,
+                push_result=push_payload,
+                telegram_result={},
+                decided_at=decided_at,
+                status="publisher_failed",
+                last_error=error,
+            )
+            self._release_local_candidate_for_task(task.id, release_reason="publisher_failed")
+            raise HandledStageError(error)
+
+        telegram_result = self._send_publish_notice(task=task, pipeline=pipeline)
+        final_status = "auto_published" if should_publish else "ready_review"
+        final_decision = "auto_publish" if should_publish else "manual_review"
+        self.repository.complete_publish(
+            task.id,
+            publisher_channel=publisher_channel,
+            publisher_model=publisher_model_used,
+            publisher_category=None,
+            publisher_decision=final_decision,
+            publisher_reason_code=reason_code,
+            publisher_output=context_output,
+            push_result=push_payload,
+            telegram_result=telegram_result.model_dump(mode="json"),
+            decided_at=decided_at,
+            status=final_status,
+        )
+        self._write_newsflash_feed(
+            task=task,
+            pipeline=pipeline,
+            status=final_status,
+            publisher_decision=final_decision,
+            publisher_reason_code=reason_code,
+            decided_at=decided_at,
+        )
+        self._release_local_candidate_for_task(task.id, release_reason=final_status)
 
     def _complete_event_tracking_publish(
         self,

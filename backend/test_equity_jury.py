@@ -120,3 +120,18 @@ def test_http_server_and_client_roundtrip() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_write_flow_sequence_skips_judge_but_keeps_search_for_equity_jury() -> None:
+    import pytest
+    from types import SimpleNamespace
+
+    pytest.importorskip("psycopg_pool")
+    from packages.local_pipeline.processor import LocalPipelineProcessor
+
+    proc = LocalPipelineProcessor.__new__(LocalPipelineProcessor)
+    direct_task = SimpleNamespace(source="ai_source", metadata={"equity_jury_direct_publish": True})
+    normal_task = SimpleNamespace(source="ai_source", metadata={})
+    assert proc._write_flow_sequence(direct_task) == ["search", "write", "format_publish", "publish"]
+    assert proc._write_flow_sequence(normal_task) == ["search", "judge_ai", "write", "format_publish", "publish"]
+

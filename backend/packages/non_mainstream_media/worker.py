@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -17,6 +18,12 @@ from packages.common.proxy_pool import ProxyPool, get_default_proxy_pool
 from packages.common.source_exclusions import (
     SourceExclusionMatcher,
     media_source_exclusion_scopes,
+)
+from packages.equity_jury import (
+    EquityAliasMatcher,
+    get_jury_mode,
+    get_jury_threshold,
+    score_remote as score_equity_jury,
 )
 from packages.local_pipeline.client import LocalPipelineClient
 from .classifier import MixedSourceClassifier, build_mixed_source_classifier
@@ -81,6 +88,14 @@ class NonMainstreamMediaWorker:
         self.exclusion_matcher = exclusion_matcher
         self.proxy_pool = proxy_pool if proxy_pool is not None else get_default_proxy_pool()
         self.processing_freshness_window_seconds = DEFAULT_PROCESSING_FRESHNESS_WINDOW_SECONDS
+        self._equity_matcher: EquityAliasMatcher | None = None
+        self._equity_crypto_re = re.compile(
+            r"\b(bitcoin|btc|ethereum|eth|crypto|cryptocurrency|cryptocurrencies|stablecoin|stablecoins|"
+            r"usdt|usdc|tether|blockchain|web3|defi|nft|dao|airdrop|token\s+unlock|tge|solana|sol|"
+            r"binance|okx|bybit|kraken|uniswap|hyperliquid|memecoin|meme\s+coin|altcoin|on-chain|onchain|"
+            r"crypto\s+exchange|spot\s+bitcoin|spot\s+ether|cbdc|digital\s+asset|digital\s+assets|xrp|ripple|cardano|dogecoin)\b",
+            re.IGNORECASE,
+        )
         self.worker_id = f"non_mainstream_media-{os.getpid()}"
         self._stop_event = threading.Event()
         self._config_changed = threading.Event()
@@ -404,34 +419,82 @@ class NonMainstreamMediaWorker:
                 continue
             classified_target = None
             if source.source_group == SOURCE_GROUP_MIXED_SOURCE:
-                if self.mixed_classifier is None:
-                    detail_errors[page.detail_url] = self._mixed_classifier_init_error or "mixed source classifier unavailable"
-                    continue
-                try:
-                    classification = self.mixed_classifier.classify_fulltext(
-                        site_display_name=source.display_name,
-                        title=article.title,
-                        content=article.content,
-                        metadata={
-                            **article.metadata,
-                            "categories": article.categories,
-                            "tags": article.tags,
-                            "author_names": article.author_names,
-                        },
-                    )
-                except Exception as exc:
-                    detail_errors[page.detail_url] = f"mixed classification failed: {exc}"
-                    continue
-                classified_counts[f"classified_{classification.target}"] += 1
-                if classification.target == "discard":
-                    if self.repository.mark_seen(source, article.canonical_url, seeded=False):
-                        new_count += 1
-                    continue
-                classified_target = classification.target
-                article.metadata["classification_model"] = self.mixed_classifier.model
-                article.metadata["classification_input_mode"] = "fulltext"
-                if classification.reason:
-                    article.metadata["classification_reason"] = classification.reason
+                jury_mode = get_jury_mode()
+                if jury_mode in {"shadow", "active"}:
+                    if self._equity_matcher is None:
+                        self._equity_matcher = EquityAliasMatcher.from_file()
+                    body_head = (article.excerpt or "").strip()
+                    if not body_head:
+                        paras = [p.strip() for p in (article.content or "").split("\n") if p.strip()]
+                        body_head = paras[0] if paras else ""
+                        if len(body_head) < 80 and len(paras) > 1:
+                            body_head = f"{body_head} {paras[1]}"
+                    body_head = body_head[:700]
+                    is_crypto_hint = bool(self._equity_crypto_re.search(f"{article.title}. {body_head}"))
+                    if not is_crypto_hint:
+                        match_res = self._equity_matcher.match(article.title, body_head)
+                        if match_res.is_spam and jury_mode == "active":
+                            classified_counts["equity_jury_spam_discard"] += 1
+                            if self.repository.mark_seen(source, article.canonical_url, seeded=False):
+                                new_count += 1
+                            continue
+                        if match_res.matched:
+                            jury_verdict = score_equity_jury(
+                                title=article.title,
+                                content=body_head,
+                                threshold=get_jury_threshold(),
+                            )
+                            if jury_verdict is not None:
+                                article.metadata["equity_jury"] = {
+                                    "matched_tickers": list(match_res.matched_tickers),
+                                    **jury_verdict,
+                                }
+                                if jury_mode == "active":
+                                    if bool(jury_verdict.get("passed")):
+                                        classified_counts["equity_jury_passed"] += 1
+                                        classified_target = "ai"
+                                        article.metadata["equity_jury_direct_publish"] = True
+                                        article.metadata["classification_model"] = str(jury_verdict.get("model_version") or "equity-jury-v1")
+                                        article.metadata["classification_input_mode"] = "headline_first_para"
+                                        article.metadata["classification_reason"] = (
+                                            f"equity_jury heat={jury_verdict.get('heat')} "
+                                            f"votes={jury_verdict.get('votes')}/3 "
+                                            f"tickers={','.join(match_res.matched_tickers[:5])}"
+                                        )
+                                    else:
+                                        classified_counts["equity_jury_discard"] += 1
+                                        if self.repository.mark_seen(source, article.canonical_url, seeded=False):
+                                            new_count += 1
+                                        continue
+                if classified_target is None:
+                    if self.mixed_classifier is None:
+                        detail_errors[page.detail_url] = self._mixed_classifier_init_error or "mixed source classifier unavailable"
+                        continue
+                    try:
+                        classification = self.mixed_classifier.classify_fulltext(
+                            site_display_name=source.display_name,
+                            title=article.title,
+                            content=article.content,
+                            metadata={
+                                **article.metadata,
+                                "categories": article.categories,
+                                "tags": article.tags,
+                                "author_names": article.author_names,
+                            },
+                        )
+                    except Exception as exc:
+                        detail_errors[page.detail_url] = f"mixed classification failed: {exc}"
+                        continue
+                    classified_counts[f"classified_{classification.target}"] += 1
+                    if classification.target == "discard":
+                        if self.repository.mark_seen(source, article.canonical_url, seeded=False):
+                            new_count += 1
+                        continue
+                    classified_target = classification.target
+                    article.metadata["classification_model"] = self.mixed_classifier.model
+                    article.metadata["classification_input_mode"] = "fulltext"
+                    if classification.reason:
+                        article.metadata["classification_reason"] = classification.reason
             if self._is_excluded(
                 source,
                 title_texts=[article.title],

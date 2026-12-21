@@ -295,6 +295,10 @@ class LocalPipelineProcessor:
             judge_stage = "judge_ai" if bool(task.metadata.get("x_account_is_ai_source")) else "judge_crypto"
             return [judge_stage, "search", "write", "format_publish", "publish"]
         if task.source == AI_SOURCE:
+            if bool(task.metadata.get("equity_jury_direct_publish")):
+                # 3-model equity jury already made the admission decision;
+                # still run full-site dedup (search) before writing and direct publish.
+                return ["search", "write", "format_publish", "publish"]
             return ["search", "judge_ai", "write", "format_publish", "publish"]
         if is_scheduled_jin10_task(task):
             return ["search", "format_publish", "publish"]
