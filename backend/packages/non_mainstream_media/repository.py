@@ -95,6 +95,7 @@ class NonMainstreamMediaRepository(Protocol):
         classified_target: str | None = None,
         classification_metadata: dict[str, Any] | None = None,
     ) -> int | None: ...
+    def update_task_source_url(self, task_id: int, source_url: str, metadata_patch: dict[str, Any]) -> bool: ...
     def record_source_run(self, stats: SourceRunStats, *, started_at: datetime, finished_at: datetime) -> None: ...
     def record_proxy_pool_status(self, status: ProxyPoolStatus) -> None: ...
     def record_worker_heartbeat(
@@ -545,6 +546,20 @@ class PostgresNonMainstreamMediaRepository:
             ).fetchone()
             return int(row["id"]) if row is not None else None
 
+    def update_task_source_url(self, task_id: int, source_url: str, metadata_patch: dict[str, Any]) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE tasks
+                SET source_url = %s,
+                    metadata = COALESCE(metadata, '{}'::jsonb) || %s
+                WHERE id = %s
+                RETURNING id
+                """,
+                (source_url, self._Jsonb(metadata_patch or {}), int(task_id)),
+            ).fetchone()
+            return row is not None
+
     def record_source_run(self, stats: SourceRunStats, *, started_at: datetime, finished_at: datetime) -> None:
         del started_at
         with self._connect() as conn:
@@ -887,6 +902,14 @@ class InMemoryNonMainstreamMediaRepository:
             }
         )
         return int(self.tasks[-1]["id"])
+
+    def update_task_source_url(self, task_id: int, source_url: str, metadata_patch: dict[str, Any]) -> bool:
+        for item in self.tasks:
+            if int(item["id"]) == int(task_id):
+                item["source_url"] = source_url
+                item["metadata"] = {**(item.get("metadata") or {}), **(metadata_patch or {})}
+                return True
+        return False
 
     def record_source_run(self, stats: SourceRunStats, *, started_at: datetime, finished_at: datetime) -> None:
         del started_at

@@ -472,6 +472,7 @@ def test_resolve_official_wire_url_for_prnewswire_and_business_wire():
 
 
 def test_tv_sse_resolves_official_url_only_for_kept_articles(monkeypatch):
+    monkeypatch.setenv("ODAILY_WIRE_OFFICIAL_URL_MODE", "sync")
     registry = {key: fetcher.get_site_registry()[key] for key in ("prnewswire_global", "prnewswire_apac")}
     repository = InMemoryNonMainstreamMediaRepository()
     repository.sync_sources(list(registry.values()))
@@ -531,6 +532,65 @@ def test_tv_sse_resolves_official_url_only_for_kept_articles(monkeypatch):
     assert saved_task["metadata"]["official_url_resolved"] is True
     assert ("prnewswire_global", official_url + "/") in repository.seen
     assert ("prnewswire_global", kept_tv) in repository.seen
+    assert worker.ingest_fast_wire_article("prnewswire_global", kept_art) == "duplicate"
+
+
+def test_tv_sse_defers_official_url_resolution_off_the_fast_lane(monkeypatch):
+    monkeypatch.delenv("ODAILY_WIRE_OFFICIAL_URL_MODE", raising=False)
+    registry = {key: fetcher.get_site_registry()[key] for key in ("prnewswire_global", "prnewswire_apac")}
+    repository = InMemoryNonMainstreamMediaRepository()
+    repository.sync_sources(list(registry.values()))
+    for src in repository.list_sources():
+        repository.mark_source_seeded(src, [])
+
+    class CryptoClassifier:
+        model = "test-classifier"
+
+        def classify_fulltext(self, **kwargs):
+            return MixedClassificationResult(target="crypto", reason="test")
+
+    official_url = "https://www.prnewswire.com/news-releases/metalpha-302972648.html"
+    attempts: list[str] = []
+
+    def fake_resolve(provider_id: str, title: str, **_kwargs):
+        attempts.append(provider_id)
+        # First attempt misses (official feed still cached), second attempt hits.
+        return official_url if len(attempts) >= 2 else None
+
+    monkeypatch.setattr("packages.non_mainstream_media.worker.resolve_official_wire_url", fake_resolve)
+    worker = NonMainstreamMediaWorker(
+        repository=repository,
+        site_registry=registry,
+        mixed_classifier=CryptoClassifier(),
+        enable_tv_sse=False,
+    )
+    worker.official_url_retry_delays = (0.0, 0.0)
+    worker.load_snapshot()
+
+    kept_tv = "https://www.tradingview.com/news/prnewswire:333:0-metalpha-btc/"
+    kept_art = ParsedArticle(
+        source_item_id=kept_tv,
+        canonical_url=kept_tv,
+        title="Metalpha Launches Flagship Fund II for Bitcoin",
+        content="Bitcoin fund announcement.",
+        published_at=datetime.now(UTC),
+        metadata={"capture_route": "tradingview_sse", "tv_provider": "prnewswire", "tv_story_id": "prnewswire:333:0"},
+    )
+    assert worker.ingest_fast_wire_article("prnewswire_global", kept_art) == "saved"
+    saved_task = repository.tasks[0]
+    # Saved immediately with the TradingView URL as identity.
+    assert saved_task["source_item_id"] == kept_tv
+
+    executor = worker._official_url_executor
+    assert executor is not None
+    executor.shutdown(wait=True)
+
+    assert attempts == ["prnewswire", "prnewswire"]
+    assert saved_task["source_item_id"] == kept_tv
+    assert saved_task["source_url"] == official_url + "/"
+    assert saved_task["metadata"]["tv_story_url"] == kept_tv
+    assert saved_task["metadata"]["official_url_resolved"] is True
+    assert ("prnewswire_global", official_url + "/") in repository.seen
     assert worker.ingest_fast_wire_article("prnewswire_global", kept_art) == "duplicate"
 
 

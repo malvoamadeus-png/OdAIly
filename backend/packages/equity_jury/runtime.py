@@ -107,11 +107,16 @@ class EquityJuryEngine:
 
         self.jurors: dict[str, _LoadedJuror] = {}
         self.weights: dict[str, float] = {}
+        # Run one request at a time with all intra-op threads. Concurrent requests on a
+        # small CPU box otherwise thrash each other and every request in a burst gets slow.
+        self._score_lock = threading.Lock()
         for cfg in self.manifest.get("jurors") or []:
             key = str(cfg["key"])
             so = ort.SessionOptions()
             so.intra_op_num_threads = max(1, int(intra_op_threads))
             so.inter_op_num_threads = 1
+            # Do not busy-spin idle intra-op threads; the box is shared with other services.
+            so.add_session_config_entry("session.intra_op.allow_spinning", "0")
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             sess = ort.InferenceSession(
                 str(self.model_dir / str(cfg["onnx_path"])),
@@ -145,7 +150,8 @@ class EquityJuryEngine:
         t0 = time.perf_counter()
         cleaned = (text or "").strip()
         eff_thr = self.default_threshold if threshold is None else float(threshold)
-        juror_probs = {key: juror.score(cleaned) for key, juror in self.jurors.items()}
+        with self._score_lock:
+            juror_probs = {key: juror.score(cleaned) for key, juror in self.jurors.items()}
         verdict = compose_jury_verdict(
             juror_probs,
             weights=self.weights,

@@ -69,6 +69,12 @@ class SQLiteNonMainstreamMediaRepository:
         if classified_target in {"crypto","ai"}:metadata.update(origin_source_group=source.source_group,classified_target=classified_target)
         if classification_metadata:metadata.update(classification_metadata)
         return self._save(task_source=task_source,source_item_id=page.source_item_id,source_url=page.detail_url,title=page.title,content=(page.excerpt or page.title or page.detail_url).strip(),published_at=page.published_at,raw_payload=raw,metadata=metadata)
+    def update_task_source_url(self,task_id:int,source_url:str,metadata_patch:dict[str,Any])->bool:
+        with connect_sqlite(self.path) as conn:
+            row=conn.execute("SELECT metadata FROM tasks WHERE id=?",(int(task_id),)).fetchone()
+            if row is None:return False
+            metadata={**json.loads(row["metadata"] or "{}"),**(metadata_patch or {})}
+            conn.execute("UPDATE tasks SET source_url=?,metadata=? WHERE id=?",(source_url,_json(metadata),int(task_id)));conn.commit();return True
     def record_source_run(self,stats:SourceRunStats,*,started_at:datetime,finished_at:datetime)->None:
         with connect_sqlite(self.path) as conn:conn.execute("UPDATE non_mainstream_media_sources SET last_polled_at=?,last_success_at=CASE WHEN ?='success' THEN ? ELSE last_success_at END,last_error=CASE WHEN ?='success' THEN NULL ELSE ? END,total_runs=total_runs+1,failed_runs=failed_runs+CASE WHEN ?='success' THEN 0 ELSE 1 END,consecutive_failures=CASE WHEN ?='success' THEN 0 ELSE consecutive_failures+1 END,proxy_enabled=COALESCE(?,proxy_enabled),proxy_recovered=CASE WHEN COALESCE(?,proxy_enabled)=1 THEN ? ELSE NULL END,last_proxy_used=COALESCE(?,last_proxy_used),last_proxy_at=CASE WHEN ? IS NOT NULL THEN ? ELSE last_proxy_at END,updated_at=CURRENT_TIMESTAMP WHERE id=?",(finished_at.isoformat(),stats.status,finished_at.isoformat(),stats.status,stats.error,stats.status,stats.status,None if stats.proxy_enabled is None else int(stats.proxy_enabled),None if stats.proxy_enabled is None else int(stats.proxy_enabled),None if stats.proxy_recovered is None else int(stats.proxy_recovered),stats.proxy_used,stats.proxy_used,finished_at.isoformat(),stats.source.id));conn.commit()
     def record_proxy_pool_status(self,status:ProxyPoolStatus)->None:

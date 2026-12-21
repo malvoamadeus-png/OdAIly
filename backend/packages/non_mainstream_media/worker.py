@@ -136,6 +136,30 @@ def _get_local_mixed_source_mode() -> str:
     return "off"
 
 
+def _get_official_url_mode() -> str:
+    """How TradingView wire stories get their official PR Newswire / Business Wire URL.
+
+    deferred (default): save immediately with the TradingView URL and resolve in the background.
+    sync: resolve before saving (blocks the fast lane for several seconds).
+    off: never resolve.
+    """
+    raw = (os.getenv("ODAILY_WIRE_OFFICIAL_URL_MODE") or "").strip().lower()
+    return raw if raw in {"deferred", "sync", "off"} else "deferred"
+
+
+def _get_official_url_retry_delays() -> tuple[float, ...]:
+    raw = (os.getenv("ODAILY_WIRE_OFFICIAL_URL_RETRY_SECONDS") or "").strip()
+    if not raw:
+        return (20.0, 45.0, 90.0, 180.0)
+    delays: list[float] = []
+    for part in raw.split(","):
+        try:
+            delays.append(max(0.0, float(part.strip())))
+        except ValueError:
+            continue
+    return tuple(sorted(delays)) or (20.0, 45.0, 90.0, 180.0)
+
+
 def _get_local_mixed_crypto_threshold() -> float:
     raw = (os.getenv("ODAILY_LOCAL_MIXED_CRYPTO_THRESHOLD") or "").strip()
     if not raw:
@@ -195,6 +219,9 @@ class NonMainstreamMediaWorker:
         self._wire_inflight_keys: set[str] = set()
         self._tv_sse_listener: TradingViewWireSSEListener | None = None
         self._tv_sse_thread: threading.Thread | None = None
+        self.official_url_retry_delays = _get_official_url_retry_delays()
+        self._official_url_executor: ThreadPoolExecutor | None = None
+        self._official_url_lock = threading.Lock()
         self._heartbeat = HeartbeatThrottle(
             component="non_mainstream_media",
             worker_id=self.worker_id,
@@ -223,6 +250,11 @@ class NonMainstreamMediaWorker:
         listener = self._tv_sse_listener
         if listener is not None:
             listener.close()
+        with self._official_url_lock:
+            executor = self._official_url_executor
+            self._official_url_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def request_config_reload(self) -> None:
         self._signal_config_changed()
@@ -329,6 +361,7 @@ class NonMainstreamMediaWorker:
                 self._wire_inflight_keys.discard(key)
 
     def ingest_fast_wire_article(self, site_key: str, article: ParsedArticle) -> str:
+        ingest_started_at = time.monotonic()
         source = self._source_by_site_key(site_key)
         if source is None or source.seeded_at is None:
             return "disabled"
@@ -362,6 +395,7 @@ class NonMainstreamMediaWorker:
                 "[odaily] tv-wire-sse "
                 f"site={source.site_key} status={status} lag_seconds={lag_seconds} "
                 f"fetch_seconds={article.metadata.get('capture_elapsed_seconds', '-')} "
+                f"process_seconds={round(time.monotonic() - ingest_started_at, 3)} "
                 f"story_id={article.metadata.get('tv_story_id', '-')} "
                 f"error={error or '-'} title={article.title[:70]}"
             )
@@ -1019,15 +1053,26 @@ class NonMainstreamMediaWorker:
             _mark_seen_item(article.canonical_url, include_fp=True)
             return "excluded", None, counts
 
+        deferred_official_provider: str | None = None
+        official_url_mode = _get_official_url_mode()
         if (
             article.metadata.get("capture_route") == "tradingview_sse"
             and urlparse(article.canonical_url).netloc.lower().endswith("tradingview.com")
+            and official_url_mode != "off"
         ):
             provider_id = str(article.metadata.get("tv_provider") or "").strip().lower()
-            try:
-                resolved_url = resolve_official_wire_url(provider_id, article.title)
-            except Exception:
-                resolved_url = None
+            resolved_url = None
+            if official_url_mode == "deferred":
+                # Official wire feeds lag PR Newswire's go-live by ~30-90s (CDN max-age), so a
+                # synchronous lookup right after the SSE event almost always misses and only adds
+                # 2-5s to the fast lane. Save now with the TradingView URL; resolve in background.
+                if provider_id in {"prnewswire", "business_wire"}:
+                    deferred_official_provider = provider_id
+            else:
+                try:
+                    resolved_url = resolve_official_wire_url(provider_id, article.title)
+                except Exception:
+                    resolved_url = None
             if resolved_url:
                 official_url = normalize_url(resolved_url)
                 original_tv_url = article.canonical_url
@@ -1064,7 +1109,89 @@ class NonMainstreamMediaWorker:
         except Exception as exc:
             return "error", f"local pipeline enqueue failed: {exc}", counts
         inserted = _mark_seen_item(article.canonical_url, include_fp=True)
+        if inserted and deferred_official_provider:
+            self._schedule_official_url_resolution(
+                source,
+                task_id=task_id,
+                tv_url=article.canonical_url,
+                title=article.title,
+                provider_id=deferred_official_provider,
+            )
         return ("saved" if inserted else "duplicate"), None, counts
+
+    def _schedule_official_url_resolution(
+        self,
+        source: NonMainstreamMediaSource,
+        *,
+        task_id: int,
+        tv_url: str,
+        title: str,
+        provider_id: str,
+    ) -> None:
+        if self._stop_event.is_set():
+            return
+        with self._official_url_lock:
+            if self._official_url_executor is None:
+                self._official_url_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wire-official-url")
+            executor = self._official_url_executor
+        try:
+            executor.submit(
+                self._resolve_official_url_later,
+                source,
+                task_id=task_id,
+                tv_url=tv_url,
+                title=title,
+                provider_id=provider_id,
+            )
+        except RuntimeError:
+            return
+
+    def _resolve_official_url_later(
+        self,
+        source: NonMainstreamMediaSource,
+        *,
+        task_id: int,
+        tv_url: str,
+        title: str,
+        provider_id: str,
+    ) -> str | None:
+        started_at = time.monotonic()
+        for delay in self.official_url_retry_delays:
+            remaining = delay - (time.monotonic() - started_at)
+            if remaining > 0 and self._stop_event.wait(remaining):
+                return None
+            try:
+                resolved = resolve_official_wire_url(provider_id, title)
+            except Exception:
+                resolved = None
+            if not resolved:
+                continue
+            official_url = normalize_url(resolved)
+            elapsed = round(time.monotonic() - started_at, 1)
+            try:
+                updater = getattr(self.repository, "update_task_source_url", None)
+                if callable(updater):
+                    updater(
+                        task_id,
+                        official_url,
+                        {
+                            "tv_story_url": tv_url,
+                            "official_url_resolved": True,
+                            "official_url_resolved_after_seconds": elapsed,
+                        },
+                    )
+                with self._wire_dedup_lock:
+                    self.repository.mark_seen(source, official_url, seeded=False)
+            except Exception as exc:
+                print(f"[odaily] tv-wire-sse official_url_update_failed task_id={task_id} error={exc}")
+                return None
+            print(
+                f"[odaily] tv-wire-sse official_url_resolved task_id={task_id} "
+                f"after_seconds={elapsed} url={official_url}"
+            )
+            return official_url
+        print(f"[odaily] tv-wire-sse official_url_unresolved task_id={task_id} title={title[:70]}")
+        return None
 
     def _save_alert_only_tasks(self, source: NonMainstreamMediaSource, pages: list[Any]) -> SourceRunStats:
         unseen = self.repository.unseen_source_item_ids(source.site_key, [page.source_item_id for page in pages])

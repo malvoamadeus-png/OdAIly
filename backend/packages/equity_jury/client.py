@@ -22,11 +22,11 @@ def get_jury_url() -> str:
 
 
 def get_jury_timeout_seconds() -> float:
-    raw = (os.getenv("ODAILY_EQUITY_JURY_TIMEOUT_SECONDS") or "1.0").strip()
+    raw = (os.getenv("ODAILY_EQUITY_JURY_TIMEOUT_SECONDS") or "8.0").strip()
     try:
-        return max(0.05, min(10.0, float(raw)))
+        return max(0.05, min(30.0, float(raw)))
     except ValueError:
-        return 1.0
+        return 8.0
 
 
 def get_jury_threshold() -> float:

@@ -9,11 +9,11 @@ Type=simple
 WorkingDirectory=/opt/OdAIly
 EnvironmentFile=-/opt/OdAIly/.env
 Environment=PYTHONUNBUFFERED=1
-Environment=OMP_NUM_THREADS=2
+Environment=OMP_NUM_THREADS=4
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
 Environment=ODAILY_EQUITY_JURY_MODEL_DIR=/data/OdAIly/local_models/equity_jury/v1
-ExecStart=/opt/OdAIly/.venv/bin/python backend/src/main.py equity-jury-server --host 127.0.0.1 --port 8789 --threads 2
+ExecStart=/opt/OdAIly/.venv/bin/python backend/src/main.py equity-jury-server --host 127.0.0.1 --port 8789 --threads 4
 Restart=always
 RestartSec=5
 TimeoutStopSec=15
