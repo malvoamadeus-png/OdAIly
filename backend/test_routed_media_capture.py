@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from html import escape
 import json
@@ -197,6 +198,62 @@ def test_routed_sources_run_while_other_source_is_blocked(monkeypatch):
     monkeypatch.setattr("packages.non_mainstream_media.worker.random.uniform", lambda *args: 0)
     worker.run_forever()
     assert finished_routed.is_set()
+
+
+def test_all_media_sources_poll_independently_without_overlapping_same_site(monkeypatch):
+    registry = fetcher.get_site_registry()
+    keys = ("ft_crypto", "bloomberg_news", "businessinsider_latest", "thelec_china")
+    registry = {key: replace(registry[key], interval_seconds=0.01) for key in keys}
+    worker = NonMainstreamMediaWorker(repository=InMemoryNonMainstreamMediaRepository(), site_registry=registry)
+    blocked = threading.Event()
+    release = threading.Event()
+    fast_twice = threading.Event()
+    counts = dict.fromkeys(keys, 0)
+    lock = threading.Lock()
+
+    def process(source):
+        with lock:
+            counts[source.site_key] += 1
+            count = counts[source.site_key]
+        if source.site_key == "ft_crypto":
+            blocked.set()
+            assert release.wait(4)
+        elif source.site_key == "bloomberg_news":
+            assert blocked.wait(4)
+            if count == 2:
+                fast_twice.set()
+                worker.stop()
+                release.set()
+        return SourceRunStats(source=source, status="success")
+
+    monkeypatch.setattr(worker, "process_source", process)
+    monkeypatch.setattr("packages.non_mainstream_media.worker.random.uniform", lambda *args: 0)
+    worker.run_forever()
+    assert fast_twice.is_set()
+    assert counts["ft_crypto"] == 1
+    assert counts["businessinsider_latest"] >= 1
+    assert counts["thelec_china"] >= 1
+
+
+def test_media_once_keeps_other_sites_running_after_source_exception(monkeypatch):
+    registry = fetcher.get_site_registry()
+    keys = ("ft_crypto", "bloomberg_news")
+    worker = NonMainstreamMediaWorker(
+        repository=InMemoryNonMainstreamMediaRepository(),
+        site_registry={key: registry[key] for key in keys},
+    )
+    started = threading.Barrier(2)
+
+    def process(source):
+        started.wait(timeout=3)
+        if source.site_key == "ft_crypto":
+            raise RuntimeError("source failure")
+        return SourceRunStats(source=source, status="success")
+
+    monkeypatch.setattr(worker, "process_source", process)
+    results = {item.source.site_key: item for item in worker.run_once()}
+    assert results["ft_crypto"].status == "fetch_failed"
+    assert results["bloomberg_news"].status == "success"
 
 
 def test_discovered_article_is_retried_even_when_next_discovery_fails(monkeypatch):
