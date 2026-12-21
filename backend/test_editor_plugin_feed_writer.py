@@ -164,3 +164,45 @@ def test_hyperliquid_completed_draft_uses_existing_plugin_alert_and_console_link
     assert row['feed_kind']=='newsflash' and row['status_label']=='挂后台'
     assert row['detail_url']=='https://console.example.test/?view=hyperliquid_news&event_key=event123'
     assert any(b['value']=='Hyperliquid监测' for b in row['badges'])
+
+
+def test_newsflash_appends_equity_jury_score_badge_at_end(tmp_path: Path) -> None:
+    store = LocalEditorPluginStore(tmp_path / "feed.sqlite")
+    writer = LocalEditorPluginFeedWriter(store)
+    occurred_at = datetime.now(UTC)
+
+    writer.upsert_newsflash(
+        task_id=501,
+        source="ai_source",
+        source_url="https://example.com/nvda",
+        title="NVDA announces expansion",
+        content="Full body.",
+        status="auto_published",
+        news_type="ai_source",
+        feature_mode_enabled=True,
+        equity_jury_heat=0.8712,
+        occurred_at=occurred_at,
+    )
+    writer.upsert_newsflash(
+        task_id=502,
+        source="blockbeats",
+        source_url="https://example.com/btc",
+        title="Regular newsflash",
+        content="Full body.",
+        status="auto_published",
+        news_type="regular",
+        feature_mode_enabled=True,
+        equity_jury_heat=None,
+        occurred_at=occurred_at,
+    )
+
+    rows = {row["feed_item_id"]: row for row in store.list_feed_items(limit=10, max_age_hours=2)}
+    equity_row = rows["newsflash:501"]
+    assert [badge["value"] for badge in equity_row["badges"]] == ["AI信源", "AI信源", "特色", "美股：87"]
+    assert equity_row["badges"][-1]["tone"] == "accent"
+    assert equity_row["badges"][-1]["label"] == "美股评审团"
+    assert equity_row["meta_json"]["equity_jury_score"] == 87
+
+    plain_row = rows["newsflash:502"]
+    assert [badge["value"] for badge in plain_row["badges"]] == ["BlockBeats", "常规", "特色"]
+    assert "equity_jury_score" not in plain_row["meta_json"]

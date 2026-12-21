@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from datetime import UTC, datetime
 from typing import Any
@@ -38,6 +39,22 @@ def _news_type_label(news_type: str | None) -> str:
         "ai_source": "AI信源",
         "mainstream_media": "Crypto信源",
     }.get(news_type or "", "常规")
+
+
+def _format_equity_jury_score(heat: Any) -> int | None:
+    if heat is None or isinstance(heat, bool):
+        return None
+    try:
+        value = float(heat)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    if value < 0.0:
+        return 0
+    if value <= 1.0:
+        return int(round(value * 100.0))
+    return int(round(min(100.0, value)))
 
 
 def _odaily_newsflash_url(source_item_id: str | None, fallback: str | None) -> str | None:
@@ -190,13 +207,16 @@ class LocalEditorPluginFeedWriter:
         publisher_category: str | None = None,
         x_account_is_ai_source: bool = False,
         feature_mode_enabled: bool = False,
+        equity_jury_heat: float | int | None = None,
         occurred_at: datetime | None = None,
     ) -> None:
         lane = "ai" if source == "ai_source" or x_account_is_ai_source else "high"
+        equity_jury_score = _format_equity_jury_score(equity_jury_heat)
         badges: list[dict[str, Any] | None] = [
             {"label": "来源", "value": _source_label(source), "tone": "neutral"},
             {"label": "领域", "value": _news_type_label(news_type), "tone": "neutral"} if news_type else None,
             {"label": "模式", "value": "特色", "tone": "accent"} if feature_mode_enabled else None,
+            {"label": "美股评审团", "value": f"美股：{equity_jury_score}", "tone": "accent"} if equity_jury_score is not None else None,
         ]
         detail_url = source_url
         if source == 'hyperliquid_news':
@@ -232,6 +252,7 @@ class LocalEditorPluginFeedWriter:
                         "news_type": news_type,
                         "x_account_is_ai_source": x_account_is_ai_source,
                         "feature_mode_enabled": feature_mode_enabled,
+                        **({"equity_jury_score": equity_jury_score} if equity_jury_score is not None else {}),
                         "source_item_id": source_item_id,
                     },
                 }

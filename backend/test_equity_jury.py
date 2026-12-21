@@ -135,3 +135,44 @@ def test_write_flow_sequence_skips_judge_but_keeps_search_for_equity_jury() -> N
     assert proc._write_flow_sequence(direct_task) == ["search", "write", "format_publish", "publish"]
     assert proc._write_flow_sequence(normal_task) == ["search", "judge_ai", "write", "format_publish", "publish"]
 
+
+def test_write_newsflash_feed_forwards_equity_jury_heat() -> None:
+    import pytest
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    pytest.importorskip("psycopg_pool")
+    from packages.x_processing.worker import XProcessingWorker
+
+    captured: list[dict[str, object]] = []
+    worker = XProcessingWorker.__new__(XProcessingWorker)
+    worker._hyperliquid_blocked = lambda _task: False
+    worker.feed_writer = SimpleNamespace(upsert_newsflash=lambda **kwargs: captured.append(kwargs))
+
+    task = SimpleNamespace(
+        id=999,
+        source="ai_source",
+        source_item_id="https://example.com/pr",
+        source_url="https://example.com/pr",
+        title="Raw title",
+        content="Raw body",
+        metadata={"equity_jury": {"heat": 0.8712}},
+    )
+    pipeline = SimpleNamespace(
+        final_title="Final title",
+        final_content="Final body",
+        news_type="ai_source",
+        publisher_category=None,
+        writer_feature_mode_enabled=True,
+    )
+    worker._write_newsflash_feed(
+        task=task,
+        pipeline=pipeline,
+        status="auto_published",
+        publisher_decision="auto_publish",
+        publisher_reason_code="equity_jury_direct_publish",
+        decided_at=datetime.now(UTC),
+    )
+    assert len(captured) == 1
+    assert captured[0]["equity_jury_heat"] == 0.8712
+

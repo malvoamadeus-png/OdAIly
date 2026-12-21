@@ -2011,6 +2011,7 @@ class XProcessingWorker:
         if self._hyperliquid_blocked(task):
             return
         try:
+            jury_meta = task.metadata.get("equity_jury") if isinstance(task.metadata.get("equity_jury"), dict) else {}
             self.feed_writer.upsert_newsflash(
                 task_id=task.id,
                 source=task.source,
@@ -2025,6 +2026,7 @@ class XProcessingWorker:
                 publisher_category=pipeline.publisher_category,
                 x_account_is_ai_source=bool(task.metadata.get("x_account_is_ai_source")),
                 feature_mode_enabled=bool(pipeline.writer_feature_mode_enabled),
+                equity_jury_heat=jury_meta.get("heat"),
                 occurred_at=decided_at,
             )
         except Exception as exc:

@@ -417,6 +417,21 @@ BEGIN
                         WHEN COALESCE(p.writer_feature_mode_enabled, false) THEN
                             jsonb_build_object('label', '模式', 'value', '特色', 'tone', 'accent')
                         ELSE NULL
+                    END,
+                    CASE
+                        WHEN (t.metadata -> 'equity_jury' ->> 'heat') ~ '^[0-9]+([.][0-9]+)?$' THEN
+                            jsonb_build_object(
+                                'label', '美股评审团',
+                                'value', '美股：' || LEAST(100, GREATEST(0, round(
+                                    CASE
+                                        WHEN (t.metadata -> 'equity_jury' ->> 'heat')::numeric <= 1
+                                            THEN (t.metadata -> 'equity_jury' ->> 'heat')::numeric * 100
+                                        ELSE (t.metadata -> 'equity_jury' ->> 'heat')::numeric
+                                    END
+                                )::integer))::text,
+                                'tone', 'accent'
+                            )
+                        ELSE NULL
                     END
                 ) AS badges,
                 CASE WHEN t.status = 'ready_review' THEN '挂后台' ELSE '已直发' END AS status_label,
@@ -434,7 +449,8 @@ BEGIN
                     'publisher_category', p.publisher_category,
                     'news_type', p.news_type,
                     'x_account_is_ai_source', COALESCE(xa.is_ai_source, false),
-                    'feature_mode_enabled', COALESCE(p.writer_feature_mode_enabled, false)
+                    'feature_mode_enabled', COALESCE(p.writer_feature_mode_enabled, false),
+                    'equity_jury_heat', t.metadata -> 'equity_jury' -> 'heat'
                 ) AS meta_json
             FROM x_task_pipeline p
             JOIN tasks t
