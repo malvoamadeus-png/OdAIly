@@ -595,10 +595,13 @@ def test_tv_sse_defers_official_url_resolution_off_the_fast_lane(monkeypatch):
 
 
 def test_mixed_source_strict_two_branch_routing(monkeypatch):
+    from packages.non_mainstream_media.models import MixedClassificationResult
+
     monkeypatch.setenv("ODAILY_EQUITY_JURY_MODE", "active")
     monkeypatch.setenv("ODAILY_LOCAL_CLASSIFIER_URL", "http://127.0.0.1:8788")
     monkeypatch.delenv("ODAILY_LOCAL_MIXED_SOURCE_MODE", raising=False)
     monkeypatch.delenv("ODAILY_LOCAL_MIXED_CRYPTO_THRESHOLD", raising=False)
+    monkeypatch.delenv("ODAILY_LOCAL_MIXED_VERIFY_CRYPTO_LLM", raising=False)
     site = fetcher.get_site_registry()["business_wire"]
     repository = InMemoryNonMainstreamMediaRepository()
     repository.sync_sources([site])
@@ -606,17 +609,32 @@ def test_mixed_source_strict_two_branch_routing(monkeypatch):
     repository.mark_source_seeded(src, [])
 
     llm_calls: list[str] = []
+    local_calls: list[str] = []
     jury_calls: list[str] = []
 
-    class LegacyClassifier:
+    llm_targets = {
+        "Metalpha Flagship Fund II Bitcoin": "crypto",
+        "AMTD Digital subsidiary TGE appoints L'Officiel editor": "discard",
+        "NVIDIA Crypto AI Chip Partnership": "ai",
+        "LLM Verification Outage Probe": "error",
+    }
+
+    class VerifyClassifier:
         model = "odaily-deepseek-fast"
 
         def classify_fulltext(self, **kwargs):
-            llm_calls.append(str(kwargs["title"]))
-            raise AssertionError("Legacy 3-class classifier must not be called in strict 2-branch active mode")
+            title = str(kwargs["title"])
+            llm_calls.append(title)
+            target = llm_targets[title]
+            if target == "error":
+                raise RuntimeError("llm timeout")
+            return MixedClassificationResult(target=target, reason=f"verified:{target}")
 
     probs_by_title = {
         "Metalpha Flagship Fund II Bitcoin": 0.988,
+        "AMTD Digital subsidiary TGE appoints L'Officiel editor": 0.978,
+        "NVIDIA Crypto AI Chip Partnership": 0.650,
+        "LLM Verification Outage Probe": 0.720,
         "Tejas Networks delivers optical transport": 0.163,
         "NVIDIA Announces Next-Gen Rubin GPU": 0.120,
         "NVIDIA Updates Campus Cafeteria Menu": 0.080,
@@ -625,7 +643,9 @@ def test_mixed_source_strict_two_branch_routing(monkeypatch):
 
     def fake_predict(task_name: str, record: dict[str, object]):
         assert task_name == "alert_domain"
-        p = probs_by_title[str(record["title"])]
+        title = str(record["title"])
+        local_calls.append(title)
+        p = probs_by_title[title]
         if p is None:
             return None
         return {
@@ -637,7 +657,7 @@ def test_mixed_source_strict_two_branch_routing(monkeypatch):
 
     def fake_jury(*, title: str, content: str, threshold: float):
         jury_calls.append(title)
-        if "Rubin GPU" in title:
+        if "Rubin GPU" in title or "AI Chip" in title:
             return {
                 "model_version": "equity-jury-v1",
                 "heat": 0.84,
@@ -664,43 +684,114 @@ def test_mixed_source_strict_two_branch_routing(monkeypatch):
     worker = NonMainstreamMediaWorker(
         repository=repository,
         site_registry={site.site_key: site},
-        mixed_classifier=LegacyClassifier(),
+        mixed_classifier=VerifyClassifier(),
         enable_tv_sse=False,
     )
     worker.load_snapshot()
     now = datetime.now(UTC)
 
-    def make_article(slug: str, title: str) -> ParsedArticle:
+    def make_article(slug: str, title: str, content: str = "Body text.") -> ParsedArticle:
         url = f"https://markets.financialcontent.com/stocks/article/bizwire-2026-12-21-{slug}/"
-        return ParsedArticle(source_item_id=url, canonical_url=url, title=title, content="Body text.", published_at=now)
+        return ParsedArticle(source_item_id=url, canonical_url=url, title=title, content=content, published_at=now)
 
-    # 1) Crypto (>= 0.55) -> normal Crypto pipeline (non_mainstream_media), no LLM, no jury
+    # 0) Law-firm spam blocked BEFORE local classifier, LLM, and equity jury
+    spam_art = make_article(
+        "spam",
+        "FRHC Stock Drop Investor Notice by BFA Law",
+        "Leading securities law firm Bleichmar Fonti & Auld LLP announces an investigation into Freedom Holding Corp.",
+    )
+    assert worker.ingest_fast_wire_article("business_wire", spam_art) == "discard"
+    assert ("business_wire", spam_art.canonical_url) in repository.seen
+    # 1) Local Crypto (>= 0.55) + LLM confirms crypto -> normal Crypto pipeline (non_mainstream_media)
     assert worker.ingest_fast_wire_article("business_wire", make_article("meta", "Metalpha Flagship Fund II Bitcoin")) == "saved"
-    # 2) Non-Crypto (< 0.55) & unmatched 146 equities -> directly discarded, no LLM, no jury
+    # 2) Local Crypto (>= 0.55) false positive (TGE) + LLM rejects + unmatched 146 -> discarded
+    assert worker.ingest_fast_wire_article("business_wire", make_article("tge", "AMTD Digital subsidiary TGE appoints L'Officiel editor")) == "discard"
+    # 3) Local Crypto (>= 0.55) false positive mentioning 146 equity (NVDA) + LLM rejects -> routed to equity jury
+    assert worker.ingest_fast_wire_article("business_wire", make_article("nvda-fp", "NVIDIA Crypto AI Chip Partnership")) == "saved"
+    # 4) Local Crypto (>= 0.55) + LLM verification error -> error (not marked seen)
+    llm_err_art = make_article("llm-err", "LLM Verification Outage Probe")
+    assert worker.ingest_fast_wire_article("business_wire", llm_err_art) == "error"
+    assert ("business_wire", llm_err_art.canonical_url) not in repository.seen
+    # 5) Non-Crypto (< 0.55) & unmatched 146 equities -> directly discarded, no LLM, no jury
     assert worker.ingest_fast_wire_article("business_wire", make_article("tejas", "Tejas Networks delivers optical transport")) == "discard"
-    # 3) Non-Crypto (< 0.55) & matched 146 equities & HEAT >= 0.75 -> direct publish (ai_source + equity_jury_direct_publish)
+    # 6) Non-Crypto (< 0.55) & matched 146 equities & HEAT >= 0.75 -> direct publish (no LLM)
     assert worker.ingest_fast_wire_article("business_wire", make_article("nvda1", "NVIDIA Announces Next-Gen Rubin GPU")) == "saved"
-    # 4) Non-Crypto (< 0.55) & matched 146 equities & HEAT < 0.75 -> directly discarded
+    # 7) Non-Crypto (< 0.55) & matched 146 equities & HEAT < 0.75 -> directly discarded (no LLM)
     assert worker.ingest_fast_wire_article("business_wire", make_article("nvda2", "NVIDIA Updates Campus Cafeteria Menu")) == "discard"
-    # 5) Local alert_domain unavailable in local mode -> error (not marked seen)
+    # 8) Local alert_domain unavailable in local mode -> error (not marked seen)
     outage_art = make_article("outage", "Local Service Outage Probe")
     assert worker.ingest_fast_wire_article("business_wire", outage_art) == "error"
     assert ("business_wire", outage_art.canonical_url) not in repository.seen
 
-    assert llm_calls == []
+    assert "FRHC Stock Drop Investor Notice by BFA Law" not in local_calls
+    assert llm_calls == [
+        "Metalpha Flagship Fund II Bitcoin",
+        "AMTD Digital subsidiary TGE appoints L'Officiel editor",
+        "NVIDIA Crypto AI Chip Partnership",
+        "LLM Verification Outage Probe",
+    ]
     assert jury_calls == [
+        "NVIDIA Crypto AI Chip Partnership",
         "NVIDIA Announces Next-Gen Rubin GPU",
         "NVIDIA Updates Campus Cafeteria Menu",
     ]
-    assert len(repository.tasks) == 2
+    assert len(repository.tasks) == 3
     assert repository.tasks[0]["source"] == "non_mainstream_media"
-    assert repository.tasks[0]["metadata"]["classification_model"] == "local-kd:v1-test:alert_domain"
+    assert repository.tasks[0]["metadata"]["classification_model"] == "odaily-deepseek-fast"
+    assert repository.tasks[0]["metadata"]["classification_input_mode"] == "local_kd_local_llm_verified"
+    assert repository.tasks[0]["metadata"]["mixed_crypto_llm_verify"]["target"] == "crypto"
     assert repository.tasks[0]["metadata"].get("equity_jury_direct_publish") is None
 
     assert repository.tasks[1]["source"] == "ai_source"
     assert repository.tasks[1]["metadata"]["equity_jury_direct_publish"] is True
-    assert repository.tasks[1]["metadata"]["classification_model"] == "equity-jury-v1"
     assert repository.tasks[1]["metadata"]["equity_jury"]["matched_tickers"] == ["NVDA"]
+    assert repository.tasks[1]["metadata"]["mixed_crypto_llm_verify"]["target"] == "ai"
+
+    assert repository.tasks[2]["source"] == "ai_source"
+    assert repository.tasks[2]["metadata"]["equity_jury_direct_publish"] is True
+    assert repository.tasks[2]["metadata"]["classification_model"] == "equity-jury-v1"
+    assert repository.tasks[2]["metadata"]["equity_jury"]["matched_tickers"] == ["NVDA"]
+    assert "mixed_crypto_llm_verify" not in repository.tasks[2]["metadata"]
+
+
+def test_mixed_source_verify_crypto_llm_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("ODAILY_EQUITY_JURY_MODE", "active")
+    monkeypatch.setenv("ODAILY_LOCAL_CLASSIFIER_URL", "http://127.0.0.1:8788")
+    monkeypatch.setenv("ODAILY_LOCAL_MIXED_VERIFY_CRYPTO_LLM", "false")
+    site = fetcher.get_site_registry()["business_wire"]
+    repository = InMemoryNonMainstreamMediaRepository()
+    repository.sync_sources([site])
+    src = repository.list_sources()[0]
+    repository.mark_source_seeded(src, [])
+
+    class NeverCalledClassifier:
+        model = "odaily-deepseek-fast"
+
+        def classify_fulltext(self, **kwargs):
+            raise AssertionError("LLM verification must not run when disabled")
+
+    monkeypatch.setattr(
+        "packages.non_mainstream_media.worker.predict_local_classifier",
+        lambda task_name, record: {
+            "task": task_name,
+            "model_version": "v1-test",
+            "latency_ms": 5.0,
+            "probs": {"crypto": 0.90, "non_crypto": 0.10, "market_analysis": 0.0},
+        },
+    )
+    worker = NonMainstreamMediaWorker(
+        repository=repository,
+        site_registry={site.site_key: site},
+        mixed_classifier=NeverCalledClassifier(),
+        enable_tv_sse=False,
+    )
+    worker.load_snapshot()
+    url = "https://markets.financialcontent.com/stocks/article/bizwire-2026-12-21-no-verify/"
+    art = ParsedArticle(source_item_id=url, canonical_url=url, title="Crypto test", content="Body.", published_at=datetime.now(UTC))
+    assert worker.ingest_fast_wire_article("business_wire", art) == "saved"
+    assert repository.tasks[0]["source"] == "non_mainstream_media"
+    assert repository.tasks[0]["metadata"]["classification_model"] == "local-kd:v1-test:alert_domain"
+    assert repository.tasks[0]["metadata"]["classification_input_mode"] == "local_kd_local"
 
 
 def test_mixed_source_writer_routes_to_deepseek_fast_no_thinking():

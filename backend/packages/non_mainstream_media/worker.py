@@ -136,6 +136,10 @@ def _get_local_mixed_source_mode() -> str:
     return "off"
 
 
+def _get_local_mixed_verify_crypto_llm() -> bool:
+    return _env_flag_enabled("ODAILY_LOCAL_MIXED_VERIFY_CRYPTO_LLM", True)
+
+
 def _get_official_url_mode() -> str:
     """How TradingView wire stories get their official PR Newswire / Business Wire URL.
 
@@ -886,14 +890,28 @@ class NonMainstreamMediaWorker:
             body_head = body_head[:700]
             if jury_mode == "active":
                 # Strict 2-branch routing for all mixed_source write_flow sites:
-                #   1) Crypto (local alert_domain) -> normal Crypto write_flow
-                #   2) Other -> law-firm spam / 146-equity match -> unmatched directly discarded;
-                #      matched -> 3-model equity jury -> passed direct publish, else discarded.
+                #   0) Law-firm class-action spam filter runs first (zero-cost regex, protects Crypto too).
+                #   1) Crypto (local alert_domain) -> optional LLM verification of local positives only
+                #      (keeps the < 0.55 US-equity fast lane free of LLM latency) -> normal Crypto write_flow.
+                #   2) Other (local non-Crypto or LLM-rejected local positive) -> 146-equity match ->
+                #      unmatched directly discarded; matched -> 3-model equity jury -> passed direct publish, else discarded.
+                with self._equity_matcher_lock:
+                    if self._equity_matcher is None:
+                        self._equity_matcher = EquityAliasMatcher.from_file()
+                    equity_matcher = self._equity_matcher
+                match_res = equity_matcher.match(article.title, body_head)
+                if match_res.is_spam:
+                    counts["equity_jury_spam_discard"] = counts.get("equity_jury_spam_discard", 0) + 1
+                    counts["classified_discard"] = counts.get("classified_discard", 0) + 1
+                    inserted = _mark_seen_item(article.canonical_url, include_fp=True)
+                    return ("discard" if inserted else "duplicate"), None, counts
+
                 local_mode = _get_local_mixed_source_mode()
                 local_meta: dict[str, Any] | None = None
                 is_crypto = False
                 crypto_reason = ""
                 crypto_model_name = ""
+                crypto_input_mode = "fulltext"
                 if local_mode != "off":
                     local_crypto = self._classify_mixed_crypto_local(
                         source,
@@ -924,8 +942,42 @@ class NonMainstreamMediaWorker:
                             return "error", "local alert_domain classifier unavailable", counts
                     else:
                         is_crypto, crypto_reason, crypto_model_name, local_meta = local_crypto
+                        crypto_input_mode = f"local_kd_{local_meta['mode']}"
                         counts["local_mixed_classified"] = counts.get("local_mixed_classified", 0) + 1
                         article.metadata["local_mixed_classifier"] = local_meta
+                        if is_crypto and _get_local_mixed_verify_crypto_llm():
+                            if self.mixed_classifier is None:
+                                return "error", (self._mixed_classifier_init_error or "mixed source classifier unavailable"), counts
+                            try:
+                                verification = self.mixed_classifier.classify_fulltext(
+                                    site_display_name=source.display_name,
+                                    title=article.title,
+                                    content=article.content,
+                                    metadata={
+                                        **article.metadata,
+                                        "categories": article.categories,
+                                        "tags": article.tags,
+                                        "author_names": article.author_names,
+                                    },
+                                )
+                            except Exception as exc:
+                                return "error", f"mixed crypto verification failed: {exc}", counts
+                            counts["local_mixed_crypto_llm_verified"] = counts.get("local_mixed_crypto_llm_verified", 0) + 1
+                            article.metadata["mixed_crypto_llm_verify"] = {
+                                "model": self.mixed_classifier.model,
+                                "target": verification.target,
+                                "reason": verification.reason,
+                            }
+                            if verification.target == "crypto":
+                                crypto_model_name = self.mixed_classifier.model
+                                crypto_input_mode = f"local_kd_{local_meta['mode']}_llm_verified"
+                                crypto_reason = (
+                                    f"local_kd crypto verified by {self.mixed_classifier.model}: "
+                                    f"{verification.reason or ''}"
+                                ).strip()
+                            else:
+                                is_crypto = False
+                                counts["local_mixed_crypto_llm_rejected"] = counts.get("local_mixed_crypto_llm_rejected", 0) + 1
                 else:
                     if self.mixed_classifier is None:
                         return "error", (self._mixed_classifier_init_error or "mixed source classifier unavailable"), counts
@@ -951,22 +1003,10 @@ class NonMainstreamMediaWorker:
                     counts["classified_crypto"] = counts.get("classified_crypto", 0) + 1
                     classified_target = "crypto"
                     article.metadata["classification_model"] = crypto_model_name
-                    article.metadata["classification_input_mode"] = (
-                        f"local_kd_{local_meta['mode']}" if local_meta is not None else "fulltext"
-                    )
+                    article.metadata["classification_input_mode"] = crypto_input_mode
                     if crypto_reason:
                         article.metadata["classification_reason"] = crypto_reason
                 else:
-                    with self._equity_matcher_lock:
-                        if self._equity_matcher is None:
-                            self._equity_matcher = EquityAliasMatcher.from_file()
-                        equity_matcher = self._equity_matcher
-                    match_res = equity_matcher.match(article.title, body_head)
-                    if match_res.is_spam:
-                        counts["equity_jury_spam_discard"] = counts.get("equity_jury_spam_discard", 0) + 1
-                        counts["classified_discard"] = counts.get("classified_discard", 0) + 1
-                        inserted = _mark_seen_item(article.canonical_url, include_fp=True)
-                        return ("discard" if inserted else "duplicate"), None, counts
                     if not match_res.matched:
                         counts["equity_jury_unmatched_discard"] = counts.get("equity_jury_unmatched_discard", 0) + 1
                         counts["classified_discard"] = counts.get("classified_discard", 0) + 1

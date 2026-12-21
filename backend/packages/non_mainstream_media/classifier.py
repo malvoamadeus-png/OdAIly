@@ -105,7 +105,7 @@ def build_mixed_source_prompt(
     extra_block = "\n".join(metadata_lines) if metadata_lines else "无"
     return (
         "你是 Odaily 混合信源分流器。请把一条综合站点内容分成三类之一："
-        "\n1. crypto：与加密货币、区块链、稳定币、交易所、Web3、链上资金、代币、矿业、ETF、加密监管等直接相关"
+        "\n1. crypto：与加密货币、区块链、稳定币、交易所、Web3、链上资金、代币、加密矿业、ETF、加密监管等直接相关"
         "\n2. ai：与 AI、半导体、芯片、算力、模型、数据中心、机器人、先进制造、关键供应链、AI 资本开支等直接相关"
         "\n3. discard：其它泛商业、政治、生活、娱乐、普通科技、宏观但和上面两类没有直接关系的内容"
         "\n\n规则："
@@ -113,6 +113,7 @@ def build_mixed_source_prompt(
         "\n- 只要主体事实明显属于 AI / 半导体产业，就输出 ai。"
         "\n- 如果只是普通科技、消费产品、泛金融、政治、娱乐或生活新闻，输出 discard。"
         "\n- 不要因为文中提到 AI 或 crypto 一个词就误判，必须是主要新闻主题。"
+        "\n- 避免将非加密领域的同名缩写或传统矿业/传统融资误判为 crypto。"
         "\n- 返回严格 JSON。"
         f"\n\n内容类型：{source_kind}"
         f"\n站点：{site_display_name}"
