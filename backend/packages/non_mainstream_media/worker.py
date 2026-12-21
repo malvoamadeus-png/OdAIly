@@ -42,10 +42,12 @@ from .models import (
     DiscoveredPage,
     NonMainstreamMediaSettings,
     NonMainstreamMediaSource,
+    ParsedArticle,
     SOURCE_GROUP_MIXED_SOURCE,
     SiteDefinition,
     SourceRunStats,
 )
+from .tradingview_wire_sse import TradingViewWireSSEListener
 from .repository import (
     NonMainstreamMediaRepository,
     alert_only_task_source,
@@ -54,6 +56,70 @@ from .repository import (
     write_flow_task_source,
     write_flow_task_source_for_target,
 )
+
+
+WIRE_SITE_KEYS = frozenset({
+    "business_wire",
+    "globenewswire",
+    "prnewswire_apac",
+    "prnewswire_global",
+})
+_URL_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_WIRE_TITLE_NORM_RE = re.compile(r"[\W_]+")
+
+
+def wire_dedup_family(site_key: str) -> str:
+    if site_key in {"prnewswire_apac", "prnewswire_global"}:
+        return "prnewswire"
+    return site_key
+
+
+def wire_dedup_db_site_key(site_key: str, known_site_keys: set[str] | None = None) -> str:
+    if site_key in {"prnewswire_apac", "prnewswire_global"}:
+        if known_site_keys is None or "prnewswire_apac" in known_site_keys:
+            return "prnewswire_apac"
+    return site_key
+
+
+def wire_title_fingerprint(
+    site_key: str,
+    title: str | None,
+    *,
+    published_at: datetime | None = None,
+    detail_url: str | None = None,
+) -> str | None:
+    norm = _WIRE_TITLE_NORM_RE.sub("", (title or "").casefold())[:96]
+    if len(norm) < 8:
+        return None
+    if published_at is not None:
+        date_str = published_at.strftime("%Y-%m-%d")
+    else:
+        match = _URL_DATE_RE.search(detail_url or "")
+        date_str = match.group(1) if match else utc_now().strftime("%Y-%m-%d")
+    return f"wire_title:{wire_dedup_family(site_key)}:{date_str}:{norm}"
+
+
+def next_wire_poll_delay_seconds(interval_seconds: float, *, now_epoch: float | None = None) -> float:
+    if interval_seconds < 3:
+        return max(0.01, float(interval_seconds))
+    pulses = (3, 8, 15, 25, 35, 45, 55) if interval_seconds <= 10 else (4, 12, 24, 36, 48)
+    sec_in_min = (time.time() if now_epoch is None else now_epoch) % 60.0
+    delay: float | None = None
+    for pulse in pulses:
+        candidate = pulse - sec_in_min
+        if candidate >= 3.0:
+            delay = candidate
+            break
+    if delay is None:
+        delay = pulses[0] + 60.0 - sec_in_min
+    return min(delay, float(interval_seconds))
+
+
+def _env_flag_enabled(name: str, default: bool = True) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 @dataclass(slots=True)
@@ -76,6 +142,7 @@ class NonMainstreamMediaWorker:
         mixed_classifier: MixedSourceClassifier | None = None,
         exclusion_matcher: SourceExclusionMatcher | None = None,
         proxy_pool: ProxyPool | None = None,
+        enable_tv_sse: bool | None = None,
     ) -> None:
         self.repository = repository
         self.site_registry = site_registry or get_site_registry()
@@ -87,8 +154,10 @@ class NonMainstreamMediaWorker:
         self.mixed_classifier = mixed_classifier
         self.exclusion_matcher = exclusion_matcher
         self.proxy_pool = proxy_pool if proxy_pool is not None else get_default_proxy_pool()
+        self.enable_tv_sse = _env_flag_enabled("ODAILY_WIRE_TV_SSE_ENABLED", True) if enable_tv_sse is None else bool(enable_tv_sse)
         self.processing_freshness_window_seconds = DEFAULT_PROCESSING_FRESHNESS_WINDOW_SECONDS
         self._equity_matcher: EquityAliasMatcher | None = None
+        self._equity_matcher_lock = threading.Lock()
         self._equity_crypto_re = re.compile(
             r"\b(bitcoin|btc|ethereum|eth|crypto|cryptocurrency|cryptocurrencies|stablecoin|stablecoins|"
             r"usdt|usdc|tether|blockchain|web3|defi|nft|dao|airdrop|token\s+unlock|tge|solana|sol|"
@@ -104,6 +173,10 @@ class NonMainstreamMediaWorker:
         self._pending_pages: dict[str, dict[str, tuple[DiscoveredPage, float]]] = {}
         self._snapshot = WorkerSnapshot(NonMainstreamMediaSettings(), [])
         self._last_snapshot_loaded_monotonic: float | None = None
+        self._wire_dedup_lock = threading.Lock()
+        self._wire_inflight_keys: set[str] = set()
+        self._tv_sse_listener: TradingViewWireSSEListener | None = None
+        self._tv_sse_thread: threading.Thread | None = None
         self._heartbeat = HeartbeatThrottle(
             component="non_mainstream_media",
             worker_id=self.worker_id,
@@ -129,6 +202,9 @@ class NonMainstreamMediaWorker:
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        listener = self._tv_sse_listener
+        if listener is not None:
+            listener.close()
 
     def request_config_reload(self) -> None:
         self._signal_config_changed()
@@ -168,13 +244,112 @@ class NonMainstreamMediaWorker:
         print(
             "[odaily] non-mainstream media worker started. "
             f"sources={len(snapshot.sources)} interval={snapshot.settings.global_interval_seconds}s "
-            f"config_reload_interval={int(self.config_reload_interval_seconds)}s"
+            f"config_reload_interval={int(self.config_reload_interval_seconds)}s "
+            f"tv_sse={self.enable_tv_sse}"
         )
+        if self.enable_tv_sse and (WIRE_SITE_KEYS & set(self.site_registry)):
+            self._tv_sse_listener = TradingViewWireSSEListener(
+                on_article=self._on_tv_sse_article,
+                stop_event=self._stop_event,
+                prn_target_site_key_getter=self._resolve_prn_fast_site_key,
+            )
+            self._tv_sse_thread = threading.Thread(
+                target=self._tv_sse_listener.run_forever,
+                name="tv-wire-sse",
+                daemon=True,
+            )
+            self._tv_sse_thread.start()
         try:
             with ThreadPoolExecutor(max_workers=max(1, len(self.site_registry), len(snapshot.sources)), thread_name_prefix="media-source") as pool:
                 self._run_scheduled(snapshot, pool)
         finally:
             self.stop()
+
+    def _resolve_prn_fast_site_key(self) -> str:
+        enabled_keys = {source.site_key for source in self._snapshot.sources}
+        if "prnewswire_global" in enabled_keys:
+            return "prnewswire_global"
+        return "prnewswire_apac"
+
+    def _on_tv_sse_article(self, site_key: str, article: ParsedArticle) -> None:
+        self.ingest_fast_wire_article(site_key, article)
+
+    def _source_by_site_key(self, site_key: str) -> NonMainstreamMediaSource | None:
+        sources = {source.site_key: source for source in self._snapshot.sources}
+        if site_key in sources:
+            return sources[site_key]
+        if site_key == "prnewswire_global" and "prnewswire_apac" in sources:
+            return sources["prnewswire_apac"]
+        return None
+
+    def _wire_dedup_source(self, source: NonMainstreamMediaSource) -> NonMainstreamMediaSource:
+        sources = {item.site_key: item for item in self._snapshot.sources}
+        known = set(sources) | set(self.site_registry)
+        dedup_key = wire_dedup_db_site_key(source.site_key, known)
+        if dedup_key == source.site_key:
+            return source
+        if dedup_key in sources:
+            return sources[dedup_key]
+        return replace(source, site_key=dedup_key)
+
+    def _claim_wire_keys(self, keys: list[str]) -> bool:
+        unique_keys = [key for key in dict.fromkeys(keys) if key]
+        if not unique_keys:
+            return True
+        with self._wire_dedup_lock:
+            if any(key in self._wire_inflight_keys for key in unique_keys):
+                return False
+            self._wire_inflight_keys.update(unique_keys)
+            return True
+
+    def _release_wire_keys(self, keys: list[str]) -> None:
+        unique_keys = [key for key in dict.fromkeys(keys) if key]
+        if not unique_keys:
+            return
+        with self._wire_dedup_lock:
+            for key in unique_keys:
+                self._wire_inflight_keys.discard(key)
+
+    def ingest_fast_wire_article(self, site_key: str, article: ParsedArticle) -> str:
+        source = self._source_by_site_key(site_key)
+        if source is None or source.seeded_at is None:
+            return "disabled"
+        if not evaluate_source_freshness(article.published_at, window_seconds=self.processing_freshness_window_seconds).is_fresh:
+            return "stale"
+        dedup_source = self._wire_dedup_source(source)
+        fp = wire_title_fingerprint(
+            source.site_key,
+            article.title,
+            published_at=article.published_at,
+            detail_url=article.canonical_url,
+        )
+        claim_keys = [f"url:{source.site_key}:{article.canonical_url}"]
+        if fp:
+            claim_keys.append(f"fp:{dedup_source.site_key}:{fp}")
+        if not self._claim_wire_keys(claim_keys):
+            return "duplicate"
+        try:
+            with self._wire_dedup_lock:
+                if article.canonical_url not in self.repository.unseen_source_item_ids(source.site_key, [article.canonical_url]):
+                    return "duplicate"
+                if fp and fp not in self.repository.unseen_source_item_ids(dedup_source.site_key, [fp]):
+                    return "duplicate"
+            status, error, _counts = self._process_write_flow_article(source, article)
+            lag_seconds = (
+                round((utc_now() - article.published_at).total_seconds(), 1)
+                if article.published_at is not None
+                else None
+            )
+            print(
+                "[odaily] tv-wire-sse "
+                f"site={source.site_key} status={status} lag_seconds={lag_seconds} "
+                f"fetch_seconds={article.metadata.get('capture_elapsed_seconds', '-')} "
+                f"story_id={article.metadata.get('tv_story_id', '-')} "
+                f"error={error or '-'} title={article.title[:70]}"
+            )
+            return status
+        finally:
+            self._release_wire_keys(claim_keys)
 
     def _run_scheduled(self, snapshot: WorkerSnapshot, pool: ThreadPoolExecutor) -> None:
         active: dict[Future[SourceRunStats], NonMainstreamMediaSource] = {}
@@ -198,7 +373,12 @@ class NonMainstreamMediaWorker:
                 key = item.source.site_key
                 if key in enabled:
                     latest[key] = item
-                    self._next_due[key] = time.monotonic() + source_interval_seconds(enabled[key], snapshot.settings) + random.uniform(0, snapshot.settings.jitter_seconds)
+                    interval = source_interval_seconds(enabled[key], snapshot.settings)
+                    if key in WIRE_SITE_KEYS:
+                        delay = next_wire_poll_delay_seconds(interval)
+                    else:
+                        delay = interval + random.uniform(0, snapshot.settings.jitter_seconds)
+                    self._next_due[key] = time.monotonic() + delay
                     if item.seeded_count:
                         snapshot.sources = [replace(source, seeded_at=utc_now()) if source.site_key == key and source.seeded_at is None else source for source in snapshot.sources]
                 print(
@@ -382,28 +562,43 @@ class NonMainstreamMediaWorker:
             "classified_ai": 0,
             "classified_discard": 0,
         }
-        for page in pages:
-            self._record_processing_heartbeat(source=source, processed_items=new_count + len(detail_errors))
-            if page.source_item_id not in unseen:
-                continue
-            if source.site_key in ROUTED_MEDIA_SITES and page.published_at is not None and not evaluate_source_freshness(page.published_at, window_seconds=self.processing_freshness_window_seconds).is_fresh:
-                continue
-            if self._is_excluded(source, title_texts=[page.title], body_texts=[page.excerpt]):
-                self.repository.mark_seen(source, page.source_item_id, seeded=False)
-                continue
-            try:
-                if lookup:
-                    if source.site_key == "fortune_crypto" and public_text.old_fortune_url(page.detail_url):
+        if source.site_key in WIRE_SITE_KEYS:
+            dedup_source = self._wire_dedup_source(source)
+            candidate_pages: list[DiscoveredPage] = []
+            page_fps: dict[str, str | None] = {}
+            for page in pages:
+                if page.source_item_id not in unseen:
+                    continue
+                if page.published_at is not None and not evaluate_source_freshness(page.published_at, window_seconds=self.processing_freshness_window_seconds).is_fresh:
+                    continue
+                if self._is_excluded(source, title_texts=[page.title], body_texts=[page.excerpt]):
+                    with self._wire_dedup_lock:
                         self.repository.mark_seen(source, page.source_item_id, seeded=False)
-                        continue
-                    article = lookup.lookup(source.site_key, page)
-                    if article is None:
-                        fallback_pages.append(page)
-                        continue
-                    if not evaluate_source_freshness(article.published_at, window_seconds=self.processing_freshness_window_seconds).is_fresh:
+                    continue
+                page_fps[page.source_item_id] = wire_title_fingerprint(
+                    source.site_key,
+                    page.title,
+                    published_at=page.published_at,
+                    detail_url=page.detail_url,
+                )
+                candidate_pages.append(page)
+            fps = [fp for fp in page_fps.values() if fp]
+            unseen_fps = (
+                self.repository.unseen_source_item_ids(dedup_source.site_key, fps)
+                if fps
+                else set()
+            )
+            pages_to_process: list[DiscoveredPage] = []
+            for page in candidate_pages:
+                fp = page_fps[page.source_item_id]
+                if fp and fp not in unseen_fps:
+                    with self._wire_dedup_lock:
                         self.repository.mark_seen(source, page.source_item_id, seeded=False)
-                        continue
-                else:
+                    continue
+                pages_to_process.append(page)
+
+            def _run_wire_page(page: DiscoveredPage) -> tuple[str, str, str | None, dict[str, int]]:
+                try:
                     article = fetch_article(
                         site,
                         page,
@@ -411,120 +606,96 @@ class NonMainstreamMediaWorker:
                         max_attempts=self.max_attempts,
                         backoff_seconds=self.backoff_seconds,
                     )
-            except Exception as exc:
-                detail_errors[page.detail_url] = str(exc)
-                continue
-            if self._is_excluded(source, title_texts=[article.title], body_texts=[article.excerpt, article.content]):
-                self.repository.mark_seen(source, article.canonical_url, seeded=False)
-                continue
-            classified_target = None
-            if source.source_group == SOURCE_GROUP_MIXED_SOURCE:
-                jury_mode = get_jury_mode()
-                if jury_mode in {"shadow", "active"}:
-                    if self._equity_matcher is None:
-                        self._equity_matcher = EquityAliasMatcher.from_file()
-                    body_head = (article.excerpt or "").strip()
-                    if not body_head:
-                        paras = [p.strip() for p in (article.content or "").split("\n") if p.strip()]
-                        body_head = paras[0] if paras else ""
-                        if len(body_head) < 80 and len(paras) > 1:
-                            body_head = f"{body_head} {paras[1]}"
-                    body_head = body_head[:700]
-                    is_crypto_hint = bool(self._equity_crypto_re.search(f"{article.title}. {body_head}"))
-                    if not is_crypto_hint:
-                        match_res = self._equity_matcher.match(article.title, body_head)
-                        if match_res.is_spam and jury_mode == "active":
-                            classified_counts["equity_jury_spam_discard"] += 1
-                            if self.repository.mark_seen(source, article.canonical_url, seeded=False):
-                                new_count += 1
-                            continue
-                        if match_res.matched:
-                            jury_verdict = score_equity_jury(
-                                title=article.title,
-                                content=body_head,
-                                threshold=get_jury_threshold(),
-                            )
-                            if jury_verdict is not None:
-                                article.metadata["equity_jury"] = {
-                                    "matched_tickers": list(match_res.matched_tickers),
-                                    **jury_verdict,
-                                }
-                                if jury_mode == "active":
-                                    if bool(jury_verdict.get("passed")):
-                                        classified_counts["equity_jury_passed"] += 1
-                                        classified_target = "ai"
-                                        article.metadata["equity_jury_direct_publish"] = True
-                                        article.metadata["classification_model"] = str(jury_verdict.get("model_version") or "equity-jury-v1")
-                                        article.metadata["classification_input_mode"] = "headline_first_para"
-                                        article.metadata["classification_reason"] = (
-                                            f"equity_jury heat={jury_verdict.get('heat')} "
-                                            f"votes={jury_verdict.get('votes')}/3 "
-                                            f"tickers={','.join(match_res.matched_tickers[:5])}"
-                                        )
-                                    else:
-                                        classified_counts["equity_jury_discard"] += 1
-                                        if self.repository.mark_seen(source, article.canonical_url, seeded=False):
-                                            new_count += 1
-                                        continue
-                if classified_target is None:
-                    if self.mixed_classifier is None:
-                        detail_errors[page.detail_url] = self._mixed_classifier_init_error or "mixed source classifier unavailable"
-                        continue
-                    try:
-                        classification = self.mixed_classifier.classify_fulltext(
-                            site_display_name=source.display_name,
-                            title=article.title,
-                            content=article.content,
-                            metadata={
-                                **article.metadata,
-                                "categories": article.categories,
-                                "tags": article.tags,
-                                "author_names": article.author_names,
-                            },
-                        )
-                    except Exception as exc:
-                        detail_errors[page.detail_url] = f"mixed classification failed: {exc}"
-                        continue
-                    classified_counts[f"classified_{classification.target}"] += 1
-                    if classification.target == "discard":
-                        if self.repository.mark_seen(source, article.canonical_url, seeded=False):
-                            new_count += 1
-                        continue
-                    classified_target = classification.target
-                    article.metadata["classification_model"] = self.mixed_classifier.model
-                    article.metadata["classification_input_mode"] = "fulltext"
-                    if classification.reason:
-                        article.metadata["classification_reason"] = classification.reason
-            if self._is_excluded(
-                source,
-                title_texts=[article.title],
-                body_texts=[article.excerpt, article.content],
-                classified_target=classified_target,
-            ):
-                self.repository.mark_seen(source, article.canonical_url, seeded=False)
-                continue
-            task_id = self.repository.save_task(source, article, classified_target=classified_target)
-            if task_id is None:
-                if self.repository.mark_seen(source, article.canonical_url, seeded=False):
-                    new_count += 1
-                continue
-            try:
-                self._submit_pipeline_job(
-                    job_type="write_flow",
-                    task_id=task_id,
-                    source=(
-                        write_flow_task_source_for_target(classified_target)
-                        if classified_target in {"crypto", "ai"}
-                        else write_flow_task_source(source)
-                    ),
-                    source_item_id=article.canonical_url,
+                except Exception as exc:
+                    return page.detail_url, "error", str(exc), {}
+                art_fp = wire_title_fingerprint(
+                    source.site_key,
+                    article.title,
+                    published_at=article.published_at,
+                    detail_url=article.canonical_url,
                 )
-            except Exception as exc:
-                detail_errors[article.canonical_url] = f"local pipeline enqueue failed: {exc}"
-                continue
-            if self.repository.mark_seen(source, article.canonical_url, seeded=False):
-                new_count += 1
-                saved_count += 1
+                page_fp = page_fps.get(page.source_item_id)
+                claim_keys = [f"url:{source.site_key}:{article.canonical_url}"]
+                if page.source_item_id != article.canonical_url:
+                    claim_keys.append(f"url:{source.site_key}:{page.source_item_id}")
+                if art_fp:
+                    claim_keys.append(f"fp:{dedup_source.site_key}:{art_fp}")
+                if page_fp and page_fp != art_fp:
+                    claim_keys.append(f"fp:{dedup_source.site_key}:{page_fp}")
+                if not self._claim_wire_keys(claim_keys):
+                    return page.detail_url, "duplicate", None, {}
+                try:
+                    status, err, counts = self._process_write_flow_article(
+                        source,
+                        article,
+                        page_source_item_id=page.source_item_id,
+                    )
+                    return page.detail_url, status, err, counts
+                finally:
+                    self._release_wire_keys(claim_keys)
+
+            if pages_to_process:
+                max_workers = min(6, len(pages_to_process))
+                with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=f"wire-{source.site_key}") as pool:
+                    results = list(pool.map(_run_wire_page, pages_to_process))
+                for detail_url, status, err, counts in results:
+                    for key, delta in counts.items():
+                        classified_counts[key] = classified_counts.get(key, 0) + delta
+                    if status == "saved":
+                        new_count += 1
+                        saved_count += 1
+                    elif status in {"discard", "duplicate_new"}:
+                        new_count += 1
+                    elif status == "error" and err:
+                        detail_errors[detail_url] = err
+                self._record_processing_heartbeat(source=source, processed_items=new_count + len(detail_errors))
+        else:
+            for page in pages:
+                self._record_processing_heartbeat(source=source, processed_items=new_count + len(detail_errors))
+                if page.source_item_id not in unseen:
+                    continue
+                if source.site_key in ROUTED_MEDIA_SITES and page.published_at is not None and not evaluate_source_freshness(page.published_at, window_seconds=self.processing_freshness_window_seconds).is_fresh:
+                    continue
+                if self._is_excluded(source, title_texts=[page.title], body_texts=[page.excerpt]):
+                    self.repository.mark_seen(source, page.source_item_id, seeded=False)
+                    continue
+                try:
+                    if lookup:
+                        if source.site_key == "fortune_crypto" and public_text.old_fortune_url(page.detail_url):
+                            self.repository.mark_seen(source, page.source_item_id, seeded=False)
+                            continue
+                        article = lookup.lookup(source.site_key, page)
+                        if article is None:
+                            fallback_pages.append(page)
+                            continue
+                        if not evaluate_source_freshness(article.published_at, window_seconds=self.processing_freshness_window_seconds).is_fresh:
+                            self.repository.mark_seen(source, page.source_item_id, seeded=False)
+                            continue
+                    else:
+                        article = fetch_article(
+                            site,
+                            page,
+                            timeout_seconds=self.request_timeout_seconds,
+                            max_attempts=self.max_attempts,
+                            backoff_seconds=self.backoff_seconds,
+                        )
+                except Exception as exc:
+                    detail_errors[page.detail_url] = str(exc)
+                    continue
+                status, err, counts = self._process_write_flow_article(
+                    source,
+                    article,
+                    page_source_item_id=page.source_item_id,
+                )
+                for key, delta in counts.items():
+                    classified_counts[key] = classified_counts.get(key, 0) + delta
+                if status == "saved":
+                    new_count += 1
+                    saved_count += 1
+                elif status in {"discard", "duplicate_new"}:
+                    new_count += 1
+                elif status == "error" and err:
+                    detail_errors[page.detail_url] = err
         if source.site_key in ROUTED_MEDIA_SITES:
             now = time.monotonic()
             self._pending_pages[source.site_key] = {
@@ -551,6 +722,171 @@ class NonMainstreamMediaWorker:
                 **(classified_counts if source.source_group == SOURCE_GROUP_MIXED_SOURCE else {}),
             },
         )
+
+    def _mark_wire_fingerprint_seen(self, source: NonMainstreamMediaSource, article: ParsedArticle) -> None:
+        if source.site_key not in WIRE_SITE_KEYS:
+            return
+        fp = wire_title_fingerprint(
+            source.site_key,
+            article.title,
+            published_at=article.published_at,
+            detail_url=article.canonical_url,
+        )
+        if not fp:
+            return
+        dedup_source = self._wire_dedup_source(source)
+        self.repository.mark_seen(dedup_source, fp, seeded=False)
+
+    def _process_write_flow_article(
+        self,
+        source: NonMainstreamMediaSource,
+        article: ParsedArticle,
+        *,
+        page_source_item_id: str | None = None,
+    ) -> tuple[str, str | None, dict[str, int]]:
+        counts: dict[str, int] = {}
+        is_wire = source.site_key in WIRE_SITE_KEYS
+
+        def _mark_seen_item(item_id: str, *, include_fp: bool = False) -> bool:
+            if is_wire:
+                with self._wire_dedup_lock:
+                    inserted = self.repository.mark_seen(source, item_id, seeded=False)
+                    if page_source_item_id and page_source_item_id != item_id:
+                        self.repository.mark_seen(source, page_source_item_id, seeded=False)
+                    if include_fp:
+                        self._mark_wire_fingerprint_seen(source, article)
+                    return inserted
+            return self.repository.mark_seen(source, item_id, seeded=False)
+
+        if self._is_excluded(source, title_texts=[article.title], body_texts=[article.excerpt, article.content]):
+            _mark_seen_item(article.canonical_url, include_fp=True)
+            return "excluded", None, counts
+
+        if is_wire:
+            fp = wire_title_fingerprint(
+                source.site_key,
+                article.title,
+                published_at=article.published_at,
+                detail_url=article.canonical_url,
+            )
+            if fp:
+                dedup_source = self._wire_dedup_source(source)
+                with self._wire_dedup_lock:
+                    if fp not in self.repository.unseen_source_item_ids(dedup_source.site_key, [fp]):
+                        self.repository.mark_seen(source, article.canonical_url, seeded=False)
+                        if page_source_item_id and page_source_item_id != article.canonical_url:
+                            self.repository.mark_seen(source, page_source_item_id, seeded=False)
+                        return "duplicate", None, counts
+
+        classified_target = None
+        if source.source_group == SOURCE_GROUP_MIXED_SOURCE:
+            jury_mode = get_jury_mode()
+            if jury_mode in {"shadow", "active"}:
+                with self._equity_matcher_lock:
+                    if self._equity_matcher is None:
+                        self._equity_matcher = EquityAliasMatcher.from_file()
+                    equity_matcher = self._equity_matcher
+                body_head = (article.excerpt or "").strip()
+                if not body_head:
+                    paras = [p.strip() for p in (article.content or "").split("\n") if p.strip()]
+                    body_head = paras[0] if paras else ""
+                    if len(body_head) < 80 and len(paras) > 1:
+                        body_head = f"{body_head} {paras[1]}"
+                body_head = body_head[:700]
+                is_crypto_hint = bool(self._equity_crypto_re.search(f"{article.title}. {body_head}"))
+                if not is_crypto_hint:
+                    match_res = equity_matcher.match(article.title, body_head)
+                    if match_res.is_spam and jury_mode == "active":
+                        counts["equity_jury_spam_discard"] = counts.get("equity_jury_spam_discard", 0) + 1
+                        inserted = _mark_seen_item(article.canonical_url, include_fp=True)
+                        return ("discard" if inserted else "duplicate"), None, counts
+                    if match_res.matched:
+                        jury_verdict = score_equity_jury(
+                            title=article.title,
+                            content=body_head,
+                            threshold=get_jury_threshold(),
+                        )
+                        if jury_verdict is not None:
+                            article.metadata["equity_jury"] = {
+                                "matched_tickers": list(match_res.matched_tickers),
+                                **jury_verdict,
+                            }
+                            if jury_mode == "active":
+                                if bool(jury_verdict.get("passed")):
+                                    counts["equity_jury_passed"] = counts.get("equity_jury_passed", 0) + 1
+                                    classified_target = "ai"
+                                    article.metadata["equity_jury_direct_publish"] = True
+                                    article.metadata["classification_model"] = str(jury_verdict.get("model_version") or "equity-jury-v1")
+                                    article.metadata["classification_input_mode"] = "headline_first_para"
+                                    article.metadata["classification_reason"] = (
+                                        f"equity_jury heat={jury_verdict.get('heat')} "
+                                        f"votes={jury_verdict.get('votes')}/3 "
+                                        f"tickers={','.join(match_res.matched_tickers[:5])}"
+                                    )
+                                else:
+                                    counts["equity_jury_discard"] = counts.get("equity_jury_discard", 0) + 1
+                                    inserted = _mark_seen_item(article.canonical_url, include_fp=True)
+                                    return ("discard" if inserted else "duplicate"), None, counts
+            if classified_target is None:
+                if self.mixed_classifier is None:
+                    return "error", (self._mixed_classifier_init_error or "mixed source classifier unavailable"), counts
+                try:
+                    classification = self.mixed_classifier.classify_fulltext(
+                        site_display_name=source.display_name,
+                        title=article.title,
+                        content=article.content,
+                        metadata={
+                            **article.metadata,
+                            "categories": article.categories,
+                            "tags": article.tags,
+                            "author_names": article.author_names,
+                        },
+                    )
+                except Exception as exc:
+                    return "error", f"mixed classification failed: {exc}", counts
+                count_key = f"classified_{classification.target}"
+                counts[count_key] = counts.get(count_key, 0) + 1
+                if classification.target == "discard":
+                    inserted = _mark_seen_item(article.canonical_url, include_fp=True)
+                    return ("discard" if inserted else "duplicate"), None, counts
+                classified_target = classification.target
+                article.metadata["classification_model"] = self.mixed_classifier.model
+                article.metadata["classification_input_mode"] = "fulltext"
+                if classification.reason:
+                    article.metadata["classification_reason"] = classification.reason
+
+        if self._is_excluded(
+            source,
+            title_texts=[article.title],
+            body_texts=[article.excerpt, article.content],
+            classified_target=classified_target,
+        ):
+            _mark_seen_item(article.canonical_url, include_fp=True)
+            return "excluded", None, counts
+
+        if is_wire:
+            with self._wire_dedup_lock:
+                task_id = self.repository.save_task(source, article, classified_target=classified_target)
+        else:
+            task_id = self.repository.save_task(source, article, classified_target=classified_target)
+        if task_id is None:
+            inserted = _mark_seen_item(article.canonical_url, include_fp=True)
+            return ("duplicate_new" if inserted else "duplicate"), None, counts
+        try:
+            self._submit_pipeline_job(
+                job_type="write_flow",
+                task_id=task_id,
+                source=(
+                    write_flow_task_source_for_target(classified_target)
+                    if classified_target in {"crypto", "ai"}
+                    else write_flow_task_source(source)
+                ),
+                source_item_id=article.canonical_url,
+            )
+        except Exception as exc:
+            return "error", f"local pipeline enqueue failed: {exc}", counts
+        inserted = _mark_seen_item(article.canonical_url, include_fp=True)
+        return ("saved" if inserted else "duplicate"), None, counts
 
     def _save_alert_only_tasks(self, source: NonMainstreamMediaSource, pages: list[Any]) -> SourceRunStats:
         unseen = self.repository.unseen_source_item_ids(source.site_key, [page.source_item_id for page in pages])

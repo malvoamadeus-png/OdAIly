@@ -9,10 +9,18 @@ import json
 import pytest
 
 from packages.non_mainstream_media import fetcher
-from packages.non_mainstream_media.models import DiscoveredPage, ParsedArticle, SourceRunStats
+from packages.non_mainstream_media.models import DiscoveredPage, MixedClassificationResult, ParsedArticle, SourceRunStats
 from packages.non_mainstream_media.repository import InMemoryNonMainstreamMediaRepository
 from packages.non_mainstream_media.telegram_discovery import TelegramDiscoveryWorker
-from packages.non_mainstream_media.worker import NonMainstreamMediaWorker
+from packages.non_mainstream_media.tradingview_wire_sse import (
+    parse_tradingview_wire_story,
+    render_tradingview_ast_description,
+)
+from packages.non_mainstream_media.worker import (
+    NonMainstreamMediaWorker,
+    next_wire_poll_delay_seconds,
+    wire_title_fingerprint,
+)
 from packages.common.config import TelegramDiscoverySettings
 
 
@@ -130,7 +138,7 @@ def wire_article_html(url):
     <p>Unrelated page text.</p></body></html>'''
 
 
-def test_business_wire_uses_paginated_wire_only_list_and_full_body(monkeypatch):
+def test_business_wire_uses_single_page_wire_only_list_and_full_body(monkeypatch):
     calls = []
     html = f'''<div class="headline"><div class="title"><a href="{BW_URL}">Sample release</a></div></div>
     <div class="headline"><div class="title"><a href="{BW_URL.replace('bizwire-', 'gnwcq-')}">Other wire</a></div></div>'''
@@ -141,10 +149,10 @@ def test_business_wire_uses_paginated_wire_only_list_and_full_body(monkeypatch):
 
     monkeypatch.setattr(fetcher, "fetch_routed_payload", read)
     site = fetcher.get_site_registry()["business_wire"]
-    assert site.source_group == "mixed_source" and site.pipeline_mode == "write_flow" and site.interval_seconds == 30
+    assert site.source_group == "mixed_source" and site.pipeline_mode == "write_flow" and site.interval_seconds == 10
     pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
     assert [page.detail_url for page in pages] == [BW_URL]
-    assert len(calls) == 3 and "CurrentPage=2" in calls[-1]
+    assert len(calls) == 1 and "CurrentPage=" not in calls[0]
     article = fetcher.fetch_article(site, pages[0], timeout_seconds=1)
     assert article.content == "Actual release. Revenue 42 million"
     assert article.published_at == NOW
@@ -163,17 +171,238 @@ def test_globenewswire_uses_official_rss_host_and_keeps_original_identity(monkey
 
     monkeypatch.setattr(fetcher, "fetch_routed_payload", read)
     site = fetcher.get_site_registry()["globenewswire"]
-    assert site.source_group == "mixed_source" and site.pipeline_mode == "write_flow" and site.interval_seconds == 30
+    assert site.source_group == "mixed_source" and site.pipeline_mode == "write_flow" and site.interval_seconds == 10
     pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
-    assert len(calls) == 3 and [page.detail_url for page in pages] == [GN_URL]
+    assert len(calls) == 5 and all("?_=" in url for url in calls)
+    assert [page.detail_url for page in pages] == [GN_URL]
     article = fetcher.fetch_article(site, pages[0], timeout_seconds=1)
     assert article.canonical_url == GN_URL and article.source_item_id == GN_URL
     assert article.content == "Actual release. Revenue 42 million"
     assert article.metadata["content_source_url"] == actual_url.rstrip("/")
     assert article.metadata["capture_route"] == "direct"
+
+    # Percent-encoding case difference (%C3%A7 vs %c3%a7) must match cleanly.
+    upper_url = "https://www.globenewswire.com/news-release/2026/12/20/3424804/0/fr/renfor%C3%A7ant.html/"
+    lower_rss_canonical = "https://rss.globenewswire.com/news-release/2026/12/20/3424804/0/fr/renfor%c3%a7ant.html/"
+    monkeypatch.setattr(fetcher, "fetch_routed_payload", lambda *args, **kwargs: wire_article_html(lower_rss_canonical))
+    french_article = fetcher.fetch_article(site, DiscoveredPage(upper_url, upper_url), timeout_seconds=1)
+    assert french_article.canonical_url == upper_url
+
     monkeypatch.setattr(fetcher, "fetch_routed_payload", lambda *args, **kwargs: wire_article_html(actual_url.replace("3424804", "3424805")))
     with pytest.raises(RuntimeError, match="canonical mismatch"):
         fetcher.fetch_article(site, pages[0], timeout_seconds=1)
+
+
+def test_prnewswire_global_discovery_and_article_fetch(monkeypatch):
+    global_url = "https://www.prnewswire.com/news-releases/sample-global-release-302999999.html/"
+    rss = f'''<rss><channel><item><title>Global release</title><link>{global_url.rstrip('/')}</link>
+    <pubDate>Sun, 20 Dec 2026 06:00:00 +0000</pubDate><description>Summary text.</description></item></channel></rss>'''
+    sitemap_url = "https://www.prnewswire.com/news-releases/sitemap-only-302999998.html/"
+    sitemap = f'''<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+    xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+    <url><loc>{sitemap_url.rstrip('/')}</loc><news:news><news:title>Sitemap release</news:title>
+    <news:publication_date>2026-12-20T06:00:00Z</news:publication_date></news:news></url></urlset>'''
+    calls = []
+
+    def read(url, *, timeout_seconds, route="direct"):
+        calls.append((url, route))
+        if "sitemap-news.xml" in url:
+            return sitemap
+        if url.endswith(".rss"):
+            return rss
+        return article_html(global_url, '<div class="release-body"><p>Global press release body.</p></div>')
+
+    monkeypatch.setattr(fetcher, "fetch_routed_payload", read)
+    site = fetcher.get_site_registry()["prnewswire_global"]
+    assert site.source_group == "mixed_source" and site.pipeline_mode == "write_flow" and site.interval_seconds == 15
+    pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
+    assert {page.detail_url for page in pages} == {global_url, sitemap_url}
+    article = fetcher.fetch_article(site, DiscoveredPage(global_url, global_url), timeout_seconds=1)
+    assert article.canonical_url == global_url
+    assert article.content == "Global press release body."
+
+
+def test_tradingview_wire_ast_and_story_parsing():
+    ast_doc = {
+        "type": "root",
+        "children": [
+            {
+                "type": "p",
+                "children": [
+                    "Acme Corp (",
+                    {"type": "symbol", "params": {"symbol": "NASDAQ:ACME", "text": "NASDAQ:ACME"}},
+                    ") announced ",
+                    {"type": "b", "children": ["an AI launch"]},
+                    ".",
+                ],
+            },
+            {"type": "p", "children": ["Read more at ", {"type": "a", "params": {"linkText": "acme.com"}, "children": []}]},
+        ],
+    }
+    text = render_tradingview_ast_description(ast_doc)
+    assert "Acme Corp (NASDAQ:ACME) announced an AI launch." in text
+    assert "Read more at acme.com" in text
+
+    now_ts = int(NOW.timestamp())
+    bw_res = parse_tradingview_wire_story({
+        "id": "business_wire:abc:0",
+        "provider": {"id": "business_wire"},
+        "title": "Acme AI Launch",
+        "published": now_ts,
+        "storyPath": "/news/business_wire:abc:0-acme-ai-launch/",
+        "astDescription": ast_doc,
+        "relatedSymbols": [{"symbol": "NASDAQ:ACME"}],
+    })
+    assert bw_res is not None
+    bw_site, bw_article = bw_res
+    assert bw_site == "business_wire"
+    assert bw_article.canonical_url == "https://www.tradingview.com/news/business_wire:abc:0-acme-ai-launch/"
+    assert bw_article.metadata["capture_route"] == "tradingview_sse"
+    assert bw_article.metadata["related_symbols"] == ["NASDAQ:ACME"]
+
+    gnw_res = parse_tradingview_wire_story({
+        "id": "globenewswire:xyz:0",
+        "provider": {"id": "globenewswire"},
+        "title": "GNW Official Link Story",
+        "published": now_ts,
+        "link": GN_URL.rstrip("/"),
+        "storyPath": "/news/globenewswire:xyz:0-gnw/",
+        "astDescription": ast_doc,
+    })
+    assert gnw_res is not None
+    assert gnw_res[0] == "globenewswire"
+    assert gnw_res[1].canonical_url == GN_URL
+
+    prn_res = parse_tradingview_wire_story({
+        "id": "prnewswire:123:0",
+        "provider": "prnewswire",
+        "title": "PRN Story",
+        "published": now_ts,
+        "storyPath": "/news/prnewswire:123:0-prn/",
+        "astDescription": ast_doc,
+    }, prn_target_site_key="prnewswire_global")
+    assert prn_res is not None
+    assert prn_res[0] == "prnewswire_global"
+
+    assert parse_tradingview_wire_story({
+        "id": "reuters:1:0",
+        "provider": {"id": "reuters"},
+        "title": "Ignored",
+        "published": now_ts,
+        "astDescription": ast_doc,
+    }) is None
+
+
+def test_cross_channel_wire_dedup_between_tv_sse_and_polls(monkeypatch):
+    registry = {key: fetcher.get_site_registry()[key] for key in ("business_wire", "prnewswire_apac", "prnewswire_global")}
+    repository = InMemoryNonMainstreamMediaRepository()
+    repository.sync_sources(list(registry.values()))
+    for src in repository.list_sources():
+        repository.mark_source_seeded(src, [])
+
+    class CountingClassifier:
+        model = "test-classifier"
+
+        def __init__(self):
+            self.calls = 0
+
+        def classify_fulltext(self, **kwargs):
+            self.calls += 1
+            return MixedClassificationResult(target="ai", reason="test")
+
+    classifier = CountingClassifier()
+    worker = NonMainstreamMediaWorker(
+        repository=repository,
+        site_registry=registry,
+        mixed_classifier=classifier,
+        enable_tv_sse=False,
+    )
+    worker.load_snapshot()
+    now = datetime.now(UTC)
+
+    # 1. TV SSE ingests a PR Newswire Global story first
+    prn_article = ParsedArticle(
+        source_item_id="https://www.tradingview.com/news/prnewswire:999:0-hashkey-ai-report/",
+        canonical_url="https://www.tradingview.com/news/prnewswire:999:0-hashkey-ai-report/",
+        title="HashKey Unveils New AI Digital Asset Outlook 2027",
+        content="Full text of the AI digital asset outlook.",
+        published_at=now,
+        metadata={"capture_route": "tradingview_sse", "tv_story_id": "prnewswire:999:0"},
+    )
+    assert worker.ingest_fast_wire_article("prnewswire_global", prn_article) == "saved"
+    assert len(repository.tasks) == 1
+    assert classifier.calls == 1
+
+    # 2. Duplicate TV SSE event for the same story is skipped
+    assert worker.ingest_fast_wire_article("prnewswire_global", prn_article) == "duplicate"
+    assert len(repository.tasks) == 1
+    assert classifier.calls == 1
+
+    # 3. Later PR Newswire APAC poll sees the same title+date under a different URL -> skipped without fetch/LLM!
+    apac_source = next(s for s in repository.list_sources() if s.site_key == "prnewswire_apac")
+    apac_page = DiscoveredPage(
+        source_item_id="https://www.prnewswire.com/apac/news-releases/hashkey-ai-report-302999111.html/",
+        detail_url="https://www.prnewswire.com/apac/news-releases/hashkey-ai-report-302999111.html/",
+        title="HashKey Unveils New AI Digital Asset Outlook 2027!",
+        published_at=now,
+    )
+    monkeypatch.setattr("packages.non_mainstream_media.worker.fetch_discovered_pages", lambda *a, **kw: [apac_page])
+    monkeypatch.setattr("packages.non_mainstream_media.worker.fetch_article", lambda *a, **kw: pytest.fail("should skip duplicate before fetch"))
+    stats = worker.process_source(apac_source)
+    assert stats.status == "success"
+    assert stats.saved_count == 0
+    assert len(repository.tasks) == 1
+    assert classifier.calls == 1
+    assert (apac_source.site_key, apac_page.source_item_id) in repository.seen
+
+
+def test_wire_pages_process_concurrently_without_head_of_line_blocking(monkeypatch):
+    site = fetcher.get_site_registry()["business_wire"]
+    repository = InMemoryNonMainstreamMediaRepository()
+    repository.sync_sources([site])
+    source = repository.list_sources()[0]
+    repository.mark_source_seeded(source, [])
+    source = repository.list_sources()[0]
+    now = datetime.now(UTC)
+    pages = [
+        DiscoveredPage(f"{BW_URL[:-1]}-{idx}/", f"{BW_URL[:-1]}-{idx}/", title=f"Unique Wire Release Number {idx}", published_at=now)
+        for idx in range(3)
+    ]
+    barrier = threading.Barrier(3, timeout=3)
+
+    class PassClassifier:
+        model = "test-classifier"
+
+        def classify_fulltext(self, **kwargs):
+            return MixedClassificationResult(target="ai", reason="test")
+
+    def fake_fetch(_site, page, **_kwargs):
+        barrier.wait()
+        return ParsedArticle(page.source_item_id, page.detail_url, page.title or "", "Body text", now)
+
+    worker = NonMainstreamMediaWorker(
+        repository=repository,
+        site_registry={site.site_key: site},
+        mixed_classifier=PassClassifier(),
+        enable_tv_sse=False,
+    )
+    monkeypatch.setattr("packages.non_mainstream_media.worker.fetch_discovered_pages", lambda *a, **kw: pages)
+    monkeypatch.setattr("packages.non_mainstream_media.worker.fetch_article", fake_fetch)
+    stats = worker.process_source(source)
+    assert stats.status == "success"
+    assert stats.saved_count == 3
+    assert stats.metadata["classified_ai"] == 3
+
+
+def test_next_wire_poll_delay_aligns_to_minute_pulses():
+    # At :01.0, next pulse with >= 3s lead for 10s interval is :08 -> 7.0s
+    assert next_wire_poll_delay_seconds(10, now_epoch=61.0) == pytest.approx(7.0)
+    # At :54.0, wraps to next minute :03 -> 9.0s
+    assert next_wire_poll_delay_seconds(10, now_epoch=114.0) == pytest.approx(9.0)
+    # At :00.0 for 15s interval, next pulse is :04 -> 4.0s
+    assert next_wire_poll_delay_seconds(15, now_epoch=60.0) == pytest.approx(4.0)
+    # Tiny test interval preserved
+    assert next_wire_poll_delay_seconds(0.05, now_epoch=60.0) == pytest.approx(0.05)
 
 
 def test_routed_sources_run_while_other_source_is_blocked(monkeypatch):

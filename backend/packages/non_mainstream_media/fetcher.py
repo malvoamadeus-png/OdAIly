@@ -5,13 +5,14 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from collections import Counter
 from datetime import UTC, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterator
-from urllib.parse import parse_qs, quote, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup, Tag
@@ -97,6 +98,9 @@ PRNEWSWIRE_APAC_BASE_URL = "https://www.prnewswire.com/apac/news-releases/news-r
 PRNEWSWIRE_APAC_LIST_URL = f"{PRNEWSWIRE_APAC_BASE_URL}?pagesize=100"
 PRNEWSWIRE_APAC_RSS_URL = "https://www.prnewswire.com/apac/rss/news-releases-list.rss"
 PRNEWSWIRE_APAC_SITEMAP_URL = "https://www.prnewswire.com/apac/sitemap-news.xml?page=1"
+PRNEWSWIRE_GLOBAL_BASE_URL = "https://www.prnewswire.com/news-releases/news-releases-list/"
+PRNEWSWIRE_GLOBAL_RSS_URL = "https://www.prnewswire.com/rss/news-releases-list.rss"
+PRNEWSWIRE_GLOBAL_SITEMAP_URL = "https://www.prnewswire.com/sitemap-news.xml?page=1"
 PRNEWSWIRE_ASIA_RSS_URL = "https://en.prnasia.com/story/industry-group/all-0.rss"
 PRNEWSWIRE_ASIA_APAC_LIST_URL = "https://en.prnasia.com/apac_releases/recent_0.shtml"
 BUSINESS_WIRE_LIST_URL = "https://markets.financialcontent.com/stocks/news/bizwire"
@@ -104,10 +108,20 @@ GLOBENEWSWIRE_BASE_URL = "https://www.globenewswire.com"
 GLOBENEWSWIRE_RSS_BASE_URL = "https://rss.globenewswire.com"
 GLOBENEWSWIRE_RSS_URLS = (
     f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies",
+    f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/orgclass/2/feedTitle/GlobeNewswire%20-%20News%20about%20Private%20Companies",
+    f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/orgclass/0/feedTitle/GlobeNewswire%20-%20News%20about%20Other%20Organizations",
     f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/subjectcode/90-Clinical%20Study/feedTitle/GlobeNewswire%20-%20Clinical%20Study",
     f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/subjectcode/27-Mergers%20and%20Acquisitions/feedTitle/GlobeNewswire%20-%20Mergers%20and%20Acquisitions",
 )
-ROUTED_MEDIA_SITES = frozenset({"coindesk", "decrypt", "forbes_digital_assets", "prnewswire_apac", "business_wire", "globenewswire"})
+ROUTED_MEDIA_SITES = frozenset({
+    "coindesk",
+    "decrypt",
+    "forbes_digital_assets",
+    "prnewswire_apac",
+    "prnewswire_global",
+    "business_wire",
+    "globenewswire",
+})
 TREASURY_BASE_URL = "https://home.treasury.gov"
 TREASURY_PRESS_RELEASES_URL = f"{TREASURY_BASE_URL}/news/press-releases"
 WSJ_BASE_URL = "https://www.wsj.com"
@@ -291,7 +305,17 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         capture_method="html_request",
         pipeline_mode="write_flow",
         source_group=SOURCE_GROUP_MIXED_SOURCE,
-        interval_seconds=30,
+        interval_seconds=15,
+    ),
+    "prnewswire_global": SiteDefinition(
+        site_key="prnewswire_global",
+        display_name="PR Newswire Global",
+        homepage_url=PRNEWSWIRE_GLOBAL_BASE_URL,
+        list_url=PRNEWSWIRE_GLOBAL_RSS_URL,
+        capture_method="html_request",
+        pipeline_mode="write_flow",
+        source_group=SOURCE_GROUP_MIXED_SOURCE,
+        interval_seconds=15,
     ),
     "business_wire": SiteDefinition(
         site_key="business_wire",
@@ -301,7 +325,7 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         capture_method="html_request",
         pipeline_mode="write_flow",
         source_group=SOURCE_GROUP_MIXED_SOURCE,
-        interval_seconds=30,
+        interval_seconds=10,
     ),
     "globenewswire": SiteDefinition(
         site_key="globenewswire",
@@ -311,7 +335,7 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         capture_method="html_request",
         pipeline_mode="write_flow",
         source_group=SOURCE_GROUP_MIXED_SOURCE,
-        interval_seconds=30,
+        interval_seconds=10,
     ),
     "treasury_press_releases": SiteDefinition(
         site_key="treasury_press_releases",
@@ -845,6 +869,16 @@ def enrich_prnewswire_asia_content(pages: list[DiscoveredPage], rss: str, region
     return enriched
 
 
+def append_cache_buster(url: str, *, now_ms: int | None = None) -> str:
+    token = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}_={token}"
+
+
+def _canonical_urls_match(left: str, right: str) -> bool:
+    return unquote(left).replace("://www.", "://", 1) == unquote(right).replace("://www.", "://", 1)
+
+
 def fetch_routed_discovery(site: SiteDefinition, *, timeout_seconds: float) -> list[DiscoveredPage]:
     def read(url: str, parser: Callable[[str], list[DiscoveredPage]], route: str = "direct") -> list[DiscoveredPage]:
         return parser(fetch_routed_payload(url, timeout_seconds=timeout_seconds, route=route))
@@ -886,49 +920,75 @@ def fetch_routed_discovery(site: SiteDefinition, *, timeout_seconds: float) -> l
             lambda: read(site.list_url, discover_decrypt_pages, "jina"),
             lambda: sitemap(DECRYPT_NEWS_SITEMAP_URL, is_decrypt, "jina"),
         )
-    if site.site_key in {"business_wire", "globenewswire"}:
-        if site.site_key == "business_wire":
-            urls = [site.list_url, *(f"{site.list_url}?CurrentPage={page}&provider=bizwire" for page in (1, 2))]
-            parser = discover_business_wire_pages
-        else:
-            urls = GLOBENEWSWIRE_RSS_URLS
-            parser = discover_globenewswire_pages
-        groups = []
-        errors = []
-        for url in urls:
-            try:
-                groups.append(first_valid(lambda: read(url, parser)))
-            except Exception as exc:
-                errors.append(str(exc))
+    if site.site_key == "business_wire":
+        return first_valid(lambda: read(site.list_url, discover_business_wire_pages))
+    if site.site_key == "globenewswire":
+        urls = [append_cache_buster(url) for url in GLOBENEWSWIRE_RSS_URLS]
+        groups: list[list[DiscoveredPage]] = []
+        errors: list[str] = []
+        with ThreadPoolExecutor(max_workers=len(urls), thread_name_prefix="gnw-rss") as pool:
+            futures = [pool.submit(first_valid, lambda u=url: read(u, discover_globenewswire_pages)) for url in urls]
+            for future in futures:
+                try:
+                    groups.append(future.result())
+                except Exception as exc:
+                    errors.append(str(exc))
         if not groups:
             raise RuntimeError(f"{site.display_name} discovery failed: " + "; ".join(errors))
         return merge_discovery_pages(*groups)
+    if site.site_key == "prnewswire_global":
+        groups = []
+        errors = []
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="prn-global") as pool:
+            rss_future = pool.submit(read, PRNEWSWIRE_GLOBAL_RSS_URL, discover_prnewswire_global_rss_pages)
+            sitemap_future = pool.submit(
+                first_valid,
+                lambda: sitemap(PRNEWSWIRE_GLOBAL_SITEMAP_URL, is_prnewswire_global_release_url),
+                lambda: sitemap(PRNEWSWIRE_GLOBAL_SITEMAP_URL, is_prnewswire_global_release_url, "jina_fresh"),
+                lambda: sitemap(PRNEWSWIRE_GLOBAL_SITEMAP_URL, is_prnewswire_global_release_url, "jina"),
+            )
+            for future in (rss_future, sitemap_future):
+                try:
+                    pages = future.result()
+                    if pages:
+                        groups.append(pages)
+                    else:
+                        errors.append("no detail pages discovered")
+                except Exception as exc:
+                    errors.append(str(exc))
+        if not groups:
+            raise RuntimeError("PR Newswire Global discovery failed: " + "; ".join(errors))
+        return merge_discovery_pages(*groups)
     groups = []
     errors = []
-    for attempt in (
-        lambda: first_valid(
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="prn-apac") as pool:
+        attempt1_future = pool.submit(
+            first_valid,
             lambda: read(PRNEWSWIRE_APAC_RSS_URL, discover_prnewswire_rss_pages),
             lambda: sitemap(PRNEWSWIRE_APAC_SITEMAP_URL, is_prnewswire_apac_release_url),
-        ),
-        lambda: first_valid(
+        )
+        attempt2_future = pool.submit(
+            first_valid,
             lambda: sitemap(PRNEWSWIRE_APAC_SITEMAP_URL, is_prnewswire_apac_release_url, "jina_fresh"),
             lambda: sitemap(PRNEWSWIRE_APAC_SITEMAP_URL, is_prnewswire_apac_release_url, "jina"),
             lambda: read(site.list_url, discover_prnewswire_pages, "jina"),
-        ),
-    ):
+        )
+        asia_rss_future = pool.submit(fetch_routed_payload, PRNEWSWIRE_ASIA_RSS_URL, timeout_seconds=timeout_seconds)
+        asia_list_future = pool.submit(fetch_routed_payload, PRNEWSWIRE_ASIA_APAC_LIST_URL, timeout_seconds=timeout_seconds)
+        for future in (attempt1_future, attempt2_future):
+            try:
+                groups.append(future.result())
+            except Exception as exc:
+                errors.append(str(exc))
+        if not groups:
+            raise RuntimeError("PR Newswire discovery failed: " + "; ".join(errors))
+        pages = merge_discovery_pages(*groups)
         try:
-            groups.append(attempt())
-        except Exception as exc:
-            errors.append(str(exc))
-    if not groups:
-        raise RuntimeError("PR Newswire discovery failed: " + "; ".join(errors))
-    pages = merge_discovery_pages(*groups)
-    try:
-        rss = fetch_routed_payload(PRNEWSWIRE_ASIA_RSS_URL, timeout_seconds=timeout_seconds)
-        regional_list = fetch_routed_payload(PRNEWSWIRE_ASIA_APAC_LIST_URL, timeout_seconds=timeout_seconds)
-        return enrich_prnewswire_asia_content(pages, rss, regional_list)
-    except Exception:
-        return pages
+            rss = asia_rss_future.result()
+            regional_list = asia_list_future.result()
+            return enrich_prnewswire_asia_content(pages, rss, regional_list)
+        except Exception:
+            return pages
 
 
 def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_seconds: float) -> ParsedArticle:
@@ -945,7 +1005,7 @@ def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_
         parser, routes = parse_coindesk_article, [(url, "jina"), (url, "jina_scoped"), (url, "direct"), (url, "jina_fresh")]
     elif site.site_key == "decrypt":
         parser, routes = parse_decrypt_article, [(url, "direct"), (url + "?amp=1", "direct"), (url, "jina"), (url, "jina_fresh")]
-    elif site.site_key == "prnewswire_apac":
+    elif site.site_key in {"prnewswire_apac", "prnewswire_global"}:
         parser, routes = parse_prnewswire_article, [(url, "direct"), (url, "jina"), (url, "jina_fresh")]
     elif site.site_key == "business_wire":
         parser, routes = parse_wire_article, [(url, "direct")]
@@ -970,9 +1030,10 @@ def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_
             canonical = normalize_url(article.canonical_url)
             if site.site_key == "globenewswire" and is_globenewswire_release_url(canonical):
                 canonical = GLOBENEWSWIRE_BASE_URL + urlparse(canonical).path
-                if canonical == expected:
+                if _canonical_urls_match(canonical, expected):
+                    canonical = expected
                     article = replace(article, canonical_url=expected, metadata={**article.metadata, "content_source_url": request_url})
-            if canonical.replace("://www.", "://", 1) != expected.replace("://www.", "://", 1):
+            if not _canonical_urls_match(canonical, expected):
                 raise ValueError(f"article canonical mismatch: {article.canonical_url}")
             label = "amp" if site.site_key == "decrypt" and request_url != url else route
             return replace(article, metadata={**article.metadata, "capture_route": label, "capture_elapsed_seconds": round(time.monotonic() - started_at, 3)})
@@ -1522,6 +1583,14 @@ def discover_prnewswire_rss_pages(xml_text: str) -> list[DiscoveredPage]:
         xml_text,
         base_url=PRNEWSWIRE_APAC_BASE_URL,
         href_patterns=(r"^https://www\.prnewswire\.com/apac/news-releases/.+\.html/$",),
+    )
+
+
+def discover_prnewswire_global_rss_pages(xml_text: str) -> list[DiscoveredPage]:
+    return discover_rss_pages(
+        xml_text,
+        base_url=PRNEWSWIRE_GLOBAL_BASE_URL,
+        href_patterns=(r"^https://www\.prnewswire\.com/news-releases/.+\.html/$",),
     )
 
 
@@ -3692,6 +3761,14 @@ def is_prnewswire_apac_release_url(url: str) -> bool:
         return False
     path = parsed.path.rstrip("/").lower()
     return path.startswith("/apac/news-releases/") and path.endswith(".html")
+
+
+def is_prnewswire_global_release_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.netloc.lower() not in {"prnewswire.com", "www.prnewswire.com"}:
+        return False
+    path = parsed.path.rstrip("/").lower()
+    return path.startswith("/news-releases/") and path.endswith(".html")
 
 
 def is_treasury_press_release_url(url: str) -> bool:

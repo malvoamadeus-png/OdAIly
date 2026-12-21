@@ -54,7 +54,7 @@ def test_prnewswire_apac_is_registered_as_mixed_write_flow_with_fast_interval() 
     assert site.list_url == "https://www.prnewswire.com/apac/news-releases/news-releases-list/?pagesize=100"
     assert site.pipeline_mode == "write_flow"
     assert site.source_group == "mixed_source"
-    assert source_interval_seconds(site, NonMainstreamMediaSettings()) == 30
+    assert source_interval_seconds(site, NonMainstreamMediaSettings()) == 15
 
 
 def test_prnewswire_apac_list_parser_extracts_release_cards_and_deduplicates() -> None:
