@@ -1184,3 +1184,56 @@ def test_review_memberships_runs_chunks_in_parallel_and_isolates_errors(tmp_path
         assert rows["cl:2"] == ("context", None)
     finally:
         aggregator.close()
+
+
+def test_source_discovery_classify_profile_resolves_api_key(monkeypatch) -> None:
+    from packages.hottopic import source_discovery
+
+    captured: list[tuple[str, str | None]] = []
+
+    class FakeAnalyzer:
+        def __init__(self, *, primary_model, fallback_model, base_url, api_key=None):
+            captured.append((base_url, api_key))
+            self.base_url = base_url
+            self.api_key = api_key or "local-fallback"
+            self.timeout = 5.0
+
+        def _post_json(self, _base_url, _api_key, _body, _timeout):
+            return {
+                "choices": [{
+                    "message": {
+                        "content": json.dumps({
+                            "spreads_event": False,
+                            "suitable": False,
+                            "reason": "insufficient evidence",
+                            "evidence_urls": [],
+                        })
+                    }
+                }]
+            }
+
+    monkeypatch.setattr(source_discovery, "XAgentAnalyzer", FakeAnalyzer)
+    monkeypatch.delenv("HOTTOPIC_SOURCE_PROFILE_API_KEY", raising=False)
+    monkeypatch.setenv("HOTTOPIC_OPENAI_API_KEY", "external-hottopic-key")
+    monkeypatch.setenv("ODAILY_LLM_API_KEY", "local-litellm-key")
+    monkeypatch.setenv("HOTTOPIC_SOURCE_PROFILE_MODEL", "gemini-2.5-flash-lite")
+
+    posts = [{"url": "https://x.com/a/status/1", "posted_at": "2026-12-21T00:00:00+00:00", "text": "hello"}]
+    topic = {"title": "Event"}
+    evidence = {"text": "seed"}
+
+    monkeypatch.setenv("HOTTOPIC_SOURCE_PROFILE_BASE_URL", "https://ai.api.tm/v1/")
+    source_discovery._classify_profile(evidence, posts, topic)
+
+    monkeypatch.setenv("HOTTOPIC_SOURCE_PROFILE_API_KEY", "dedicated-profile-key")
+    source_discovery._classify_profile(evidence, posts, topic)
+
+    monkeypatch.delenv("HOTTOPIC_SOURCE_PROFILE_API_KEY", raising=False)
+    monkeypatch.setenv("HOTTOPIC_SOURCE_PROFILE_BASE_URL", "http://127.0.0.1:4000/v1")
+    source_discovery._classify_profile(evidence, posts, topic)
+
+    assert captured == [
+        ("https://ai.api.tm/v1", "external-hottopic-key"),
+        ("https://ai.api.tm/v1", "dedicated-profile-key"),
+        ("http://127.0.0.1:4000/v1", None),
+    ]
