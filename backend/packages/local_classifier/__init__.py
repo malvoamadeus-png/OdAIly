@@ -4,6 +4,7 @@ from .client import (
     decide_alert_bloomberg,
     decide_alert_domain,
     decide_judge,
+    decide_mixed_crypto,
     get_mode,
     predict_remote,
 )
@@ -15,6 +16,7 @@ __all__ = [
     "decide_alert_bloomberg",
     "decide_alert_domain",
     "decide_judge",
+    "decide_mixed_crypto",
     "default_model_dir",
     "get_mode",
     "predict_remote",

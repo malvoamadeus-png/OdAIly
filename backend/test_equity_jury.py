@@ -43,6 +43,37 @@ def test_matcher_loads_146_companies_and_filters_spam() -> None:
     assert "MSTR" not in no_mstr.matched_tickers
 
 
+def test_matcher_avoids_apple_fruit_and_lowercase_common_words() -> None:
+    matcher = EquityAliasMatcher.from_file()
+
+    # Exact regression from production task #1231864
+    prod_apple_fruit = matcher.match(
+        'Xinhua Silk Road: Apples in ethnic county in SW China bear "golds" for farmers amid green development',
+        "By prioritizing the apple industry to bolster the local economy, an ethnic county in Guizhou Province... apple orchards now stretch across the hills.",
+    )
+    assert prod_apple_fruit.matched is False
+    assert "AAPL" not in prod_apple_fruit.matched_tickers
+
+    # Title-case agricultural phrases must not match AAPL
+    title_orchard = matcher.match("Local Apple Orchards Celebrate Record Apple Harvest")
+    assert "AAPL" not in title_orchard.matched_tickers
+
+    # Real Apple Inc. headlines still match AAPL
+    assert "AAPL" in matcher.match("Apple Announces Record Quarterly Revenue").matched_tickers
+    assert "AAPL" in matcher.match("Apple's iPhone 18 Launch Sets Sales Record").matched_tickers
+
+    # Lowercase common nouns must not falsely trigger V, COHR, TEAM, ORCL, MSFT
+    assert "V" not in matcher.match("New tourist visa rules take effect next month").matched_tickers
+    assert "COHR" not in matcher.match("Company unveils coherent strategy for 2027").matched_tickers
+    assert "TEAM" not in matcher.match("A confluence of factors drove commodity prices higher").matched_tickers
+    assert "ORCL" not in matcher.match("DeFi protocol upgrades decentralized price oracle").matched_tickers
+    assert "MSFT" not in matcher.match("Open windows for ventilation during summer heat").matched_tickers
+
+    # Capitalized company names still match
+    assert "V" in matcher.match("Visa Inc. Expands Cross-Border Payments").matched_tickers
+    assert "ORCL" in matcher.match("Oracle Reports Strong Cloud Growth").matched_tickers
+
+
 def test_compose_jury_verdict_uses_fb_for_direction_only() -> None:
     verdict = compose_jury_verdict(
         {
@@ -134,6 +165,53 @@ def test_write_flow_sequence_skips_judge_but_keeps_search_for_equity_jury() -> N
     normal_task = SimpleNamespace(source="ai_source", metadata={})
     assert proc._write_flow_sequence(direct_task) == ["search", "write", "format_publish", "publish"]
     assert proc._write_flow_sequence(normal_task) == ["search", "judge_ai", "write", "format_publish", "publish"]
+
+
+def test_complete_search_ready_marks_equity_jury_direct_publish_as_deduped() -> None:
+    import pytest
+
+    pytest.importorskip("psycopg_pool")
+    from packages.x_processing.models import PipelineRecord, TaskRecord
+    from packages.x_processing.repository import InMemoryXProcessingRepository
+
+    repo = InMemoryXProcessingRepository()
+    direct_task = TaskRecord(
+        id=101,
+        source="ai_source",
+        source_item_id="https://example.com/nvda",
+        source_url="https://example.com/nvda",
+        title="NVIDIA Announces Next-Gen GPU",
+        content="Body",
+        metadata={"equity_jury_direct_publish": True},
+        status="deduping",
+    )
+    normal_task = TaskRecord(
+        id=102,
+        source="ai_source",
+        source_item_id="https://example.com/other",
+        source_url="https://example.com/other",
+        title="Other AI Release",
+        content="Body",
+        metadata={},
+        status="deduping",
+    )
+    repo.add_task(direct_task)
+    repo.add_task(normal_task)
+    repo.pipelines[101] = PipelineRecord(task_id=101)
+    repo.pipelines[102] = PipelineRecord(task_id=102)
+
+    repo.complete_search_ready(101, candidate_id=1, result={"decision": "new_event"})
+    repo.complete_search_ready(102, candidate_id=2, result={"decision": "new_event"})
+
+    assert repo.tasks[101].status == "deduped"
+    assert repo.tasks[102].status == "searched"
+
+    claimed_write = repo.claim_task_by_id("write", task_id=101, worker_id="test-worker")
+    assert claimed_write is not None
+    assert claimed_write.id == 101
+    assert claimed_write.status == "writing"
+
+    assert repo.claim_task_by_id("write", task_id=102, worker_id="test-worker") is None
 
 
 def test_write_newsflash_feed_forwards_equity_jury_heat() -> None:

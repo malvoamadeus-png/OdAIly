@@ -338,6 +338,8 @@ class XProcessingSettings(BaseModel):
     writer_model: str = DEFAULT_GPT_WRITER_MODEL
     writer_reasoning_effort: str = "medium"
     media_writer_reasoning_effort: str | None = None
+    mixed_source_writer_model: str | None = DEFAULT_DEEPSEEK_FAST_MODEL
+    mixed_source_writer_reasoning_effort: str | None = "none"
     writer_fallback_model: str | None = None
     writer_fallback_reasoning_effort: str | None = None
     hyperliquid_writer_reasoning_effort: str = "high"
@@ -493,6 +495,12 @@ def load_x_processing_settings() -> XProcessingSettings:
         "writer_reasoning_effort": os.getenv("X_PROCESS_WRITER_REASONING_EFFORT") or "medium",
         "media_writer_reasoning_effort": (
             (os.getenv("X_PROCESS_MEDIA_WRITER_REASONING_EFFORT") or "").strip() or None
+        ),
+        "mixed_source_writer_model": (
+            (os.getenv("X_PROCESS_MIXED_SOURCE_WRITER_MODEL") or "").strip() or DEFAULT_DEEPSEEK_FAST_MODEL
+        ),
+        "mixed_source_writer_reasoning_effort": (
+            (os.getenv("X_PROCESS_MIXED_SOURCE_WRITER_REASONING_EFFORT") or "").strip() or "none"
         ),
         "writer_fallback_model": (os.getenv("X_PROCESS_WRITER_FALLBACK_MODEL") or "").strip() or None,
         "writer_fallback_reasoning_effort": (

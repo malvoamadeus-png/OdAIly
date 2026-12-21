@@ -12,6 +12,32 @@ def default_alias_path() -> Path:
     return Path(__file__).resolve().parent / "equities_146_aliases.json"
 
 
+CASE_SENSITIVE_ALIASES: frozenset[str] = frozenset({
+    "apple",
+    "visa",
+    "oracle",
+    "windows",
+    "threads",
+    "llama",
+    "foundry",
+    "slack",
+    "coherent",
+    "confluence",
+    "caterpillar",
+    "snowflake",
+    "firefly",
+    "coke",
+    "uber",
+    "blackberry",
+    "occidental",
+})
+
+_APPLE_NON_COMPANY_FOLLOWERS = (
+    r"(?:orchards?|growers?|harvests?|juice|cider|pies?|farming|farmers?|crops?|"
+    r"trees?|fruits?|vinegar|sauce|blossoms?|industry|varieties|picking|season)"
+)
+
+
 @dataclass(slots=True, frozen=True)
 class MatchResult:
     is_spam: bool
@@ -51,7 +77,9 @@ class EquityAliasMatcher:
                 a = str(alias).strip()
                 if len(a) < 2:
                     continue
-                if len(a) <= 3:
+                if a.lower() == "apple":
+                    parts.append(rf"(?-i:\b{re.escape(a)}\b)(?!\s+{_APPLE_NON_COMPANY_FOLLOWERS}\b)")
+                elif len(a) <= 3 or a.lower() in CASE_SENSITIVE_ALIASES:
                     parts.append(rf"(?-i:\b{re.escape(a)}\b)")
                 else:
                     parts.append(rf"\b{re.escape(a)}\b")

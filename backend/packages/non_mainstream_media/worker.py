@@ -25,6 +25,11 @@ from packages.equity_jury import (
     get_jury_threshold,
     score_remote as score_equity_jury,
 )
+from packages.local_classifier import (
+    decide_mixed_crypto,
+    get_mode as get_local_classifier_mode,
+    predict_remote as predict_local_classifier,
+)
 from packages.local_pipeline.client import LocalPipelineClient
 from .classifier import MixedSourceClassifier, build_mixed_source_classifier
 from . import public_text
@@ -123,6 +128,25 @@ def _env_flag_enabled(name: str, default: bool = True) -> bool:
     return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _get_local_mixed_source_mode() -> str:
+    if (os.getenv("ODAILY_LOCAL_MIXED_SOURCE_MODE") or "").strip():
+        return get_local_classifier_mode("ODAILY_LOCAL_MIXED_SOURCE_MODE")
+    if (os.getenv("ODAILY_LOCAL_CLASSIFIER_URL") or "").strip():
+        return "local"
+    return "off"
+
+
+def _get_local_mixed_crypto_threshold() -> float:
+    raw = (os.getenv("ODAILY_LOCAL_MIXED_CRYPTO_THRESHOLD") or "").strip()
+    if not raw:
+        return 0.55
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.55
+    return max(0.05, min(0.95, value))
+
+
 @dataclass(slots=True)
 class WorkerSnapshot:
     settings: NonMainstreamMediaSettings
@@ -159,13 +183,6 @@ class NonMainstreamMediaWorker:
         self.processing_freshness_window_seconds = DEFAULT_PROCESSING_FRESHNESS_WINDOW_SECONDS
         self._equity_matcher: EquityAliasMatcher | None = None
         self._equity_matcher_lock = threading.Lock()
-        self._equity_crypto_re = re.compile(
-            r"\b(bitcoin|btc|ethereum|eth|crypto|cryptocurrency|cryptocurrencies|stablecoin|stablecoins|"
-            r"usdt|usdc|tether|blockchain|web3|defi|nft|dao|airdrop|token\s+unlock|tge|solana|sol|"
-            r"binance|okx|bybit|kraken|uniswap|hyperliquid|memecoin|meme\s+coin|altcoin|on-chain|onchain|"
-            r"crypto\s+exchange|spot\s+bitcoin|spot\s+ether|cbdc|digital\s+asset|digital\s+assets|xrp|ripple|cardano|dogecoin)\b",
-            re.IGNORECASE,
-        )
         self.worker_id = f"non_mainstream_media-{os.getpid()}"
         self._stop_event = threading.Event()
         self._config_changed = threading.Event()
@@ -724,6 +741,47 @@ class NonMainstreamMediaWorker:
             },
         )
 
+    def _classify_mixed_crypto_local(
+        self,
+        source: NonMainstreamMediaSource,
+        *,
+        title: str,
+        content: str,
+        url: str,
+    ) -> tuple[bool, str, str, dict[str, Any]] | None:
+        mode = _get_local_mixed_source_mode()
+        if mode == "off":
+            return None
+        threshold = _get_local_mixed_crypto_threshold()
+        prediction = predict_local_classifier(
+            "alert_domain",
+            {
+                "title": title or "",
+                "content": (content or "")[:800],
+                "site_key": source.site_key,
+                "site_display_name": source.display_name,
+                "source": "external_media_alert",
+                "source_url": url or "",
+            },
+        )
+        if prediction is None:
+            return None
+        decision = decide_mixed_crypto(prediction, mode=mode, crypto_threshold=threshold)
+        if decision is None:
+            return None
+        is_crypto, reason = decision
+        return (
+            is_crypto,
+            reason,
+            f"local-kd:{prediction.get('model_version')}:alert_domain",
+            {
+                "mode": mode,
+                "threshold": threshold,
+                "probs": prediction.get("probs"),
+                "latency_ms": prediction.get("latency_ms"),
+            },
+        )
+
     def _mark_wire_fingerprint_seen(self, source: NonMainstreamMediaSource, article: ParsedArticle) -> None:
         if source.site_key not in WIRE_SITE_KEYS:
             return
@@ -785,25 +843,135 @@ class NonMainstreamMediaWorker:
         classified_target = None
         if source.source_group == SOURCE_GROUP_MIXED_SOURCE:
             jury_mode = get_jury_mode()
-            if jury_mode in {"shadow", "active"}:
-                with self._equity_matcher_lock:
-                    if self._equity_matcher is None:
-                        self._equity_matcher = EquityAliasMatcher.from_file()
-                    equity_matcher = self._equity_matcher
-                body_head = (article.excerpt or "").strip()
-                if not body_head:
-                    paras = [p.strip() for p in (article.content or "").split("\n") if p.strip()]
-                    body_head = paras[0] if paras else ""
-                    if len(body_head) < 80 and len(paras) > 1:
-                        body_head = f"{body_head} {paras[1]}"
-                body_head = body_head[:700]
-                is_crypto_hint = bool(self._equity_crypto_re.search(f"{article.title}. {body_head}"))
-                if not is_crypto_hint:
+            body_head = (article.excerpt or "").strip()
+            if not body_head:
+                paras = [p.strip() for p in (article.content or "").split("\n") if p.strip()]
+                body_head = paras[0] if paras else ""
+                if len(body_head) < 80 and len(paras) > 1:
+                    body_head = f"{body_head} {paras[1]}"
+            body_head = body_head[:700]
+            if jury_mode == "active":
+                # Strict 2-branch routing for all mixed_source write_flow sites:
+                #   1) Crypto (local alert_domain) -> normal Crypto write_flow
+                #   2) Other -> law-firm spam / 146-equity match -> unmatched directly discarded;
+                #      matched -> 3-model equity jury -> passed direct publish, else discarded.
+                local_mode = _get_local_mixed_source_mode()
+                local_meta: dict[str, Any] | None = None
+                is_crypto = False
+                crypto_reason = ""
+                crypto_model_name = ""
+                if local_mode != "off":
+                    local_crypto = self._classify_mixed_crypto_local(
+                        source,
+                        title=article.title,
+                        content=body_head or article.content,
+                        url=article.canonical_url,
+                    )
+                    if local_crypto is None:
+                        if local_mode == "cascade" and self.mixed_classifier is not None:
+                            try:
+                                classification = self.mixed_classifier.classify_fulltext(
+                                    site_display_name=source.display_name,
+                                    title=article.title,
+                                    content=article.content,
+                                    metadata={
+                                        **article.metadata,
+                                        "categories": article.categories,
+                                        "tags": article.tags,
+                                        "author_names": article.author_names,
+                                    },
+                                )
+                            except Exception as exc:
+                                return "error", f"mixed classification failed: {exc}", counts
+                            is_crypto = classification.target == "crypto"
+                            crypto_reason = classification.reason or ""
+                            crypto_model_name = self.mixed_classifier.model
+                        else:
+                            return "error", "local alert_domain classifier unavailable", counts
+                    else:
+                        is_crypto, crypto_reason, crypto_model_name, local_meta = local_crypto
+                        counts["local_mixed_classified"] = counts.get("local_mixed_classified", 0) + 1
+                        article.metadata["local_mixed_classifier"] = local_meta
+                else:
+                    if self.mixed_classifier is None:
+                        return "error", (self._mixed_classifier_init_error or "mixed source classifier unavailable"), counts
+                    try:
+                        classification = self.mixed_classifier.classify_fulltext(
+                            site_display_name=source.display_name,
+                            title=article.title,
+                            content=article.content,
+                            metadata={
+                                **article.metadata,
+                                "categories": article.categories,
+                                "tags": article.tags,
+                                "author_names": article.author_names,
+                            },
+                        )
+                    except Exception as exc:
+                        return "error", f"mixed classification failed: {exc}", counts
+                    is_crypto = classification.target == "crypto"
+                    crypto_reason = classification.reason or ""
+                    crypto_model_name = self.mixed_classifier.model
+
+                if is_crypto:
+                    counts["classified_crypto"] = counts.get("classified_crypto", 0) + 1
+                    classified_target = "crypto"
+                    article.metadata["classification_model"] = crypto_model_name
+                    article.metadata["classification_input_mode"] = (
+                        f"local_kd_{local_meta['mode']}" if local_meta is not None else "fulltext"
+                    )
+                    if crypto_reason:
+                        article.metadata["classification_reason"] = crypto_reason
+                else:
+                    with self._equity_matcher_lock:
+                        if self._equity_matcher is None:
+                            self._equity_matcher = EquityAliasMatcher.from_file()
+                        equity_matcher = self._equity_matcher
                     match_res = equity_matcher.match(article.title, body_head)
-                    if match_res.is_spam and jury_mode == "active":
+                    if match_res.is_spam:
                         counts["equity_jury_spam_discard"] = counts.get("equity_jury_spam_discard", 0) + 1
+                        counts["classified_discard"] = counts.get("classified_discard", 0) + 1
                         inserted = _mark_seen_item(article.canonical_url, include_fp=True)
                         return ("discard" if inserted else "duplicate"), None, counts
+                    if not match_res.matched:
+                        counts["equity_jury_unmatched_discard"] = counts.get("equity_jury_unmatched_discard", 0) + 1
+                        counts["classified_discard"] = counts.get("classified_discard", 0) + 1
+                        inserted = _mark_seen_item(article.canonical_url, include_fp=True)
+                        return ("discard" if inserted else "duplicate"), None, counts
+                    jury_verdict = score_equity_jury(
+                        title=article.title,
+                        content=body_head,
+                        threshold=get_jury_threshold(),
+                    )
+                    if jury_verdict is None:
+                        return "error", "equity_jury service unavailable", counts
+                    article.metadata["equity_jury"] = {
+                        "matched_tickers": list(match_res.matched_tickers),
+                        **jury_verdict,
+                    }
+                    if bool(jury_verdict.get("passed")):
+                        counts["equity_jury_passed"] = counts.get("equity_jury_passed", 0) + 1
+                        classified_target = "ai"
+                        article.metadata["equity_jury_direct_publish"] = True
+                        article.metadata["classification_model"] = str(jury_verdict.get("model_version") or "equity-jury-v1")
+                        article.metadata["classification_input_mode"] = "headline_first_para"
+                        article.metadata["classification_reason"] = (
+                            f"equity_jury heat={jury_verdict.get('heat')} "
+                            f"votes={jury_verdict.get('votes')}/3 "
+                            f"tickers={','.join(match_res.matched_tickers[:5])}"
+                        )
+                    else:
+                        counts["equity_jury_discard"] = counts.get("equity_jury_discard", 0) + 1
+                        counts["classified_discard"] = counts.get("classified_discard", 0) + 1
+                        inserted = _mark_seen_item(article.canonical_url, include_fp=True)
+                        return ("discard" if inserted else "duplicate"), None, counts
+            else:
+                if jury_mode == "shadow":
+                    with self._equity_matcher_lock:
+                        if self._equity_matcher is None:
+                            self._equity_matcher = EquityAliasMatcher.from_file()
+                        equity_matcher = self._equity_matcher
+                    match_res = equity_matcher.match(article.title, body_head)
                     if match_res.matched:
                         jury_verdict = score_equity_jury(
                             title=article.title,
@@ -815,23 +983,6 @@ class NonMainstreamMediaWorker:
                                 "matched_tickers": list(match_res.matched_tickers),
                                 **jury_verdict,
                             }
-                            if jury_mode == "active":
-                                if bool(jury_verdict.get("passed")):
-                                    counts["equity_jury_passed"] = counts.get("equity_jury_passed", 0) + 1
-                                    classified_target = "ai"
-                                    article.metadata["equity_jury_direct_publish"] = True
-                                    article.metadata["classification_model"] = str(jury_verdict.get("model_version") or "equity-jury-v1")
-                                    article.metadata["classification_input_mode"] = "headline_first_para"
-                                    article.metadata["classification_reason"] = (
-                                        f"equity_jury heat={jury_verdict.get('heat')} "
-                                        f"votes={jury_verdict.get('votes')}/3 "
-                                        f"tickers={','.join(match_res.matched_tickers[:5])}"
-                                    )
-                                else:
-                                    counts["equity_jury_discard"] = counts.get("equity_jury_discard", 0) + 1
-                                    inserted = _mark_seen_item(article.canonical_url, include_fp=True)
-                                    return ("discard" if inserted else "duplicate"), None, counts
-            if classified_target is None:
                 if self.mixed_classifier is None:
                     return "error", (self._mixed_classifier_init_error or "mixed source classifier unavailable"), counts
                 try:

@@ -534,6 +534,152 @@ def test_tv_sse_resolves_official_url_only_for_kept_articles(monkeypatch):
     assert worker.ingest_fast_wire_article("prnewswire_global", kept_art) == "duplicate"
 
 
+def test_mixed_source_strict_two_branch_routing(monkeypatch):
+    monkeypatch.setenv("ODAILY_EQUITY_JURY_MODE", "active")
+    monkeypatch.setenv("ODAILY_LOCAL_CLASSIFIER_URL", "http://127.0.0.1:8788")
+    monkeypatch.delenv("ODAILY_LOCAL_MIXED_SOURCE_MODE", raising=False)
+    monkeypatch.delenv("ODAILY_LOCAL_MIXED_CRYPTO_THRESHOLD", raising=False)
+    site = fetcher.get_site_registry()["business_wire"]
+    repository = InMemoryNonMainstreamMediaRepository()
+    repository.sync_sources([site])
+    src = repository.list_sources()[0]
+    repository.mark_source_seeded(src, [])
+
+    llm_calls: list[str] = []
+    jury_calls: list[str] = []
+
+    class LegacyClassifier:
+        model = "odaily-deepseek-fast"
+
+        def classify_fulltext(self, **kwargs):
+            llm_calls.append(str(kwargs["title"]))
+            raise AssertionError("Legacy 3-class classifier must not be called in strict 2-branch active mode")
+
+    probs_by_title = {
+        "Metalpha Flagship Fund II Bitcoin": 0.988,
+        "Tejas Networks delivers optical transport": 0.163,
+        "NVIDIA Announces Next-Gen Rubin GPU": 0.120,
+        "NVIDIA Updates Campus Cafeteria Menu": 0.080,
+        "Local Service Outage Probe": None,
+    }
+
+    def fake_predict(task_name: str, record: dict[str, object]):
+        assert task_name == "alert_domain"
+        p = probs_by_title[str(record["title"])]
+        if p is None:
+            return None
+        return {
+            "task": task_name,
+            "model_version": "v1-test",
+            "latency_ms": 9.5,
+            "probs": {"crypto": p, "non_crypto": 1.0 - p, "market_analysis": 0.0},
+        }
+
+    def fake_jury(*, title: str, content: str, threshold: float):
+        jury_calls.append(title)
+        if "Rubin GPU" in title:
+            return {
+                "model_version": "equity-jury-v1",
+                "heat": 0.84,
+                "passed": True,
+                "threshold": threshold,
+                "votes": 3,
+                "direction_hint": "positive",
+                "jurors": {},
+                "latency_ms": 50.0,
+            }
+        return {
+            "model_version": "equity-jury-v1",
+            "heat": 0.42,
+            "passed": False,
+            "threshold": threshold,
+            "votes": 0,
+            "direction_hint": "neutral",
+            "jurors": {},
+            "latency_ms": 48.0,
+        }
+
+    monkeypatch.setattr("packages.non_mainstream_media.worker.predict_local_classifier", fake_predict)
+    monkeypatch.setattr("packages.non_mainstream_media.worker.score_equity_jury", fake_jury)
+    worker = NonMainstreamMediaWorker(
+        repository=repository,
+        site_registry={site.site_key: site},
+        mixed_classifier=LegacyClassifier(),
+        enable_tv_sse=False,
+    )
+    worker.load_snapshot()
+    now = datetime.now(UTC)
+
+    def make_article(slug: str, title: str) -> ParsedArticle:
+        url = f"https://markets.financialcontent.com/stocks/article/bizwire-2026-12-21-{slug}/"
+        return ParsedArticle(source_item_id=url, canonical_url=url, title=title, content="Body text.", published_at=now)
+
+    # 1) Crypto (>= 0.55) -> normal Crypto pipeline (non_mainstream_media), no LLM, no jury
+    assert worker.ingest_fast_wire_article("business_wire", make_article("meta", "Metalpha Flagship Fund II Bitcoin")) == "saved"
+    # 2) Non-Crypto (< 0.55) & unmatched 146 equities -> directly discarded, no LLM, no jury
+    assert worker.ingest_fast_wire_article("business_wire", make_article("tejas", "Tejas Networks delivers optical transport")) == "discard"
+    # 3) Non-Crypto (< 0.55) & matched 146 equities & HEAT >= 0.75 -> direct publish (ai_source + equity_jury_direct_publish)
+    assert worker.ingest_fast_wire_article("business_wire", make_article("nvda1", "NVIDIA Announces Next-Gen Rubin GPU")) == "saved"
+    # 4) Non-Crypto (< 0.55) & matched 146 equities & HEAT < 0.75 -> directly discarded
+    assert worker.ingest_fast_wire_article("business_wire", make_article("nvda2", "NVIDIA Updates Campus Cafeteria Menu")) == "discard"
+    # 5) Local alert_domain unavailable in local mode -> error (not marked seen)
+    outage_art = make_article("outage", "Local Service Outage Probe")
+    assert worker.ingest_fast_wire_article("business_wire", outage_art) == "error"
+    assert ("business_wire", outage_art.canonical_url) not in repository.seen
+
+    assert llm_calls == []
+    assert jury_calls == [
+        "NVIDIA Announces Next-Gen Rubin GPU",
+        "NVIDIA Updates Campus Cafeteria Menu",
+    ]
+    assert len(repository.tasks) == 2
+    assert repository.tasks[0]["source"] == "non_mainstream_media"
+    assert repository.tasks[0]["metadata"]["classification_model"] == "local-kd:v1-test:alert_domain"
+    assert repository.tasks[0]["metadata"].get("equity_jury_direct_publish") is None
+
+    assert repository.tasks[1]["source"] == "ai_source"
+    assert repository.tasks[1]["metadata"]["equity_jury_direct_publish"] is True
+    assert repository.tasks[1]["metadata"]["classification_model"] == "equity-jury-v1"
+    assert repository.tasks[1]["metadata"]["equity_jury"]["matched_tickers"] == ["NVDA"]
+
+
+def test_mixed_source_writer_routes_to_deepseek_fast_no_thinking():
+    from types import SimpleNamespace
+    from packages.common.config import XProcessingSettings
+    from packages.x_processing.worker import resolve_writer_model, resolve_writer_reasoning_effort
+
+    settings = XProcessingSettings(
+        writer_model="odaily-deepseek-auditor",
+        writer_reasoning_effort="max",
+        media_writer_reasoning_effort="high",
+    )
+    mixed_crypto_task = SimpleNamespace(
+        source="non_mainstream_media",
+        metadata={"origin_source_group": "mixed_source", "site_key": "prnewswire_global"},
+    )
+    mixed_equity_task = SimpleNamespace(
+        source="ai_source",
+        metadata={"site_key": "business_wire", "equity_jury_direct_publish": True},
+    )
+    crypto_media_task = SimpleNamespace(
+        source="non_mainstream_media",
+        metadata={"source_group": "external_media", "site_key": "coindesk"},
+    )
+    x_task = SimpleNamespace(source="x", metadata={})
+
+    assert resolve_writer_model(mixed_crypto_task, settings) == "odaily-deepseek-fast"
+    assert resolve_writer_reasoning_effort(mixed_crypto_task, settings) == "none"
+
+    assert resolve_writer_model(mixed_equity_task, settings) == "odaily-deepseek-fast"
+    assert resolve_writer_reasoning_effort(mixed_equity_task, settings) == "none"
+
+    assert resolve_writer_model(crypto_media_task, settings) == "odaily-deepseek-auditor"
+    assert resolve_writer_reasoning_effort(crypto_media_task, settings) == "high"
+
+    assert resolve_writer_model(x_task, settings) == "odaily-deepseek-auditor"
+    assert resolve_writer_reasoning_effort(x_task, settings) == "max"
+
+
 def test_routed_sources_run_while_other_source_is_blocked(monkeypatch):
     registry = fetcher.get_site_registry()
     registry = {key: registry[key] for key in ("coindesk", "decrypt", "a16z_crypto_posts")}

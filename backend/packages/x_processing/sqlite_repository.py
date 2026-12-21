@@ -541,8 +541,14 @@ class SQLiteXProcessingRepository:
     ) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE x_task_pipeline SET candidate_id=?, search_result=?, search_completed_at=?, last_error=NULL, updated_at=? WHERE task_id=?", (candidate_id or None, _json(result), _iso(), _iso(), task_id))
-            source = conn.execute("SELECT source FROM tasks WHERE id=?", (task_id,)).fetchone()
-            next_status = "searched" if source and source["source"] in SEARCH_FIRST_SOURCES else "deduped"
+            source = conn.execute("SELECT source, metadata FROM tasks WHERE id=?", (task_id,)).fetchone()
+            meta = _decode(source["metadata"]) if source else {}
+            is_direct_equity = bool(meta.get("equity_jury_direct_publish"))
+            next_status = (
+                "searched"
+                if source and source["source"] in SEARCH_FIRST_SOURCES and not is_direct_equity
+                else "deduped"
+            )
             self._set_task_status(conn, task_id, "written" if ready_to_format else next_status)
             conn.commit()
 

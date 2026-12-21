@@ -14,6 +14,7 @@ from packages.local_classifier.client import (
     decide_alert_bloomberg,
     decide_alert_domain,
     decide_judge,
+    decide_mixed_crypto,
     get_mode,
     predict_remote,
 )
@@ -104,10 +105,29 @@ def test_predict_remote_fails_open_and_raw_output() -> None:
     assert parsed["_local_kd"]["model_version"] == "v1"
 
 
+def test_decide_mixed_crypto_modes() -> None:
+    thr = {"keep_high": 0.76, "discard_low": 0.10}
+    p_at_cut = {"probs": {"crypto": 0.55}, "thresholds": thr}
+    p_below_cut = {"probs": {"crypto": 0.549}, "thresholds": thr}
+    p_high = {"probs": {"crypto": 0.988}, "thresholds": thr}
+    p_low = {"probs": {"crypto": 0.089}, "thresholds": thr}
+
+    assert decide_mixed_crypto(p_at_cut, mode="local")[0] is True
+    assert decide_mixed_crypto(p_below_cut, mode="local")[0] is False
+    assert decide_mixed_crypto(p_below_cut, mode="local", crypto_threshold=0.50)[0] is True
+
+    assert decide_mixed_crypto(p_high, mode="cascade")[0] is True
+    assert decide_mixed_crypto(p_low, mode="cascade")[0] is False
+    assert decide_mixed_crypto(p_at_cut, mode="cascade") is None
+
+    assert decide_mixed_crypto(p_high, mode="off") is None
+
+
 if __name__ == "__main__":
     test_features_alignment_and_dimensions()
     test_decide_alert_domain_modes()
     test_decide_alert_bloomberg_modes()
     test_decide_judge_cascade_and_local()
+    test_decide_mixed_crypto_modes()
     test_predict_remote_fails_open_and_raw_output()
     print("ALL local_classifier tests PASSED")

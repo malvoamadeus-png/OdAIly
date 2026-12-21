@@ -1249,8 +1249,14 @@ class PostgresXProcessingRepository:
                 """,
                 (candidate_id, self._Jsonb(result), task_id),
             )
-            task = conn.execute("SELECT source FROM tasks WHERE id = %s", (task_id,)).fetchone()
-            next_status = "searched" if task and task.get("source") in SEARCH_FIRST_SOURCES else "deduped"
+            task = conn.execute("SELECT source, metadata FROM tasks WHERE id = %s", (task_id,)).fetchone()
+            meta = (task.get("metadata") or {}) if task else {}
+            is_direct_equity = bool(meta.get("equity_jury_direct_publish"))
+            next_status = (
+                "searched"
+                if task and task.get("source") in SEARCH_FIRST_SOURCES and not is_direct_equity
+                else "deduped"
+            )
             self._set_task_status(conn, task_id, "written" if ready_to_format else next_status)
 
     def list_odaily_reference_documents(self, *, since: datetime) -> list[SearchDocument]:
@@ -2037,7 +2043,12 @@ class InMemoryXProcessingRepository:
             }
         )
         task = self.tasks[task_id]
-        next_status = "searched" if task.source in SEARCH_FIRST_SOURCES else "deduped"
+        is_direct_equity = bool((task.metadata or {}).get("equity_jury_direct_publish"))
+        next_status = (
+            "searched"
+            if task.source in SEARCH_FIRST_SOURCES and not is_direct_equity
+            else "deduped"
+        )
         self._set_status(task_id, "written" if ready_to_format else next_status)
 
     def list_odaily_reference_documents(self, *, since: datetime) -> list[SearchDocument]:

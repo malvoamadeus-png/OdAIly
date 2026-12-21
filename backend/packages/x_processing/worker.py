@@ -1367,6 +1367,7 @@ class XProcessingWorker:
             subject_names=load_known_title_subject_names(),
         )
         include_priority = task.source == EVENT_TRACKING_SOURCE
+        writer_model = resolve_writer_model(task, self.settings)
         reasoning_effort = resolve_writer_reasoning_effort(task, self.settings)
         input_prompt = build_structured_writer_prompt(
             task=task,
@@ -1381,14 +1382,14 @@ class XProcessingWorker:
             rule_evidence={
                 "template_key": prompt.template_key, "version_id": prompt.id, "version_number": prompt.version_number,
                 "content": prompt.content, "feature_mode_enabled": prompt.feature_mode_enabled,
-                "feature_mode_text": prompt.feature_mode_text, "model": self.settings.writer_model,
+                "feature_mode_text": prompt.feature_mode_text, "model": writer_model,
                 "reasoning_effort": reasoning_effort,
                 "schema": EVENT_TRACKING_WRITER_JSON_SCHEMA if include_priority else WRITER_JSON_SCHEMA,
             },
         )
         write_result = generate_text_with_fallback(
             self._get_ai_client(),
-            primary_model=self.settings.writer_model,
+            primary_model=writer_model,
             prompt=input_prompt,
             text_format=EVENT_TRACKING_WRITER_JSON_SCHEMA if include_priority else WRITER_JSON_SCHEMA,
             reasoning_effort=reasoning_effort,
@@ -2161,9 +2162,39 @@ def is_non_x_media_writer_task(task: TaskRecord) -> bool:
     return is_non_mainstream_media_task(task) or is_ai_source_task(task) or is_mainstream_media_task(task)
 
 
+MIXED_SOURCE_SITE_KEYS = frozenset({
+    "businessinsider_latest",
+    "treasury_press_releases",
+    "prnewswire_apac",
+    "prnewswire_global",
+    "business_wire",
+    "globenewswire",
+    "bloomberg_news",
+})
+
+
+def is_mixed_source_task(task: TaskRecord) -> bool:
+    meta = task.metadata or {}
+    group = str(meta.get("origin_source_group") or meta.get("source_group") or "").strip().lower()
+    if group == "mixed_source":
+        return True
+    if bool(meta.get("equity_jury_direct_publish")):
+        return True
+    site_key = str(meta.get("site_key") or "").strip().lower()
+    return site_key in MIXED_SOURCE_SITE_KEYS
+
+
+def resolve_writer_model(task: TaskRecord, settings: XProcessingSettings) -> str:
+    if is_mixed_source_task(task) and settings.mixed_source_writer_model:
+        return settings.mixed_source_writer_model
+    return settings.writer_model
+
+
 def resolve_writer_reasoning_effort(task: TaskRecord, settings: XProcessingSettings) -> str:
     if task.source == HYPERLIQUID_SOURCE:
         return settings.hyperliquid_writer_reasoning_effort
+    if is_mixed_source_task(task) and settings.mixed_source_writer_reasoning_effort:
+        return settings.mixed_source_writer_reasoning_effort
     if is_non_x_media_writer_task(task) and settings.media_writer_reasoning_effort:
         return settings.media_writer_reasoning_effort
     return settings.writer_reasoning_effort

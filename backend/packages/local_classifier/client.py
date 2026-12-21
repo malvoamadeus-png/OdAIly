@@ -11,9 +11,9 @@ VALID_MODES = {"off", "cascade", "local"}
 BLOOMBERG_CATEGORY_ORDER = ("crypto", "trump", "ai")
 
 
-def get_mode(env_name: str) -> str:
-    raw = (os.getenv(env_name) or "off").strip().lower()
-    return raw if raw in VALID_MODES else "off"
+def get_mode(env_name: str, *, default: str = "off") -> str:
+    raw = (os.getenv(env_name) or default).strip().lower()
+    return raw if raw in VALID_MODES else default
 
 
 def get_server_url() -> str:
@@ -151,6 +151,32 @@ def decide_judge(
                 best_route, best_raw = _pick_best(probs, keep_routes)
                 if (best_raw / keep_sum) >= route_min:
                     return best_route, "none"
+        return None
+    return None
+
+
+def decide_mixed_crypto(
+    prediction: dict[str, Any],
+    *,
+    mode: str,
+    crypto_threshold: float | None = None,
+) -> tuple[bool, str] | None:
+    """Return (is_crypto, reason) for mixed-source binary routing via alert_domain, or None to fall back."""
+    probs = prediction.get("probs") or {}
+    thr = prediction.get("thresholds") or {}
+    p_crypto = float(probs.get("crypto", 0.0))
+    cut = float(0.55 if crypto_threshold is None else crypto_threshold)
+    if mode == "local":
+        if p_crypto >= cut:
+            return True, f"local_kd alert_domain crypto (p={p_crypto:.3f} >= {cut:.2f})"
+        return False, f"local_kd alert_domain non_crypto (p={p_crypto:.3f} < {cut:.2f})"
+    if mode == "cascade":
+        keep_high = float(thr.get("keep_high", 0.76))
+        discard_low = float(thr.get("discard_low", 0.10))
+        if p_crypto >= keep_high:
+            return True, f"local_kd alert_domain crypto (p={p_crypto:.3f} >= {keep_high:.2f})"
+        if p_crypto <= discard_low:
+            return False, f"local_kd alert_domain non_crypto (p={p_crypto:.3f} <= {discard_low:.2f})"
         return None
     return None
 
