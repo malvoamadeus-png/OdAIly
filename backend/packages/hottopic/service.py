@@ -445,7 +445,7 @@ class HotTopicService:
             try:
                 visible_merge_reviewer = TopicVisibleMergeReviewer(
                     os.getenv("HOTTOPIC_TOPIC_MERGE_MODEL") or configured_review_model,
-                    fallback_model=configured_review_fallback,
+                    fallback_model=os.getenv("HOTTOPIC_TOPIC_MERGE_FALLBACK_MODEL") or configured_review_fallback,
                     reasoning_effort=os.getenv("HOTTOPIC_TOPIC_MERGE_REASONING_EFFORT") or "high",
                     timeout=float(os.getenv("HOTTOPIC_TOPIC_MERGE_TIMEOUT_SECONDS") or "300"),
                 )

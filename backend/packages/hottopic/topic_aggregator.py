@@ -4855,6 +4855,21 @@ class TopicEventMergeReviewer(TopicClaimReviewer):
 class TopicVisibleMergeReviewer(TopicClaimReviewer):
     """Two-stage editorial review of the complete visible topic list."""
 
+    def _call_with_fallback(self, prompt: str) -> list[dict[str, Any]]:
+        primary_error: Exception | None = None
+        for model in dict.fromkeys((self.model, self.fallback_model)):
+            if not model:
+                continue
+            try:
+                return self._call_model(model, prompt)
+            except Exception as exc:
+                if primary_error is None:
+                    primary_error = exc
+        assert primary_error is not None
+        raise RuntimeError(
+            f"HotTopic visible merge review models failed: {type(primary_error).__name__}: {primary_error}"
+        ) from primary_error
+
     def propose(self, cards: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         prompt = (
             "你是新闻编辑。请从全部热点卡片中找出可能属于同一个读者眼中的新闻话题的卡片组。"
@@ -4866,7 +4881,7 @@ class TopicVisibleMergeReviewer(TopicClaimReviewer):
             "无候选则 reviews 为空数组。\n全部可见卡片："
             f"{json.dumps(list(cards), ensure_ascii=False)}"
         )
-        return self._call_model(self.model, prompt)
+        return self._call_with_fallback(prompt)
 
     def review(self, cards: Sequence[dict[str, Any]]) -> dict[str, Any]:
         prompt = (
@@ -4882,7 +4897,7 @@ class TopicVisibleMergeReviewer(TopicClaimReviewer):
             "\n待复核组："
             f"{json.dumps(list(cards), ensure_ascii=False)}"
         )
-        reviews = self._call_model(self.model, prompt)
+        reviews = self._call_with_fallback(prompt)
         if len(reviews) != 1 or set(reviews[0].get("ids", [])) != {card["id"] for card in cards}:
             raise ValueError("incomplete visible topic group review")
         if reviews[0].get("decision") not in {"merge", "separate"}:
@@ -5047,7 +5062,18 @@ class ModelBriefWriter:
             f"两侧证据 ID：{json.dumps(editorial_guidance.get('evidence_claim_ids', {}), ensure_ascii=False)}\n"
             f"原始证据：{json.dumps(payload, ensure_ascii=False)}"
         )
-        return self._write_with_model(self.model, revision_prompt, topic, evidence)
+        try:
+            return self._write_with_model(self.model, revision_prompt, topic, evidence)
+        except Exception as primary_error:
+            if not self.fallback_model or self.fallback_model == self.model:
+                raise
+            try:
+                return self._write_with_model(self.fallback_model, revision_prompt, topic, evidence)
+            except Exception as fallback_error:
+                raise RuntimeError(
+                    f"HotTopic brief revision models failed: primary={type(primary_error).__name__}: {primary_error}; "
+                    f"fallback={type(fallback_error).__name__}: {fallback_error}"
+                ) from fallback_error
 
     def _write_with_model(
         self,
