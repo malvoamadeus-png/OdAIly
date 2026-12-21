@@ -15,6 +15,7 @@ from packages.non_mainstream_media.telegram_discovery import TelegramDiscoveryWo
 from packages.non_mainstream_media.tradingview_wire_sse import (
     parse_tradingview_wire_story,
     render_tradingview_ast_description,
+    resolve_official_wire_url,
 )
 from packages.non_mainstream_media.worker import (
     NonMainstreamMediaWorker,
@@ -403,6 +404,134 @@ def test_next_wire_poll_delay_aligns_to_minute_pulses():
     assert next_wire_poll_delay_seconds(15, now_epoch=60.0) == pytest.approx(4.0)
     # Tiny test interval preserved
     assert next_wire_poll_delay_seconds(0.05, now_epoch=60.0) == pytest.approx(0.05)
+
+
+def test_resolve_official_wire_url_for_prnewswire_and_business_wire():
+    target_title = "Metalpha Eyes Encore Success with Launch of Flagship Fund II"
+    uk_link = "https://www.prnewswire.co.uk/news-releases/metalpha-302972648.html"
+    com_link = "https://www.prnewswire.com/news-releases/metalpha-302972648.html"
+
+    def fake_prn_fetch(url: str) -> str:
+        if "prnewswire.co.uk" in url:
+            return f"<rss><channel><item><title>{target_title}</title><link>{uk_link}</link></item></channel></rss>"
+        if "sitemap-news.xml" in url:
+            return (
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
+                'xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">'
+                f"<url><loc>{com_link}</loc><news:news><news:title>{target_title}</news:title></news:news></url></urlset>"
+            )
+        return "<rss><channel></channel></rss>"
+
+    assert resolve_official_wire_url("prnewswire", target_title, fetch_text=fake_prn_fetch) == com_link
+
+    # Fallback to StockAnalysis __data.json when official RSS/sitemap miss
+    def fake_sa_only_fetch(url: str) -> str:
+        if "press-releases/__data.json" in url:
+            return json.dumps({
+                "nodes": [
+                    {},
+                    {"data": [
+                        {"data": 1},
+                        [2],
+                        {"title": 3, "source": 4, "url": 5},
+                        target_title,
+                        "PR Newswire",
+                        "/news/pr/374672-metalpha/",
+                    ]},
+                ]
+            })
+        if "/news/pr/374672-metalpha/__data.json" in url:
+            return json.dumps({
+                "nodes": [
+                    {},
+                    {"data": [
+                        {"release": 1},
+                        {"source": 2},
+                        {"url": 3},
+                        com_link,
+                    ]},
+                ]
+            })
+        return "<rss><channel></channel></rss>"
+
+    assert resolve_official_wire_url("prnewswire", target_title, fetch_text=fake_sa_only_fetch) == com_link
+
+    # Business Wire resolution via FinancialContent article HTML
+    bw_title = "Altria Announces Further Improved Possible Offer"
+    fc_article = "https://markets.financialcontent.com/stocks/article/bizwire-2026-12-21-altria"
+    bw_official = "https://www.businesswire.com/news/home/20261220907767/en/"
+
+    def fake_bw_fetch(url: str) -> str:
+        if url.endswith("/stocks/news/bizwire"):
+            return f'<div class="headline"><div class="title"><a href="{fc_article}">{bw_title}</a></div></div>'
+        if url == fc_article:
+            return f'<html><body><a href="{bw_official}">View source on Business Wire</a></body></html>'
+        raise RuntimeError(url)
+
+    assert resolve_official_wire_url("business_wire", bw_title, fetch_text=fake_bw_fetch) == bw_official
+
+
+def test_tv_sse_resolves_official_url_only_for_kept_articles(monkeypatch):
+    registry = {key: fetcher.get_site_registry()[key] for key in ("prnewswire_global", "prnewswire_apac")}
+    repository = InMemoryNonMainstreamMediaRepository()
+    repository.sync_sources(list(registry.values()))
+    for src in repository.list_sources():
+        repository.mark_source_seeded(src, [])
+
+    class SelectiveClassifier:
+        model = "test-classifier"
+
+        def classify_fulltext(self, **kwargs):
+            target = "discard" if "Skip" in str(kwargs["title"]) else "crypto"
+            return MixedClassificationResult(target=target, reason="test")
+
+    resolve_calls: list[tuple[str, str]] = []
+    official_url = "https://www.prnewswire.com/news-releases/metalpha-302972648.html"
+
+    def fake_resolve(provider_id: str, title: str, **_kwargs):
+        resolve_calls.append((provider_id, title))
+        return official_url
+
+    monkeypatch.setattr("packages.non_mainstream_media.worker.resolve_official_wire_url", fake_resolve)
+    worker = NonMainstreamMediaWorker(
+        repository=repository,
+        site_registry=registry,
+        mixed_classifier=SelectiveClassifier(),
+        enable_tv_sse=False,
+    )
+    worker.load_snapshot()
+    now = datetime.now(UTC)
+
+    discard_tv = "https://www.tradingview.com/news/prnewswire:111:0-skip-story/"
+    discard_art = ParsedArticle(
+        source_item_id=discard_tv,
+        canonical_url=discard_tv,
+        title="Skip Unrelated Release Story",
+        content="General corporate news.",
+        published_at=now,
+        metadata={"capture_route": "tradingview_sse", "tv_provider": "prnewswire", "tv_story_id": "prnewswire:111:0"},
+    )
+    assert worker.ingest_fast_wire_article("prnewswire_global", discard_art) == "discard"
+    assert resolve_calls == []
+
+    kept_tv = "https://www.tradingview.com/news/prnewswire:222:0-metalpha-btc/"
+    kept_art = ParsedArticle(
+        source_item_id=kept_tv,
+        canonical_url=kept_tv,
+        title="Metalpha Launches Flagship Fund II for Bitcoin",
+        content="Bitcoin fund announcement.",
+        published_at=now,
+        metadata={"capture_route": "tradingview_sse", "tv_provider": "prnewswire", "tv_story_id": "prnewswire:222:0"},
+    )
+    assert worker.ingest_fast_wire_article("prnewswire_global", kept_art) == "saved"
+    assert resolve_calls == [("prnewswire", kept_art.title)]
+    saved_task = repository.tasks[0]
+    assert saved_task["source_url"] == official_url + "/"
+    assert saved_task["metadata"]["tv_story_url"] == kept_tv
+    assert saved_task["metadata"]["official_url_resolved"] is True
+    assert ("prnewswire_global", official_url + "/") in repository.seen
+    assert ("prnewswire_global", kept_tv) in repository.seen
+    assert worker.ingest_fast_wire_article("prnewswire_global", kept_art) == "duplicate"
 
 
 def test_routed_sources_run_while_other_source_is_blocked(monkeypatch):

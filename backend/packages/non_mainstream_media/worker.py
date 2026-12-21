@@ -36,6 +36,7 @@ from .fetcher import (
     get_last_proxy_used_in_context,
     get_site_registry,
     merge_discovery_pages,
+    normalize_url,
     proxy_pool_context,
 )
 from .models import (
@@ -47,7 +48,7 @@ from .models import (
     SiteDefinition,
     SourceRunStats,
 )
-from .tradingview_wire_sse import TradingViewWireSSEListener
+from .tradingview_wire_sse import TradingViewWireSSEListener, resolve_official_wire_url
 from .repository import (
     NonMainstreamMediaRepository,
     alert_only_task_source,
@@ -746,6 +747,7 @@ class NonMainstreamMediaWorker:
     ) -> tuple[str, str | None, dict[str, int]]:
         counts: dict[str, int] = {}
         is_wire = source.site_key in WIRE_SITE_KEYS
+        original_tv_url: str | None = None
 
         def _mark_seen_item(item_id: str, *, include_fp: bool = False) -> bool:
             if is_wire:
@@ -753,6 +755,8 @@ class NonMainstreamMediaWorker:
                     inserted = self.repository.mark_seen(source, item_id, seeded=False)
                     if page_source_item_id and page_source_item_id != item_id:
                         self.repository.mark_seen(source, page_source_item_id, seeded=False)
+                    if original_tv_url and original_tv_url != item_id:
+                        self.repository.mark_seen(source, original_tv_url, seeded=False)
                     if include_fp:
                         self._mark_wire_fingerprint_seen(source, article)
                     return inserted
@@ -863,6 +867,29 @@ class NonMainstreamMediaWorker:
         ):
             _mark_seen_item(article.canonical_url, include_fp=True)
             return "excluded", None, counts
+
+        if (
+            article.metadata.get("capture_route") == "tradingview_sse"
+            and urlparse(article.canonical_url).netloc.lower().endswith("tradingview.com")
+        ):
+            provider_id = str(article.metadata.get("tv_provider") or "").strip().lower()
+            try:
+                resolved_url = resolve_official_wire_url(provider_id, article.title)
+            except Exception:
+                resolved_url = None
+            if resolved_url:
+                official_url = normalize_url(resolved_url)
+                original_tv_url = article.canonical_url
+                article = replace(
+                    article,
+                    source_item_id=official_url,
+                    canonical_url=official_url,
+                    metadata={
+                        **article.metadata,
+                        "tv_story_url": original_tv_url,
+                        "official_url_resolved": True,
+                    },
+                )
 
         if is_wire:
             with self._wire_dedup_lock:

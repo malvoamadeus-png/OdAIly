@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
+import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
+from bs4 import BeautifulSoup
 
 from .fetcher import (
     clean_body_text,
@@ -24,6 +27,16 @@ TV_NEWS_FLOW_URL = "https://news-mediator.tradingview.com/news-flow/v2/news"
 TV_SSE_CHANNEL_BASE_URL = "https://notifications.tradingview.com/news/channel"
 TV_STORY_URL = "https://news-headlines.tradingview.com/v2/story"
 TV_WIRE_PROVIDERS = ("business_wire", "globenewswire", "prnewswire")
+PRN_RESOLVE_RSS_URLS = (
+    "https://www.prnewswire.com/rss/news-releases-list.rss",
+    "https://www.prnewswire.com/apac/rss/news-releases-list.rss",
+    "https://www.prnewswire.co.uk/rss/news-releases-list.rss",
+)
+PRN_RESOLVE_SITEMAP_URL = "https://www.prnewswire.com/sitemap-news.xml?page=1"
+FC_BIZWIRE_LIST_URL = "https://markets.financialcontent.com/stocks/news/bizwire"
+STOCKANALYSIS_PR_DATA_URL = "https://stockanalysis.com/news/press-releases/__data.json"
+_BW_OFFICIAL_URL_RE = re.compile(r"https://www\.businesswire\.com/news/home/\d+/[^/\"'\s<>]+/?")
+_TITLE_NORM_RE = re.compile(r"[\W_]+")
 TV_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -166,6 +179,176 @@ def parse_tradingview_wire_story(
         },
     )
     return target_site_key, article
+
+
+def _norm_wire_title(title: str | None) -> str:
+    return _TITLE_NORM_RE.sub("", (title or "").casefold())[:64]
+
+
+def _decode_sveltekit_data(node_data: list[Any]) -> Any:
+    def _resolve(val: Any, depth: int = 0) -> Any:
+        if depth > 6:
+            return val
+        if isinstance(val, int) and not isinstance(val, bool) and 0 <= val < len(node_data):
+            return _resolve(node_data[val], depth + 1)
+        if isinstance(val, list):
+            return [_resolve(item, depth + 1) for item in val]
+        if isinstance(val, dict):
+            return {key: _resolve(item, depth + 1) for key, item in val.items()}
+        return val
+
+    if not node_data:
+        return {}
+    return _resolve(node_data[0])
+
+
+def _extract_rss_title_links(xml_text: str) -> list[tuple[str, str]]:
+    root = ET.fromstring(xml_text)
+    pairs: list[tuple[str, str]] = []
+    for item in root.findall(".//item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        if title and link:
+            pairs.append((title, link))
+    return pairs
+
+
+def _extract_sitemap_title_links(xml_text: str) -> list[tuple[str, str]]:
+    root = ET.fromstring(xml_text)
+    pairs: list[tuple[str, str]] = []
+    for entry in root.findall("{*}url"):
+        link = (entry.findtext("{*}loc") or "").strip()
+        title = (entry.findtext("{*}news/{*}title") or "").strip()
+        if title and link:
+            pairs.append((title, link))
+    return pairs
+
+
+def _host_matches_suffix(url: str, suffix: str) -> bool:
+    host = urlparse(url).netloc.lower()
+    return host == suffix or host.endswith(f".{suffix}")
+
+
+def _resolve_via_stockanalysis(
+    title_norm: str,
+    expected_source_name: str,
+    allowed_host_suffix: str,
+    fetch_text: Callable[[str], str],
+) -> str | None:
+    try:
+        listing_obj = json.loads(fetch_text(STOCKANALYSIS_PR_DATA_URL))
+        nodes = listing_obj.get("nodes") or []
+        node_data = nodes[1].get("data") if len(nodes) > 1 and isinstance(nodes[1], dict) else None
+        if not isinstance(node_data, list):
+            return None
+        decoded = _decode_sveltekit_data(node_data)
+        items = decoded.get("data") if isinstance(decoded, dict) else None
+        if not isinstance(items, list):
+            return None
+        match_path: str | None = None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("source") != expected_source_name:
+                continue
+            if _norm_wire_title(str(item.get("title") or "")) == title_norm:
+                candidate_path = str(item.get("url") or "").strip()
+                if candidate_path.startswith("/"):
+                    match_path = candidate_path
+                    break
+        if not match_path:
+            return None
+        detail_url = f"https://stockanalysis.com{match_path}__data.json"
+        detail_obj = json.loads(fetch_text(detail_url))
+        detail_nodes = detail_obj.get("nodes") or []
+        detail_data = detail_nodes[1].get("data") if len(detail_nodes) > 1 and isinstance(detail_nodes[1], dict) else None
+        if not isinstance(detail_data, list):
+            return None
+        detail_decoded = _decode_sveltekit_data(detail_data)
+        release = detail_decoded.get("release") if isinstance(detail_decoded, dict) else None
+        source = release.get("source") if isinstance(release, dict) else None
+        official_url = str((source or {}).get("url") or "").strip() if isinstance(source, dict) else ""
+        if official_url and urlparse(official_url).scheme in {"http", "https"} and _host_matches_suffix(official_url, allowed_host_suffix):
+            return official_url
+    except Exception:
+        return None
+    return None
+
+
+def resolve_official_wire_url(
+    provider_id: str,
+    title: str,
+    *,
+    timeout_seconds: float = 4.0,
+    fetch_text: Callable[[str], str] | None = None,
+) -> str | None:
+    """Resolve TradingView PR Newswire / Business Wire stories back to official wire URLs."""
+    target = _norm_wire_title(title)
+    if len(target) < 8:
+        return None
+
+    def _default_fetch(url: str) -> str:
+        resp = requests.get(url, headers=TV_HEADERS, timeout=(3.0, timeout_seconds))
+        resp.raise_for_status()
+        return resp.text
+
+    reader = fetch_text or _default_fetch
+    normalized_provider = (provider_id or "").strip().lower()
+
+    if normalized_provider == "prnewswire":
+        tasks: list[tuple[str, Callable[[str], list[tuple[str, str]]]]] = [
+            *((url, _extract_rss_title_links) for url in PRN_RESOLVE_RSS_URLS),
+            (PRN_RESOLVE_SITEMAP_URL, _extract_sitemap_title_links),
+        ]
+        matches: list[str] = []
+        try:
+            with ThreadPoolExecutor(max_workers=len(tasks), thread_name_prefix="prn-resolve") as pool:
+                futures = [(url, parser, pool.submit(reader, url)) for url, parser in tasks]
+                for _url, parser, future in futures:
+                    try:
+                        for item_title, link in parser(future.result()):
+                            if _norm_wire_title(item_title) != target:
+                                continue
+                            if _host_matches_suffix(link, "prnewswire.com") or _host_matches_suffix(link, "prnewswire.co.uk"):
+                                matches.append(link)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        if matches:
+            for link in matches:
+                if _host_matches_suffix(link, "prnewswire.com"):
+                    return link
+            return matches[0]
+        return _resolve_via_stockanalysis(target, "PR Newswire", "prnewswire.com", reader)
+
+    if normalized_provider == "business_wire":
+        fc_article_url: str | None = None
+        try:
+            soup = BeautifulSoup(reader(FC_BIZWIRE_LIST_URL), "html.parser")
+            for anchor in soup.select("div.headline .title a[href]"):
+                href = str(anchor.get("href") or "").strip()
+                if "/stocks/article/bizwire-" not in href:
+                    continue
+                if _norm_wire_title(anchor.get_text(" ", strip=True)) == target:
+                    fc_article_url = urljoin(FC_BIZWIRE_LIST_URL, href)
+                    break
+        except Exception:
+            fc_article_url = None
+        if fc_article_url:
+            try:
+                article_html = reader(fc_article_url)
+                found = _BW_OFFICIAL_URL_RE.search(article_html)
+                if found:
+                    return found.group(0)
+            except Exception:
+                pass
+        sa_url = _resolve_via_stockanalysis(target, "Business Wire", "businesswire.com", reader)
+        if sa_url:
+            return sa_url
+        return fc_article_url
+
+    return None
 
 
 class TradingViewWireSSEListener:
