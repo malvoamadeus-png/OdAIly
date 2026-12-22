@@ -162,21 +162,37 @@ def test_business_wire_uses_single_page_wire_only_list_and_full_body(monkeypatch
 
 def test_globenewswire_uses_official_rss_host_and_keeps_original_identity(monkeypatch):
     calls = []
+    gnw_fc_url = "https://markets.financialcontent.com/stocks/article/gnwcq-2026-12-20-sample-fc-release/"
+    fc_html = f'''<div class="headline"><div class="title"><a href="{gnw_fc_url}">Sample FC release</a></div></div>
+    <div class="headline"><div class="title"><a href="{BW_URL}">Other wire</a></div></div>'''
     rss = f'''<rss><channel><item><title>Sample release</title><link>{GN_URL.rstrip('/')}</link>
     <pubDate>Sun, 20 Dec 2026 06:00:00 GMT</pubDate><description>Only a summary.</description></item></channel></rss>'''
     actual_url = GN_URL.replace("www.globenewswire.com", "rss.globenewswire.com")
 
     def read(url, **kwargs):
         calls.append(url)
+        if url == fetcher.GLOBENEWSWIRE_FC_LIST_URL:
+            return fc_html
+        if "/stocks/article/gnwcq-" in url:
+            return wire_article_html(gnw_fc_url)
         return wire_article_html(actual_url) if "/news-release/" in url else rss
 
     monkeypatch.setattr(fetcher, "fetch_routed_payload", read)
     site = fetcher.get_site_registry()["globenewswire"]
     assert site.source_group == "mixed_source" and site.pipeline_mode == "write_flow" and site.interval_seconds == 10
     pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
-    assert len(calls) == 5 and all("?_=" in url for url in calls)
-    assert [page.detail_url for page in pages] == [GN_URL]
-    article = fetcher.fetch_article(site, pages[0], timeout_seconds=1)
+    rss_calls = [url for url in calls if "rss.globenewswire.com" in url]
+    assert fetcher.GLOBENEWSWIRE_FC_LIST_URL in calls
+    assert len(rss_calls) == 5 and all("?_=" in url for url in rss_calls)
+    pages_by_url = {page.detail_url: page for page in pages}
+    assert set(pages_by_url) == {gnw_fc_url, GN_URL}
+
+    fc_article = fetcher.fetch_article(site, pages_by_url[gnw_fc_url], timeout_seconds=1)
+    assert fc_article.canonical_url == gnw_fc_url and fc_article.source_item_id == gnw_fc_url
+    assert fc_article.content == "Actual release. Revenue 42 million"
+    assert fc_article.metadata["capture_route"] == "financialcontent_gnwcq"
+
+    article = fetcher.fetch_article(site, pages_by_url[GN_URL], timeout_seconds=1)
     assert article.canonical_url == GN_URL and article.source_item_id == GN_URL
     assert article.content == "Actual release. Revenue 42 million"
     assert article.metadata["content_source_url"] == actual_url.rstrip("/")
@@ -191,7 +207,77 @@ def test_globenewswire_uses_official_rss_host_and_keeps_original_identity(monkey
 
     monkeypatch.setattr(fetcher, "fetch_routed_payload", lambda *args, **kwargs: wire_article_html(actual_url.replace("3424804", "3424805")))
     with pytest.raises(RuntimeError, match="canonical mismatch"):
-        fetcher.fetch_article(site, pages[0], timeout_seconds=1)
+        fetcher.fetch_article(site, pages_by_url[GN_URL], timeout_seconds=1)
+
+
+def test_globenewswire_discovery_isolates_fc_failure_from_rss(monkeypatch):
+    rss = f'''<rss><channel><item><title>Sample release</title><link>{GN_URL.rstrip('/')}</link>
+    <pubDate>Sun, 20 Dec 2026 06:00:00 GMT</pubDate><description>Summary.</description></item></channel></rss>'''
+
+    def read(url, **kwargs):
+        if url == fetcher.GLOBENEWSWIRE_FC_LIST_URL:
+            raise RuntimeError("financialcontent temporary error")
+        return rss
+
+    monkeypatch.setattr(fetcher, "fetch_routed_payload", read)
+    site = fetcher.get_site_registry()["globenewswire"]
+    pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
+    assert [page.detail_url for page in pages] == [GN_URL]
+
+
+def test_tv_sse_retries_404_once_and_does_not_retry_410(monkeypatch):
+    import threading
+    import requests
+    from packages.non_mainstream_media import tradingview_wire_sse as tv_sse
+
+    class _FakeResp:
+        def __init__(self, status_code, payload=None):
+            self.status_code = status_code
+            self._payload = payload or {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                err = requests.HTTPError(f"{self.status_code} error")
+                err.response = self
+                raise err
+
+        def json(self):
+            return self._payload
+
+    calls = []
+    emitted = []
+    monkeypatch.setattr(tv_sse, "_STORY_404_RETRY_DELAY_SECONDS", 0.01)
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        if "gnw-retry" in url and len(calls) == 1:
+            return _FakeResp(404)
+        if "gnw-retry" in url:
+            return _FakeResp(
+                200,
+                {
+                    "id": "globenewswire:gnw-retry:0",
+                    "provider": {"id": "globenewswire"},
+                    "title": "Sample GNW Release",
+                    "published": int(NOW.timestamp()),
+                    "link": GN_URL.rstrip("/"),
+                    "shortDescription": "A" * 140,
+                },
+            )
+        return _FakeResp(410)
+
+    monkeypatch.setattr(tv_sse.requests, "get", fake_get)
+    listener = tv_sse.TradingViewWireSSEListener(
+        on_article=lambda site_key, article: emitted.append((site_key, article)),
+        stop_event=threading.Event(),
+    )
+    listener._fetch_and_emit("globenewswire:gnw-retry:0")
+    assert len(calls) == 2
+    assert len(emitted) == 1 and emitted[0][0] == "globenewswire"
+
+    calls.clear()
+    listener._fetch_and_emit("prnewswire:cancelled:0")
+    assert len(calls) == 1
 
 
 def test_prnewswire_global_discovery_and_article_fetch(monkeypatch):

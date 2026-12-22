@@ -51,6 +51,7 @@ _CONTAINER_TYPES = frozenset({"root", "ul", "ol", "table", "tbody", "thead", "tf
 _CELL_TYPES = frozenset({"td", "th"})
 _BACKOFF_SCHEDULE_SECONDS = (2.0, 5.0, 15.0, 30.0)
 _MAX_SEEN_STORY_IDS = 2000
+_STORY_404_RETRY_DELAY_SECONDS = 2.5
 
 
 def _render_ast_node(node: Any) -> str:
@@ -417,13 +418,26 @@ class TradingViewWireSSEListener:
         if self._stop_event.is_set():
             return
         started_at = time.monotonic()
-        try:
-            url = f"{TV_STORY_URL}?id={quote(story_id, safe=':,.-_')}&lang=en"
-            response = requests.get(url, headers=TV_HEADERS, timeout=(5.0, 8.0))
-            response.raise_for_status()
-            payload = response.json()
-        except Exception as exc:
-            print(f"[odaily] tv-wire-sse story_fetch_failed story_id={story_id} error={exc}")
+        url = f"{TV_STORY_URL}?id={quote(story_id, safe=':,.-_')}&lang=en"
+        payload: dict[str, Any] | None = None
+        for attempt in range(2):
+            try:
+                response = requests.get(url, headers=TV_HEADERS, timeout=(5.0, 8.0))
+                response.raise_for_status()
+                payload = response.json()
+                break
+            except requests.HTTPError as exc:
+                status_code = exc.response.status_code if exc.response is not None else None
+                if status_code == 404 and attempt == 0 and not self._stop_event.is_set():
+                    if self._stop_event.wait(_STORY_404_RETRY_DELAY_SECONDS):
+                        return
+                    continue
+                print(f"[odaily] tv-wire-sse story_fetch_failed story_id={story_id} error={exc}")
+                return
+            except Exception as exc:
+                print(f"[odaily] tv-wire-sse story_fetch_failed story_id={story_id} error={exc}")
+                return
+        if payload is None:
             return
         elapsed = round(time.monotonic() - started_at, 3)
         parsed = parse_tradingview_wire_story(

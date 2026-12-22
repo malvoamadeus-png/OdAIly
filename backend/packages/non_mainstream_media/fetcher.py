@@ -106,6 +106,7 @@ PRNEWSWIRE_ASIA_APAC_LIST_URL = "https://en.prnasia.com/apac_releases/recent_0.s
 BUSINESS_WIRE_LIST_URL = "https://markets.financialcontent.com/stocks/news/bizwire"
 GLOBENEWSWIRE_BASE_URL = "https://www.globenewswire.com"
 GLOBENEWSWIRE_RSS_BASE_URL = "https://rss.globenewswire.com"
+GLOBENEWSWIRE_FC_LIST_URL = "https://markets.financialcontent.com/stocks/news/gnwcq"
 GLOBENEWSWIRE_RSS_URLS = (
     f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies",
     f"{GLOBENEWSWIRE_RSS_BASE_URL}/RssFeed/orgclass/2/feedTitle/GlobeNewswire%20-%20News%20about%20Private%20Companies",
@@ -923,12 +924,13 @@ def fetch_routed_discovery(site: SiteDefinition, *, timeout_seconds: float) -> l
     if site.site_key == "business_wire":
         return first_valid(lambda: read(site.list_url, discover_business_wire_pages))
     if site.site_key == "globenewswire":
-        urls = [append_cache_buster(url) for url in GLOBENEWSWIRE_RSS_URLS]
+        rss_urls = [append_cache_buster(url) for url in GLOBENEWSWIRE_RSS_URLS]
         groups: list[list[DiscoveredPage]] = []
         errors: list[str] = []
-        with ThreadPoolExecutor(max_workers=len(urls), thread_name_prefix="gnw-rss") as pool:
-            futures = [pool.submit(first_valid, lambda u=url: read(u, discover_globenewswire_pages)) for url in urls]
-            for future in futures:
+        with ThreadPoolExecutor(max_workers=len(rss_urls) + 1, thread_name_prefix="gnw-discover") as pool:
+            fc_future = pool.submit(first_valid, lambda: read(GLOBENEWSWIRE_FC_LIST_URL, discover_globenewswire_fc_pages))
+            rss_futures = [pool.submit(first_valid, lambda u=url: read(u, discover_globenewswire_pages)) for url in rss_urls]
+            for future in [fc_future, *rss_futures]:
                 try:
                     groups.append(future.result())
                 except Exception as exc:
@@ -1010,10 +1012,13 @@ def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_
     elif site.site_key == "business_wire":
         parser, routes = parse_wire_article, [(url, "direct")]
     elif site.site_key == "globenewswire":
-        if not is_globenewswire_release_url(url):
+        if is_globenewswire_fc_article_url(url):
+            parser, routes = parse_wire_article, [(url, "direct")]
+        elif is_globenewswire_release_url(url):
+            request_url = GLOBENEWSWIRE_RSS_BASE_URL + urlparse(url).path
+            parser, routes = parse_wire_article, [(request_url, "direct")]
+        else:
             raise ValueError(f"invalid GlobeNewswire detail URL: {url}")
-        request_url = GLOBENEWSWIRE_RSS_BASE_URL + urlparse(url).path
-        parser, routes = parse_wire_article, [(request_url, "direct")]
     else:
         parser, routes = parse_forbes_article, [(url, "direct")]
     errors = []
@@ -1035,7 +1040,12 @@ def fetch_routed_article(site: SiteDefinition, page: DiscoveredPage, *, timeout_
                     article = replace(article, canonical_url=expected, metadata={**article.metadata, "content_source_url": request_url})
             if not _canonical_urls_match(canonical, expected):
                 raise ValueError(f"article canonical mismatch: {article.canonical_url}")
-            label = "amp" if site.site_key == "decrypt" and request_url != url else route
+            if site.site_key == "decrypt" and request_url != url:
+                label = "amp"
+            elif site.site_key == "globenewswire" and is_globenewswire_fc_article_url(url):
+                label = "financialcontent_gnwcq"
+            else:
+                label = route
             return replace(article, metadata={**article.metadata, "capture_route": label, "capture_elapsed_seconds": round(time.monotonic() - started_at, 3)})
         except Exception as exc:
             errors.append(f"{route}: {exc}")
@@ -1614,20 +1624,34 @@ def discover_globenewswire_pages(xml_text: str) -> list[DiscoveredPage]:
     return merge_discovery_pages(results)
 
 
-def discover_business_wire_pages(html: str) -> list[DiscoveredPage]:
+def is_globenewswire_fc_article_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and parsed.netloc == "markets.financialcontent.com" and bool(
+        re.fullmatch(r"/stocks/article/gnwcq-\d{4}-\d{1,2}-\d{1,2}-.+/?", parsed.path)
+    )
+
+
+def _discover_financialcontent_wire_pages(html: str, *, list_url: str, slug_prefix: str) -> list[DiscoveredPage]:
     soup = BeautifulSoup(html, "html.parser")
     results = []
+    pattern = re.compile(rf"/stocks/article/{re.escape(slug_prefix)}-\d{{4}}-\d{{1,2}}-\d{{1,2}}-.+/")
     for anchor in soup.select("div.headline .title a[href]"):
-        url = normalize_url(urljoin(BUSINESS_WIRE_LIST_URL, str(anchor["href"])))
+        url = normalize_url(urljoin(list_url, str(anchor["href"])))
         parsed = urlparse(url)
-        if parsed.scheme != "https" or parsed.netloc != "markets.financialcontent.com" or not re.fullmatch(
-            r"/stocks/article/bizwire-\d{4}-\d{1,2}-\d{1,2}-.+/", parsed.path
-        ):
+        if parsed.scheme != "https" or parsed.netloc != "markets.financialcontent.com" or not pattern.fullmatch(parsed.path):
             continue
         title = clean_inline_text(anchor.get_text(" ", strip=True))
         if title:
             results.append(DiscoveredPage(source_item_id=url, detail_url=url, title=title))
     return merge_discovery_pages(results)
+
+
+def discover_globenewswire_fc_pages(html: str) -> list[DiscoveredPage]:
+    return _discover_financialcontent_wire_pages(html, list_url=GLOBENEWSWIRE_FC_LIST_URL, slug_prefix="gnwcq")
+
+
+def discover_business_wire_pages(html: str) -> list[DiscoveredPage]:
+    return _discover_financialcontent_wire_pages(html, list_url=BUSINESS_WIRE_LIST_URL, slug_prefix="bizwire")
 
 
 def discover_bloomberg_rss_pages(
