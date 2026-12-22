@@ -743,67 +743,185 @@ function InvestmentLeadDetail({
 }
 
 function HotspotSourceReview({ onApproved }: { onApproved: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [items, setItems] = useState<HotspotSourceCandidate[]>([]);
-  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
   async function refresh() {
-    setNotice('');
+    setError('');
     setBusy(true);
     try {
       const result = await listHotspotSources();
       setItems(result.items);
-      if (!result.items.length) setNotice('暂无待审核或待重试的候选账号');
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '读取热点信源候选失败');
+      setLoaded(true);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '读取热点信源候选失败');
     } finally {
       setBusy(false);
     }
   }
 
+  function toggleOpen() {
+    setOpen((current) => {
+      const next = !current;
+      if (next && !loaded && !busy) {
+        void refresh();
+      }
+      return next;
+    });
+  }
+
   async function decide(item: HotspotSourceCandidate, action: 'approve' | 'reject' | 'retry') {
     setBusy(true);
-    setNotice('');
+    setError('');
     try {
       await decideHotspotSource(item, action);
       setItems((current) => current.filter((candidate) => (
         candidate.request_id !== item.request_id || candidate.handle_lower !== item.handle_lower
       )));
       if (action === 'approve') onApproved();
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '处理候选失败');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '处理候选失败');
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <details onToggle={(event) => { if (event.currentTarget.open) void refresh(); }}>
-      <summary>热点信源待审核</summary>
-      <button type="button" disabled={busy} onClick={() => void refresh()}>刷新候选</button>
-      {notice && <p role="status">{notice}</p>}
-      {items.map((item) => (
-        <article key={`${item.request_id}:${item.handle_lower}`}>
-          <h4>@{item.evidence_json.handle} · {item.working_title}</h4>
-          <p>
-            <a href={item.evidence_json.url} target="_blank" rel="noreferrer">早期传播原帖</a>
-            {' · '}{formatTime(item.evidence_json.posted_at)}
-          </p>
-          {item.evidence_json.reason && <p>{item.evidence_json.reason}</p>}
-          <p>{item.profile_json?.reason}</p>
-          {item.profile_json?.sample_count && <p>
-            样本 {item.profile_json.sample_count} 条 · {formatTime(item.profile_json.oldest_at)} 至 {formatTime(item.profile_json.newest_at)}
-          </p>}
-          {item.profile_json?.posts?.slice(0, 5).map((post) => (
-            <p key={post.url}><a href={post.url} target="_blank" rel="noreferrer">{post.text}</a></p>
-          ))}
-          {item.state === 'review' ? <>
-            <button type="button" disabled={busy} onClick={() => void decide(item, 'approve')}>批准加入热点轮询</button>
-            <button type="button" disabled={busy} onClick={() => void decide(item, 'reject')}>驳回</button>
-          </> : <button type="button" disabled={busy} onClick={() => void decide(item, 'retry')}>重新取样</button>}
-        </article>
-      ))}
-    </details>
+    <section className="xAgentHotspotReview" aria-label="热点信源待审核">
+      <div className="xAgentHotspotHeader">
+        <button
+          type="button"
+          className="xAgentHotspotToggle"
+          aria-expanded={open}
+          onClick={toggleOpen}
+        >
+          <ChevronDown size={16} className={open ? 'xAgentHotspotChevron open' : 'xAgentHotspotChevron'} />
+          <Sparkles size={15} className="xAgentHotspotIcon" />
+          <strong>热点信源待审核</strong>
+          <span>大热话题自动发现候选，需人工批准后加入热点轮询</span>
+          {loaded && (
+            items.length > 0
+              ? <span className="xAgentHotspotCount">{items.length} 条待处理</span>
+              : <span className="xAgentHotspotCount muted">暂无候选</span>
+          )}
+        </button>
+        {open && (
+          <button
+            type="button"
+            className="secondaryButton compact"
+            disabled={busy}
+            onClick={() => void refresh()}
+          >
+            <RefreshCcw size={14} /> {busy ? '刷新中' : '刷新候选'}
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="xAgentHotspotBody">
+          {error ? (
+            <div className="notice error"><CircleAlert size={16} /> {error}</div>
+          ) : busy && !loaded ? (
+            <div className="xAgentHotspotEmpty">正在加载候选账号…</div>
+          ) : !items.length ? (
+            <div className="xAgentHotspotEmpty">暂无待审核或待重试的候选账号</div>
+          ) : (
+            <div className="xAgentHotspotList">
+              {items.map((item) => (
+                <article className="xAgentHotspotCard" key={`${item.request_id}:${item.handle_lower}`}>
+                  <div className="xAgentHotspotCardHead">
+                    <div className="xAgentHotspotIdentity">
+                      <a
+                        className="xAgentHotspotHandle"
+                        href={`https://x.com/${item.evidence_json.handle}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        @{item.evidence_json.handle}
+                      </a>
+                      {item.state === 'review'
+                        ? <span className="xAgentAuditBadge keep">待审核</span>
+                        : <span className="xAgentAuditBadge error">待重新取样</span>}
+                    </div>
+                    <div className="xAgentHotspotActions">
+                      {item.state === 'review' ? (
+                        <>
+                          <button
+                            type="button"
+                            className="xAgentAuditMiniBtn primary"
+                            disabled={busy}
+                            onClick={() => void decide(item, 'approve')}
+                          >
+                            <Check size={13} /> 批准加入热点轮询
+                          </button>
+                          <button
+                            type="button"
+                            className="xAgentAuditMiniBtn"
+                            disabled={busy}
+                            onClick={() => void decide(item, 'reject')}
+                          >
+                            <X size={13} /> 驳回
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="xAgentAuditMiniBtn"
+                          disabled={busy}
+                          onClick={() => void decide(item, 'retry')}
+                        >
+                          <RefreshCcw size={13} /> 重新取样
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="xAgentHotspotMeta">
+                    <span className="xAgentHotspotTopic" title={item.working_title}>来源话题：{item.working_title}</span>
+                    <a
+                      className="xAgentHotspotLink"
+                      href={item.evidence_json.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      早期传播原帖 <ExternalLink size={12} />
+                    </a>
+                    <span>{formatTime(item.evidence_json.posted_at)}</span>
+                  </div>
+                  {item.evidence_json.reason && (
+                    <p className="xAgentHotspotEvidence">{item.evidence_json.reason}</p>
+                  )}
+                  {(item.profile_json?.reason || item.profile_json?.sample_count) && (
+                    <div className={`xAgentHotspotProfile${item.state === 'retry' ? ' retry' : ''}`}>
+                      {item.profile_json?.reason && <p>{item.profile_json.reason}</p>}
+                      {item.profile_json?.sample_count ? (
+                        <small>
+                          样本 {item.profile_json.sample_count} 条 · {formatTime(item.profile_json.oldest_at)} 至 {formatTime(item.profile_json.newest_at)}
+                        </small>
+                      ) : null}
+                    </div>
+                  )}
+                  {item.profile_json?.posts?.length ? (
+                    <ul className="xAgentHotspotSamples">
+                      {item.profile_json.posts.slice(0, 5).map((post) => (
+                        <li key={post.url}>
+                          <div className="xAgentAuditPostMeta">
+                            <span>{formatTime(post.posted_at)}</span>
+                            <a href={post.url} target="_blank" rel="noreferrer">查看原帖 <ExternalLink size={12} /></a>
+                          </div>
+                          <p>{post.text}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </article>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -1474,9 +1592,10 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
 
       {tab === 'auto_newsflash' && <AutoNewsflashPanel key={autoNewsflashRefreshToken} />}
 
-      {tab === 'accounts' && <section className="xAgentTableSection">
+      {tab === 'accounts' && <>
         <HotspotSourceReview onApproved={() => setAccountReload((value) => value + 1)} />
-        <div className="sectionHeader">
+        <section className="xAgentTableSection">
+          <div className="sectionHeader">
           <div><h2>账号目录</h2><span>每次采集供已订阅模块共享使用</span></div>
           <span>{accountsLoading ? '加载中' : accountHotTopicRatioReview ? `${accountReviewScope === 'low_efficiency_pool' ? '低效推荐池' : '后 10%'} · ${accountsTotal.toLocaleString()} 个账号` : `${accountsTotal.toLocaleString()} 个账号`}</span>
         </div>
@@ -1686,7 +1805,8 @@ export function XAgentPanel({ refreshToken = 0 }: { refreshToken?: number }) {
           })}
         </div>
         <PageControls offset={accountOffset} total={accountsTotal} disabled={accountsLoading} onChange={setAccountOffset} />
-      </section>}
+        </section>
+      </>}
 
       {tab === 'market_sentiment' && <section className="xAgentTableSection">
         <div className="sectionHeader"><div><h2>市场情绪</h2><span>按提及账号数排序的标的情绪观察</span></div><span>{marketLoading ? '加载中' : `${marketTotal.toLocaleString()} 个标的`}</span></div>

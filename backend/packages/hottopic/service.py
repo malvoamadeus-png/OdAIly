@@ -3602,10 +3602,10 @@ def run_worker(*, database_path: Path | None = None, seed_path: Path | None = No
                 stop_collector.wait(15)
 
         def source_discovery_loop() -> None:
-            from .source_discovery import HotspotSourceDiscovery
+            from .source_discovery import HotspotSourceDiscovery, is_source_discovery_enabled
 
             repository = service.postgres_repository
-            if repository is None:
+            if repository is None or not is_source_discovery_enabled():
                 return
             discovery = HotspotSourceDiscovery(schema=repository.schema, settings=repository.settings)
             while not stop_collector.is_set():

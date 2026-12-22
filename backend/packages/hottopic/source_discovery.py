@@ -27,6 +27,11 @@ _HANDLE = re.compile(r"[A-Za-z0-9_]{1,15}")
 _POST_PATH = re.compile(r"/([A-Za-z0-9_]{1,15})/status/([0-9]{5,24})/?")
 
 
+def is_source_discovery_enabled() -> bool:
+    raw = os.getenv("HOTTOPIC_SOURCE_DISCOVERY_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
 def _candidate(item: Any) -> dict[str, str] | None:
     if not isinstance(item, dict):
         return None
@@ -105,6 +110,8 @@ class HotspotSourceDiscovery:
         return True
 
     def dispatch_one(self) -> None:
+        if not is_source_discovery_enabled():
+            return
         webhook = os.getenv("HOTTOPIC_GROK_SOURCE_WEBHOOK_URL", "").strip()
         key = os.getenv("HOTTOPIC_GROK_SOURCE_WEBHOOK_KEY", "").strip()
         if not webhook or not key:

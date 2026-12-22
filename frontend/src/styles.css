@@ -512,6 +512,242 @@ button.xAgentMetric {
   line-height: 1.4;
 }
 
+.xAgentHotspotReview {
+  overflow: hidden;
+  border: 1px solid #d8e0e4;
+  border-radius: 7px;
+  background: #fff;
+}
+
+.xAgentHotspotHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  background: #fff;
+}
+
+.xAgentHotspotToggle {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #1c2d34;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.xAgentHotspotToggle:hover strong {
+  color: #08775a;
+}
+
+.xAgentHotspotToggle:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid #0f766e;
+  outline-offset: 2px;
+}
+
+.xAgentHotspotChevron {
+  flex: 0 0 auto;
+  color: #66727c;
+  transform: rotate(-90deg);
+  transition: transform 0.15s ease;
+}
+
+.xAgentHotspotChevron.open {
+  transform: rotate(0deg);
+}
+
+.xAgentHotspotIcon {
+  flex: 0 0 auto;
+  color: #0f8a5f;
+}
+
+.xAgentHotspotToggle strong {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.xAgentHotspotToggle > span {
+  color: #68757e;
+  font-size: 12px;
+}
+
+.xAgentHotspotCount {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid #b7e1d1;
+  border-radius: 999px;
+  background: #e8f5f0;
+  color: #08775a;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.xAgentHotspotCount.muted {
+  border-color: #e4e7ec;
+  background: #f2f4f7;
+  color: #475467;
+}
+
+.xAgentHotspotBody {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border-top: 1px solid #e8edef;
+  background: #fafcfc;
+}
+
+.xAgentHotspotEmpty {
+  padding: 6px 2px;
+  color: #66727c;
+  font-size: 13px;
+}
+
+.xAgentHotspotList {
+  display: grid;
+  gap: 12px;
+}
+
+.xAgentHotspotCard {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid #e4e7ec;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.xAgentHotspotCardHead {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.xAgentHotspotIdentity {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.xAgentHotspotHandle {
+  color: #08775a;
+  font-size: 14px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.xAgentHotspotHandle:hover {
+  text-decoration: underline;
+}
+
+.xAgentHotspotActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.xAgentHotspotMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  color: #66727c;
+  font-size: 12px;
+}
+
+.xAgentHotspotTopic {
+  max-width: 100%;
+  color: #344054;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.xAgentHotspotLink {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+  color: #08775a;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.xAgentHotspotLink:hover {
+  text-decoration: underline;
+}
+
+.xAgentHotspotEvidence {
+  margin: 0;
+  color: #344054;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.xAgentHotspotProfile {
+  display: grid;
+  gap: 4px;
+  padding: 9px 12px;
+  border: 1px solid #e4e7ec;
+  border-radius: 6px;
+  background: #f8fafb;
+  color: #344054;
+  font-size: 12px;
+}
+
+.xAgentHotspotProfile.retry {
+  border-color: #fedf89;
+  background: #fffaeb;
+  color: #b54708;
+}
+
+.xAgentHotspotProfile p {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.xAgentHotspotProfile small {
+  color: #66727c;
+  font-size: 11px;
+}
+
+.xAgentHotspotSamples {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.xAgentHotspotSamples li {
+  padding: 9px 11px;
+  border: 1px solid #e8edef;
+  border-radius: 6px;
+  background: #f8fafb;
+}
+
+.xAgentHotspotSamples li p {
+  margin: 4px 0 0;
+  color: #1f2937;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .xAgentMarketHead,
 .xAgentMarketRow {
   grid-template-columns: 200px 210px minmax(0, 1fr) 124px;

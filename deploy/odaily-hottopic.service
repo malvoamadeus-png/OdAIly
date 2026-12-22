@@ -11,6 +11,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=X_AGENT_PROJECT_PROMOTION_ACTIVE=false
 Environment=X_AGENT_INVESTMENT_LEADS_ACTIVE=false
 Environment=HOTTOPIC_EVENT_TRACKING_ENABLED=false
+Environment=HOTTOPIC_SOURCE_DISCOVERY_ENABLED=false
 Environment=HOTTOPIC_MODEL=gemini-2.5-flash
 Environment=HOTTOPIC_FALLBACK_MODEL=gemini-2.5-flash-lite
 Environment=HOTTOPIC_OPENAI_BASE_URL=https://ai.api.tm/v1

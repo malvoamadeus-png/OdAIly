@@ -1237,3 +1237,31 @@ def test_source_discovery_classify_profile_resolves_api_key(monkeypatch) -> None
         ("https://ai.api.tm/v1", "dedicated-profile-key"),
         ("http://127.0.0.1:4000/v1", None),
     ]
+
+
+def test_source_discovery_respects_enabled_flag(monkeypatch) -> None:
+    from packages.hottopic import source_discovery
+
+    monkeypatch.delenv("HOTTOPIC_SOURCE_DISCOVERY_ENABLED", raising=False)
+    assert source_discovery.is_source_discovery_enabled() is True
+
+    for disabled_value in ("false", "0", "off"):
+        monkeypatch.setenv("HOTTOPIC_SOURCE_DISCOVERY_ENABLED", disabled_value)
+        assert source_discovery.is_source_discovery_enabled() is False
+
+    for enabled_value in ("true", "1"):
+        monkeypatch.setenv("HOTTOPIC_SOURCE_DISCOVERY_ENABLED", enabled_value)
+        assert source_discovery.is_source_discovery_enabled() is True
+
+    monkeypatch.setenv("HOTTOPIC_SOURCE_DISCOVERY_ENABLED", "false")
+    monkeypatch.setenv("HOTTOPIC_GROK_SOURCE_WEBHOOK_URL", "https://routine.example.test/grok")
+    monkeypatch.setenv("HOTTOPIC_GROK_SOURCE_WEBHOOK_KEY", "test")
+
+    discovery = source_discovery.HotspotSourceDiscovery(schema="hottopic", settings=None)
+    monkeypatch.setattr(discovery, "_connection", lambda: (_ for _ in ()).throw(AssertionError("should not connect")))
+    monkeypatch.setattr(
+        source_discovery.requests,
+        "post",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should not post webhook")),
+    )
+    discovery.dispatch_one()

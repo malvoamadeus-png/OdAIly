@@ -71,7 +71,7 @@ Grok 请求使用单独的 Webhook 和 `POST /hooks/grok-hotspot-sources/{reques
 
 发现线程跳过已订阅热点的账号，使用 FxTwitter 核对其他候选的原帖 ID、作者、时间和正文，再最多翻三页，取最近 30 天至多 30 条本人内容，按帖子 ID 去重。少于 8 条或不足 3 天时待重新取样。画像要确认原帖确实传播当前话题，并引用至少 3 起独立事件的代表帖。通过后在账号目录的「热点信源待审核」展示，管理员批准才开启热点订阅。新账号从该入口只开热点，历史已有账号保留其现有订阅。
 
-外部配置使用 `HOTTOPIC_GROK_SOURCE_WEBHOOK_URL`、`HOTTOPIC_GROK_SOURCE_WEBHOOK_KEY`，可用 `HOTTOPIC_GROK_SOURCE_CALLBACK_BASE` 覆盖公网回调基址。画像默认经本机 LiteLLM 调用 `odaily-deepseek-fast`，可用 `HOTTOPIC_SOURCE_PROFILE_MODEL`、`HOTTOPIC_SOURCE_PROFILE_BASE_URL`、`HOTTOPIC_SOURCE_PROFILE_API_KEY` 配置；外部 `BASE_URL` 未设专用 Key 时优先使用 `HOTTOPIC_OPENAI_API_KEY`，本机 LiteLLM 地址不发送该外部 Key。审核及回调存储使用 PostgreSQL。
+外部配置使用 `HOTTOPIC_GROK_SOURCE_WEBHOOK_URL`、`HOTTOPIC_GROK_SOURCE_WEBHOOK_KEY`，可用 `HOTTOPIC_GROK_SOURCE_CALLBACK_BASE` 覆盖公网回调基址；`HOTTOPIC_SOURCE_DISCOVERY_ENABLED` 控制是否启用大热话题自动发现派单与后台取样线程（默认 `true`；设为 `false` 暂停新请求和后台线程，不清空已有候选，控制台「热点信源待审核」仍可查看和处理既有记录；当前生产 `odaily-hottopic.service` 显式设为 `false`）。画像默认经本机 LiteLLM 调用 `odaily-deepseek-fast`，可用 `HOTTOPIC_SOURCE_PROFILE_MODEL`、`HOTTOPIC_SOURCE_PROFILE_BASE_URL`、`HOTTOPIC_SOURCE_PROFILE_API_KEY` 配置；外部 `BASE_URL` 未设专用 Key 时优先使用 `HOTTOPIC_OPENAI_API_KEY`，本机 LiteLLM 地址不发送该外部 Key。审核及回调存储使用 PostgreSQL。
 
 ## 共享采集与分析
 
