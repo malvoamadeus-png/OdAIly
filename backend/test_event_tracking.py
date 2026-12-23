@@ -603,6 +603,7 @@ def test_openai_web_search_adapter_exposes_tool_calls_and_missing_citations(monk
     result = client.web_search_json(model="gpt-web", prompt="find official account")
 
     assert requests[0]["tools"] == [{"type": "web_search"}]
+    assert requests[0]["include"] == ["web_search_call.action.sources"]
     assert result.tool_calls[0]["type"] == "web_search_call"
     assert result.citations == ["https://giwa.example/official-x"]
 
@@ -616,3 +617,171 @@ def test_openai_web_search_adapter_exposes_tool_calls_and_missing_citations(monk
     result = client.web_search_json(model="gpt-web", prompt="find official account")
     assert result.tool_calls[0]["type"] == "web_search_call"
     assert result.citations == []
+
+
+def test_openai_web_search_rejects_missing_tool_call(monkeypatch) -> None:
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "model": "gemini-3.1-flash-lite",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "{\"accounts\":[]}"}]}],
+            }
+
+    monkeypatch.setattr("packages.hottopic.event_tracking.requests.post", lambda *_args, **_kwargs: FakeResponse())
+    client = OpenAIEventTrackingAI(api_key="test", base_url="https://ai.api.tm/v1", timeout_seconds=1)
+    try:
+        client.web_search_json(model="gemini-3.1-flash-lite", prompt="find official account")
+    except ValueError as exc:
+        assert "web_search_call" in str(exc)
+    else:
+        raise AssertionError("web_search_json must reject responses without web_search_call")
+
+
+def test_event_tracking_split_clients_from_environment(monkeypatch) -> None:
+    for name in (
+        "HOTTOPIC_EVENT_WEB_SEARCH_OPENAI_API_KEY",
+        "HOTTOPIC_EVENT_WEB_SEARCH_OPENAI_BASE_URL",
+        "HOTTOPIC_EVENT_OPENAI_API_KEY",
+        "HOTTOPIC_EVENT_OPENAI_BASE_URL",
+        "HOTTOPIC_EVENT_TEXT_OPENAI_API_KEY",
+        "HOTTOPIC_EVENT_TEXT_OPENAI_BASE_URL",
+        "HOTTOPIC_EVENT_TEXT_API_STYLE",
+        "ODAILY_LLM_API_KEY",
+        "ODAILY_LLM_BASE_URL",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOTTOPIC_OPENAI_API_KEY", "gemini-key")
+    monkeypatch.setenv("HOTTOPIC_OPENAI_BASE_URL", "https://ai.api.tm/v1")
+
+    # Discovery client must not fall back to the Gemini HOTTOPIC_OPENAI_* key.
+    assert OpenAIEventTrackingAI.from_environment() is None
+
+    text_client = OpenAIEventTrackingAI.from_text_environment()
+    assert text_client is not None
+    assert text_client.api_key == "gemini-key"
+    assert text_client.base_url == "https://ai.api.tm/v1"
+    assert text_client.api_style == "chat_completions"
+
+    monkeypatch.setenv("HOTTOPIC_EVENT_WEB_SEARCH_OPENAI_API_KEY", "gpt-key")
+    monkeypatch.setenv("HOTTOPIC_EVENT_WEB_SEARCH_OPENAI_BASE_URL", "https://ai.api.tm/v1")
+    discovery_client = OpenAIEventTrackingAI.from_environment()
+    assert discovery_client is not None
+    assert discovery_client.api_key == "gpt-key"
+    assert discovery_client.api_style == "responses"
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    class ChatResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "model": "gemini-3.1-flash-lite",
+                "choices": [{"message": {"content": "[{\"topic_id\":\"t1\",\"decision\":\"do_not_track\"}]"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+
+    def post(url: str, **kwargs: Any) -> ChatResponse:
+        captured.append((url, kwargs["json"]))
+        return ChatResponse()
+
+    monkeypatch.setattr("packages.hottopic.event_tracking.requests.post", post)
+    result = text_client.generate_json(model="gemini-3.1-flash-lite", prompt="judge")
+    assert captured[0][0] == "https://ai.api.tm/v1/chat/completions"
+    assert captured[0][1]["model"] == "gemini-3.1-flash-lite"
+    assert "do_not_track" in result.text
+    assert result.usage["total_tokens"] == 15
+
+    try:
+        text_client.web_search_json(model="gemini-3.1-flash-lite", prompt="search")
+    except ValueError as exc:
+        assert "responses" in str(exc)
+    else:
+        raise AssertionError("chat_completions client must refuse web_search_json")
+
+
+def test_event_tracker_isolates_discovery_and_text_clients_and_retries_same_model(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOTTOPIC_EVENT_WEB_SEARCH_MODEL", "gpt-6.1-terra")
+    monkeypatch.setenv("HOTTOPIC_EVENT_WEB_SEARCH_RETRY_MODEL", "gpt-6.1-terra")
+
+    class TextOnlyAI:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def generate_json(self, *, model: str, prompt: str) -> EventModelResult:
+            self.calls.append(model)
+            return EventModelResult('[{"topic_id":"t1","decision":"do_not_track","tracking_type":"none","reader_value":"none","event_identity":"","confirmed_facts":[],"unconfirmed_claims":[],"reason":"no","official_response_hypothesis":null,"recommended_initial_window_hours":0,"stop_conditions":[],"confidence":0.1}]', model, {}, 1.0, {}, [], [])
+
+        def web_search_json(self, *, model: str, prompt: str) -> EventModelResult:
+            raise AssertionError("text_ai must never be called for web_search")
+
+    class DiscoveryOnlyAI:
+        def __init__(self) -> None:
+            self.search_calls: list[str] = []
+
+        def generate_json(self, *, model: str, prompt: str) -> EventModelResult:
+            raise AssertionError("discovery_ai must never be called for text generation")
+
+        def web_search_json(self, *, model: str, prompt: str) -> EventModelResult:
+            self.search_calls.append(model)
+            if len(self.search_calls) == 1:
+                raise RuntimeError("transient TLS EOF")
+            return EventModelResult('{"accounts":[],"reason":"none"}', model, {}, 1.0, {}, [], [{"type": "web_search_call"}])
+
+    connection = sqlite3.connect(tmp_path / "hottopic.sqlite")
+    connection.row_factory = sqlite3.Row
+    text_ai = TextOnlyAI()
+    discovery_ai = DiscoveryOnlyAI()
+    tracker = EventTracker(
+        connection,
+        primary_database_path=tmp_path / "primary.sqlite",
+        discovery_ai=discovery_ai,
+        text_ai=text_ai,
+        enabled=True,
+        owns_connection=True,
+    )
+    try:
+        assert tracker._discovery_model_attempts() == ("gpt-6.1-terra", "gpt-6.1-terra")
+        assert tracker.topic_model == "gemini-3.1-flash-lite"
+        assert tracker.topic_fallback_model == "gemini-3-flash"
+        assert tracker.discovery_model == "gpt-6.1-terra"
+        result = tracker._call_text(prompt="judge", models=(tracker.topic_model, tracker.topic_fallback_model))
+        assert result.model == "gemini-3.1-flash-lite"
+        assert text_ai.calls == ["gemini-3.1-flash-lite"]
+        assert discovery_ai.search_calls == []
+
+        with connection:
+            connection.execute(
+                """
+                INSERT INTO event_tracking_events(
+                  event_id,identity_key,identity_tokens_json,title,tracking_type,reader_value,status,rationale,
+                  confirmed_facts_json,unconfirmed_claims_json,official_response_hypothesis_json,created_at,updated_at
+                ) VALUES('ev1','k1','[]','test','security_asset_incident','asset_trading','discovering','r','[]','[]','{}','2026-12-23T00:00:00+00:00','2026-12-23T00:00:00+00:00')
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO event_tracking_cycles(
+                  cycle_id,event_id,status,started_at,initial_expires_at,expires_at,hard_expires_at,created_at,updated_at
+                ) VALUES('cy1','ev1','discovering','2026-12-23T00:00:00+00:00','2026-12-26T00:00:00+00:00','2026-12-26T00:00:00+00:00','2026-12-30T00:00:00+00:00','2026-12-23T00:00:00+00:00','2026-12-23T00:00:00+00:00')
+                """
+            )
+        row = connection.execute(
+            """
+            SELECT c.*,e.title,e.tracking_type,e.reader_value,e.rationale,e.confirmed_facts_json,
+                   e.unconfirmed_claims_json,e.official_response_hypothesis_json
+            FROM event_tracking_cycles c JOIN event_tracking_events e ON e.event_id=c.event_id
+            WHERE c.cycle_id='cy1'
+            """
+        ).fetchone()
+        outcome = tracker._discover_cycle(dict(row))
+        assert outcome == {"status": "no_official_account", "bound": 0}
+        assert discovery_ai.search_calls == ["gpt-6.1-terra", "gpt-6.1-terra"]
+    finally:
+        tracker.close()

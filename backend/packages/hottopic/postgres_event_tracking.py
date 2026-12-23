@@ -385,13 +385,13 @@ class PostgresEventTrackingRepository:
         event={"event_id":row["event_id"],"title":row["title"],"tracking_type":row["tracking_type"],"reader_value":row["reader_value"],"confirmed_facts":row["confirmed_facts_json"] or [],"unconfirmed_claims":row["unconfirmed_claims_json"] or [],"rationale":row["rationale"],"official_response_hypothesis":row["official_response_hypothesis_json"] or {},"hot_topic_evidence":[r["snapshot_json"] for r in links]}
         prompt=str(prompt_version["content"]).replace("{{EVENT}}",json.dumps(event,ensure_ascii=False))
         result=None; error=None; attempts=0
-        if tracker.ai is None:
+        if tracker.discovery_ai is None:
             error=RuntimeError("event tracking GPT Web Search client is not configured")
         else:
-            for model in dict.fromkeys((tracker.discovery_model,tracker.discovery_retry_model)):
+            for model in tracker._discovery_model_attempts():
                 attempts+=1
                 try:
-                    result=tracker.ai.web_search_json(model=model,prompt=prompt); break
+                    result=tracker.discovery_ai.web_search_json(model=model,prompt=prompt); break
                 except Exception as exc: error=exc
         payload={}; accepted=[]; identity_audit={}; retryable=False; status="failed"
         if result is not None:

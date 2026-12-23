@@ -133,14 +133,19 @@ X Agent 从引用帖只保留被跟踪账号自己的正文作为模型输入与
 
 ### 事件自动追踪模型
 
-热点自动快讯使用 GPT Responses 调用：任务 1 用文本 JSON 判断是否追踪，账号候选发现请求启用 `web_search` 工具。默认沿用既有 HotTopic / `ODAILY_LLM` 中转站；只有需要单独隔离路由时才配置事件专用 endpoint。候选需提供符合 X handle 格式的用户名；搜索 citations 不作为身份判断依据。程序读取 FXTwitter 简介和最多 4 条最新原创帖，使用独立身份判断 Prompt；只有被判断为事件主体/处置主体或直接涉事者的候选才进入追踪。身份判断基于简介、显示名和近期原创帖的整体内容，不要求逐字匹配引用或外部身份证明。搜索调用、引用、资料、身份结论和失败均保留审计。当前使用账号候选发现 v3、账号身份判断 v2 和事件更新判断 v3，历史 Prompt 版本保留。
+热点自动快讯按“GPT 只负责联网找账号，其余纯文本判断全部走非 GPT（Gemini）”拆分为两个独立客户端：`discovery_ai`（仅用于步骤 2 账号候选搜索，强制走 Responses `web_search`，附加 `include: ["web_search_call.action.sources"]` 留存 citations，并强制校验至少返回 1 个 `web_search_call`；主备同模型时仍对瞬时请求错误重试一次）与 `text_ai`（用于步骤 1 追踪资格判断、步骤 3 账号身份判断和步骤 4 实质进展判断，默认走 `chat_completions` 调用 `gemini-3.1-flash-lite` 并回退 `gemini-3-flash`，失败绝不回退到 GPT）。`discovery_ai` 故意不回退到 `HOTTOPIC_OPENAI_*`，避免误把 Gemini Key 当作联网搜索 Key 使用。搜索 citations 不作为身份判断依据；程序读取 FXTwitter 简介和最多 4 条最新原创帖，由 `text_ai` 复核身份，只有 `subject` 或 `directly_involved` 才进入追踪。搜索调用、引用、资料、身份结论和失败均保留审计。当前使用账号候选发现 v3、账号身份判断 v2 和事件更新判断 v3，历史 Prompt 版本保留。
 
-- `HOTTOPIC_EVENT_TRACKING_ENABLED`：默认 `true`；关闭时不再创建或推进事件追踪（当前生产 `odaily-hottopic.service` 显式设为 `false` 暂停热点自动快讯）。
-- `HOTTOPIC_EVENT_OPENAI_BASE_URL` / `HOTTOPIC_EVENT_OPENAI_API_KEY`：可选的专用 Responses-compatible 路由与凭据，不是启动前置条件；为空时按既有 `HOTTOPIC`、`ODAILY_LLM`、`OPENAI_API_KEY` 回退顺序读取。
-- `HOTTOPIC_EVENT_TOPIC_MODEL` / `HOTTOPIC_EVENT_TOPIC_FALLBACK_MODEL`：任务 1 与实质进展判断的模型与重试模型，默认均为 `gpt-6-luna`。
-- `HOTTOPIC_EVENT_WEB_SEARCH_MODEL` / `HOTTOPIC_EVENT_WEB_SEARCH_RETRY_MODEL`：账号候选搜索的主/回退模型，默认同上。
-- `HOTTOPIC_EVENT_IDENTITY_MODEL` / `HOTTOPIC_EVENT_IDENTITY_RETRY_MODEL`：基于 FXTwitter 简介和近期原创帖的账号身份判断模型与重试模型，默认沿用事件追踪文本模型配置。
-- `HOTTOPIC_EVENT_REQUEST_TIMEOUT_SECONDS`：单次 GPT 请求超时，默认 `90` 秒，范围为 `1–180` 秒。
+- `HOTTOPIC_EVENT_TRACKING_ENABLED`：默认 `true`；关闭时不再创建或推进事件追踪（当前生产 `odaily-hottopic.service` 已启用 `true`，并按下方拆分路由运行）。
+- `HOTTOPIC_EVENT_WEB_SEARCH_OPENAI_BASE_URL` / `HOTTOPIC_EVENT_WEB_SEARCH_OPENAI_API_KEY`：仅用于步骤 2 账号候选发现的专用 Responses-compatible 路由与凭据；为空时依次回退 `HOTTOPIC_EVENT_OPENAI_*`、`ODAILY_LLM_*`、`OPENAI_*`（不回退 `HOTTOPIC_OPENAI_*`）。
+- `HOTTOPIC_EVENT_WEB_SEARCH_MODEL` / `HOTTOPIC_EVENT_WEB_SEARCH_RETRY_MODEL`：账号候选搜索的主/重试模型，默认均为 `gpt-6.1-terra`。
+- `HOTTOPIC_EVENT_WEB_SEARCH_TIMEOUT_SECONDS`：账号候选搜索单次请求超时，未设时回退 `HOTTOPIC_EVENT_REQUEST_TIMEOUT_SECONDS`（默认 `90` 秒，范围 `1–180` 秒）。
+- `HOTTOPIC_EVENT_TEXT_OPENAI_BASE_URL` / `HOTTOPIC_EVENT_TEXT_OPENAI_API_KEY`：步骤 1、3、4 纯文本判断的路由与凭据；为空时依次回退 `HOTTOPIC_OPENAI_*`、`ODAILY_LLM_*`、`OPENAI_*`。
+- `HOTTOPIC_EVENT_TEXT_API_STYLE`：纯文本判断接口协议，默认 `chat_completions`，也兼容 `responses`。
+- `HOTTOPIC_EVENT_TEXT_TIMEOUT_SECONDS`：纯文本判断单次请求超时，未设时回退 `HOTTOPIC_EVENT_REQUEST_TIMEOUT_SECONDS`（默认 `90` 秒，范围 `1–180` 秒）。
+- `HOTTOPIC_EVENT_TOPIC_MODEL` / `HOTTOPIC_EVENT_TOPIC_FALLBACK_MODEL`：步骤 1 追踪资格判断的主/回退模型，默认 `gemini-3.1-flash-lite` / `gemini-3-flash`。
+- `HOTTOPIC_EVENT_IDENTITY_MODEL` / `HOTTOPIC_EVENT_IDENTITY_RETRY_MODEL`：步骤 3 账号身份判断的主/回退模型，默认沿用 `TOPIC_MODEL` / `TOPIC_FALLBACK_MODEL`。
+- `HOTTOPIC_EVENT_UPDATE_MODEL` / `HOTTOPIC_EVENT_UPDATE_FALLBACK_MODEL`：步骤 4 新帖实质进展判断的主/回退模型，默认沿用 `TOPIC_MODEL` / `TOPIC_FALLBACK_MODEL`。
+- `HOTTOPIC_EVENT_REQUEST_TIMEOUT_SECONDS`：未单独设置分阶段超时时的默认超时，默认 `90` 秒，范围为 `1–180` 秒。
 
 ## 控制台接口
 

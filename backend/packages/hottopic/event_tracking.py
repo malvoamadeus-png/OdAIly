@@ -432,17 +432,66 @@ class EventTrackingTaskDispatcher(Protocol):
 
 
 class OpenAIEventTrackingAI:
-    """Typed Responses adapter; the discovery workflow validates search success."""
+    """Typed client for event tracking.
 
-    def __init__(self, *, api_key: str, base_url: str, timeout_seconds: float = 90.0) -> None:
+    Discovery (web search) uses Responses with ``tools=[{"type": "web_search"}]``
+    and requires at least one ``web_search_call`` in the response. Text-only
+    stages (topic judgment, identity review, update materiality) can use either
+    ``chat_completions`` (default for Gemini/OpenAI-compatible relays) or
+    ``responses``.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        timeout_seconds: float = 90.0,
+        api_style: str = "responses",
+    ) -> None:
+        normalized_style = (api_style or "responses").strip().lower()
+        if normalized_style not in {"responses", "chat_completions"}:
+            raise ValueError(f"Unsupported event tracking API style: {api_style}")
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self.api_style = normalized_style
 
     @classmethod
     def from_environment(cls) -> "OpenAIEventTrackingAI | None":
+        """Build the discovery (GPT Web Search) client.
+
+        Intentionally does not fall back to ``HOTTOPIC_OPENAI_*`` so a Gemini
+        text key is never accidentally routed into the web-search stage.
+        """
         api_key = (
-            os.getenv("HOTTOPIC_EVENT_OPENAI_API_KEY")
+            os.getenv("HOTTOPIC_EVENT_WEB_SEARCH_OPENAI_API_KEY")
+            or os.getenv("HOTTOPIC_EVENT_OPENAI_API_KEY")
+            or os.getenv("ODAILY_LLM_API_KEY")
+            or os.getenv("OPENAI_API_KEY")
+        )
+        if not api_key:
+            return None
+        base_url = (
+            os.getenv("HOTTOPIC_EVENT_WEB_SEARCH_OPENAI_BASE_URL")
+            or os.getenv("HOTTOPIC_EVENT_OPENAI_BASE_URL")
+            or os.getenv("ODAILY_LLM_BASE_URL")
+            or os.getenv("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        )
+        timeout = _float_env(
+            "HOTTOPIC_EVENT_WEB_SEARCH_TIMEOUT_SECONDS",
+            _float_env("HOTTOPIC_EVENT_REQUEST_TIMEOUT_SECONDS", 90.0, minimum=1.0, maximum=180.0),
+            minimum=1.0,
+            maximum=180.0,
+        )
+        return cls(api_key=api_key, base_url=base_url, timeout_seconds=timeout, api_style="responses")
+
+    @classmethod
+    def from_text_environment(cls) -> "OpenAIEventTrackingAI | None":
+        """Build the non-search text client (topic, identity, materiality)."""
+        api_key = (
+            os.getenv("HOTTOPIC_EVENT_TEXT_OPENAI_API_KEY")
             or os.getenv("HOTTOPIC_OPENAI_API_KEY")
             or os.getenv("ODAILY_LLM_API_KEY")
             or os.getenv("OPENAI_API_KEY")
@@ -450,26 +499,66 @@ class OpenAIEventTrackingAI:
         if not api_key:
             return None
         base_url = (
-            os.getenv("HOTTOPIC_EVENT_OPENAI_BASE_URL")
+            os.getenv("HOTTOPIC_EVENT_TEXT_OPENAI_BASE_URL")
             or os.getenv("HOTTOPIC_OPENAI_BASE_URL")
             or os.getenv("ODAILY_LLM_BASE_URL")
             or os.getenv("OPENAI_BASE_URL")
             or "https://api.openai.com/v1"
         )
-        timeout = _float_env("HOTTOPIC_EVENT_REQUEST_TIMEOUT_SECONDS", 90.0, minimum=1.0, maximum=180.0)
-        return cls(api_key=api_key, base_url=base_url, timeout_seconds=timeout)
+        api_style = (os.getenv("HOTTOPIC_EVENT_TEXT_API_STYLE") or "chat_completions").strip().lower()
+        timeout = _float_env(
+            "HOTTOPIC_EVENT_TEXT_TIMEOUT_SECONDS",
+            _float_env("HOTTOPIC_EVENT_REQUEST_TIMEOUT_SECONDS", 90.0, minimum=1.0, maximum=180.0),
+            minimum=1.0,
+            maximum=180.0,
+        )
+        return cls(api_key=api_key, base_url=base_url, timeout_seconds=timeout, api_style=api_style)
 
     def generate_json(self, *, model: str, prompt: str) -> EventModelResult:
+        if self.api_style == "chat_completions":
+            return self._request_chat_completions(model=model, prompt=prompt)
         return self._request(model=model, prompt=prompt, web_search=False)
 
     def web_search_json(self, *, model: str, prompt: str) -> EventModelResult:
+        if self.api_style != "responses":
+            raise ValueError("web_search_json requires api_style='responses'")
         return self._request(model=model, prompt=prompt, web_search=True)
+
+    def _request_chat_completions(self, *, model: str, prompt: str) -> EventModelResult:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+        }
+        started = time.perf_counter()
+        response = requests.post(
+            self._chat_completions_url(),
+            json=payload,
+            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            timeout=self.timeout_seconds,
+        )
+        response.raise_for_status()
+        raw = response.json()
+        if not isinstance(raw, dict):
+            raise ValueError("Chat completion result was not an object")
+        text = _extract_chat_completion_text(raw)
+        usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+        return EventModelResult(
+            text=text,
+            model=str(raw.get("model") or model),
+            usage=dict(usage),
+            duration_ms=round((time.perf_counter() - started) * 1000, 3),
+            raw_payload=raw,
+            tool_calls=[],
+            citations=[],
+        )
 
     def _request(self, *, model: str, prompt: str, web_search: bool) -> EventModelResult:
         payload: dict[str, Any] = {"model": model, "input": prompt}
         if web_search:
             # Do not silently use a generic text response as a search result.
             payload["tools"] = [{"type": "web_search"}]
+            payload["include"] = ["web_search_call.action.sources"]
         started = time.perf_counter()
         response = requests.post(
             self._responses_url(),
@@ -481,12 +570,14 @@ class OpenAIEventTrackingAI:
         raw = response.json()
         if not isinstance(raw, dict):
             raise ValueError("Responses result was not an object")
-        text = _extract_response_text(raw)
         tool_calls = [
             dict(item)
             for item in raw.get("output") or []
             if isinstance(item, dict) and str(item.get("type") or "") == "web_search_call"
         ]
+        if web_search and not tool_calls:
+            raise ValueError("Responses web_search returned no web_search_call")
+        text = _extract_response_text(raw)
         citations = _response_citations(raw)
         usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
         return EventModelResult(
@@ -500,7 +591,16 @@ class OpenAIEventTrackingAI:
         )
 
     def _responses_url(self) -> str:
-        return self.base_url if self.base_url.endswith("/responses") else f"{self.base_url}/responses"
+        base = self.base_url
+        if base.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")]
+        return base if base.endswith("/responses") else f"{base}/responses"
+
+    def _chat_completions_url(self) -> str:
+        base = self.base_url
+        if base.endswith("/responses"):
+            base = base[: -len("/responses")]
+        return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
 
 class SQLiteEventTrackingTaskDispatcher:
@@ -836,6 +936,27 @@ def _extract_response_text(payload: dict[str, Any]) -> str:
     return text
 
 
+def _extract_chat_completion_text(payload: dict[str, Any]) -> str:
+    choices = payload.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        raise ValueError("Chat completion result did not contain choices")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise ValueError("Chat completion result did not contain message")
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(str(item["text"]))
+        text = "\n".join(part.strip() for part in parts if part.strip()).strip()
+        if text:
+            return text
+    raise ValueError("Chat completion result did not contain message content")
+
+
 def _response_citations(payload: Any) -> list[str]:
     found: list[str] = []
 
@@ -882,6 +1003,8 @@ class EventTracker:
         *,
         primary_database_path: Path,
         ai: EventTrackingAI | None = None,
+        discovery_ai: EventTrackingAI | None = None,
+        text_ai: EventTrackingAI | None = None,
         dispatcher: EventTrackingTaskDispatcher | None = None,
         feed_writer: EventTrackingFeedWriter | None = None,
         account_identity_fetcher: Callable[[str], dict[str, Any]] | None = None,
@@ -897,7 +1020,14 @@ class EventTracker:
             raise ValueError("EventTracker requires a SQLite connection or PostgreSQL repository")
         self.now = now
         self.enabled = _bool_env("HOTTOPIC_EVENT_TRACKING_ENABLED", True) if enabled is None else enabled
-        self.ai = ai if ai is not None else OpenAIEventTrackingAI.from_environment()
+        if ai is not None:
+            self.discovery_ai = discovery_ai if discovery_ai is not None else ai
+            self.text_ai = text_ai if text_ai is not None else ai
+        else:
+            self.discovery_ai = discovery_ai if discovery_ai is not None else OpenAIEventTrackingAI.from_environment()
+            self.text_ai = text_ai if text_ai is not None else OpenAIEventTrackingAI.from_text_environment()
+        # Kept as an alias to the discovery client for callers inspecting tracker.ai.
+        self.ai = self.discovery_ai
         if dispatcher is not None:
             self.dispatcher = dispatcher
         elif self.postgres_repository is None:
@@ -906,12 +1036,12 @@ class EventTracker:
             self.dispatcher = self.postgres_repository.task_dispatcher()
         self.feed_writer = feed_writer
         self.account_identity_fetcher = account_identity_fetcher
-        self.topic_model = os.getenv("HOTTOPIC_EVENT_TOPIC_MODEL") or "gpt-6-luna"
-        self.topic_fallback_model = os.getenv("HOTTOPIC_EVENT_TOPIC_FALLBACK_MODEL") or "gpt-6-luna"
+        self.topic_model = os.getenv("HOTTOPIC_EVENT_TOPIC_MODEL") or "gemini-3.1-flash-lite"
+        self.topic_fallback_model = os.getenv("HOTTOPIC_EVENT_TOPIC_FALLBACK_MODEL") or "gemini-3-flash"
         self.update_model = os.getenv("HOTTOPIC_EVENT_UPDATE_MODEL") or self.topic_model
         self.update_fallback_model = os.getenv("HOTTOPIC_EVENT_UPDATE_FALLBACK_MODEL") or self.topic_fallback_model
-        self.discovery_model = os.getenv("HOTTOPIC_EVENT_WEB_SEARCH_MODEL") or self.topic_model
-        self.discovery_retry_model = os.getenv("HOTTOPIC_EVENT_WEB_SEARCH_RETRY_MODEL") or self.topic_fallback_model
+        self.discovery_model = os.getenv("HOTTOPIC_EVENT_WEB_SEARCH_MODEL") or "gpt-6.1-terra"
+        self.discovery_retry_model = os.getenv("HOTTOPIC_EVENT_WEB_SEARCH_RETRY_MODEL") or self.discovery_model
         self.identity_model = os.getenv("HOTTOPIC_EVENT_IDENTITY_MODEL") or self.topic_model
         self.identity_retry_model = os.getenv("HOTTOPIC_EVENT_IDENTITY_RETRY_MODEL") or self.topic_fallback_model
         if self.db is not None:
@@ -1591,13 +1721,18 @@ class EventTracker:
             "confidence": 0.0,
         }
 
+    def _discovery_model_attempts(self) -> tuple[str, ...]:
+        if self.discovery_model == self.discovery_retry_model:
+            return (self.discovery_model, self.discovery_model)
+        return tuple(dict.fromkeys((self.discovery_model, self.discovery_retry_model)))
+
     def _call_text(self, *, prompt: str, models: tuple[str, str]) -> EventModelResult:
-        if self.ai is None:
-            raise RuntimeError("event tracking GPT client is not configured")
+        if self.text_ai is None:
+            raise RuntimeError("event tracking text client is not configured")
         errors: list[str] = []
         for model in dict.fromkeys(models):
             try:
-                return self.ai.generate_json(model=model, prompt=prompt)
+                return self.text_ai.generate_json(model=model, prompt=prompt)
             except Exception as exc:
                 errors.append(f"{model}: {type(exc).__name__}: {exc}")
         raise RuntimeError("; ".join(errors))
@@ -2222,14 +2357,14 @@ class EventTracker:
         error: Exception | None = None
         attempts = 0
         # Search citations are audit data; candidate identity is checked from FXTwitter.
-        if self.ai is None:
+        if self.discovery_ai is None:
             error = RuntimeError("event tracking GPT Web Search client is not configured")
         else:
-            for model in dict.fromkeys((self.discovery_model, self.discovery_retry_model)):
+            for model in self._discovery_model_attempts():
                 attempts += 1
                 candidate: EventModelResult | None = None
                 try:
-                    candidate = self.ai.web_search_json(model=model, prompt=prompt)
+                    candidate = self.discovery_ai.web_search_json(model=model, prompt=prompt)
                     result = candidate
                     break
                 except Exception as exc:
@@ -2533,12 +2668,12 @@ class EventTracker:
         result: EventModelResult | None = None
         parsed: Any = None
         errors: list[str] = []
-        if self.ai is None:
+        if self.text_ai is None:
             errors.append("event identity review AI is not configured")
         else:
             for model in dict.fromkeys((self.identity_model, self.identity_retry_model)):
                 try:
-                    result = self.ai.generate_json(model=model, prompt=prompt)
+                    result = self.text_ai.generate_json(model=model, prompt=prompt)
                     parsed = _parse_json_output(result.text)
                     if not isinstance(parsed, dict) or not isinstance(parsed.get("accounts"), list):
                         raise ValueError("identity review output must contain an accounts array")
