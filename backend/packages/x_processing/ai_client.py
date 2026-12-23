@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import time
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol
 
 import requests
 
@@ -133,6 +133,7 @@ class OpenAIResponsesClient:
         prompt: str,
         text_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
+        usage_observer: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
         if self.api_style == "responses":
             url = self._responses_url()
@@ -181,6 +182,9 @@ class OpenAIResponsesClient:
                 response.raise_for_status()
                 try:
                     response_payload = parse_openai_response_payload(response)
+                    usage = response_payload.get("usage")
+                    if usage_observer is not None and isinstance(usage, dict):
+                        usage_observer(usage)
                     return extractor(response_payload)
                 except Exception as exc:
                     fallback_text = self._try_chat_responses_fallback(

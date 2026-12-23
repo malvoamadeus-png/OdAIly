@@ -254,7 +254,7 @@ const SOUND_PRIORITY = {
 };
 
 function soundKeyForFeedItem(item) {
-  if (item.feed_kind === "auditor_alert") {
+  if (item.feed_kind === "auditor_alert" || item.feed_kind === "post_dedup_alert") {
     return "auditor_alert";
   }
   if (item.feed_kind === "writer3_context") {
@@ -424,6 +424,9 @@ function renderFeedCard(item) {
   const isAutoNewsflashEvent = item.feed_kind === "auto_newsflash_event";
   const isBusinessNotice = item.feed_kind === "business_news";
   const isTelegramAggregate = item.feed_kind === "telegram_aggregate";
+  const isPostDedup = item.feed_kind === "post_dedup_alert";
+  const dedupMembers = isPostDedup && Array.isArray(item.meta_json?.members) ? item.meta_json.members : [];
+  const dedupLinks = dedupMembers.map(member => `<li><a href="https://www.odaily.news/zh-CN/newsflash/${encodeURIComponent(String(member.id))}" target="_blank" rel="noreferrer">${escapeHtml(member.title)}</a></li>`).join("");
   const isFastLane = item.lane !== "low";
   const titleShouldLink = Boolean(detailUrlForItem(item)) && (!isFastLane || isTelegramAggregate);
   const isExpanded = state.expandedFeedKeys.has(itemKey);
@@ -495,7 +498,7 @@ function renderFeedCard(item) {
               : escapeHtml(safeTitle)
           }
         </h3>
-        ${isBusinessNotice || isTelegramAggregate ? "" : `<p class="feedCard__summary${
+        ${isPostDedup ? `<ul class="postDedupLinks">${dedupLinks}</ul>` : isBusinessNotice || isTelegramAggregate ? "" : `<p class="feedCard__summary${
           isExpanded ? " feedCard__summary--expanded" : ""
         }">${linkifyText(safeSummary)}</p>`}
         ${

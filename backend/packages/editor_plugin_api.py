@@ -803,6 +803,13 @@ class EditorPluginNewsGenService:
 
     def execute_newsflash_operations(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> Any:
         action = str(payload.get("action") or "")
+        if action in {"post_dedup_list", "post_dedup_annotate"}:
+            from packages.post_dedup import PostDedupRepository
+
+            try:
+                return PostDedupRepository().console(action, payload, actor.email)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise EditorPluginApiError(str(exc)) from exc
         return self.newsflash_operations.execute(action, payload, actor_email=actor.email)
 
     def execute_ai_review(self, actor: AuthenticatedEditor, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2589,6 +2596,22 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
                 })
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, "received": True})
+            return
+        if parsed_path.path in {"/internal/post-dedup/wechat/poll", "/internal/post-dedup/wechat/ack"}:
+            if not self._authorize_wechat_contribution():
+                return
+            from packages.post_dedup import PostDedupRepository
+
+            try:
+                repo = PostDedupRepository()
+                payload = self._read_json()
+                data = repo.wechat_poll(payload) if parsed_path.path.endswith("/poll") else repo.wechat_ack(payload)
+                self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, no_store=True)
+            except (ValueError, TypeError, KeyError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(exc)}, no_store=True)
+            except Exception:
+                self.log_error("post-dedup WeChat delivery failed")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": "Delivery failed"}, no_store=True)
             return
         if parsed_path.path == "/internal/wechat-contributions/ingest":
             if not self._authorize_wechat_contribution():

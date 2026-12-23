@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import FactReviewDetailPanel, { factReviewLabels, factReviewUrl } from './FactReviewDetailPanel';
+import PostDedupPanel from './PostDedupPanel';
 import {
   ChevronDown,
   ChevronLeft,
@@ -28,11 +29,12 @@ import {
   type SummaryPayload,
 } from './newsflashOperations';
 
-type TabKey = 'overview' | 'schedule' | 'summary' | 'quality' | 'contributions' | 'events';
+type TabKey = 'overview' | 'schedule' | 'summary' | 'quality' | 'contributions' | 'events' | 'post_dedup';
 type MonthlyChartMetric = 'count' | 'total_score' | 'total_views' | 'average_views';
 
 const tabs: Array<{ key: TabKey; label: string }> = [
   { key: 'overview', label: '快讯总览' },
+  { key: 'post_dedup', label: '后查重' },
   { key: 'schedule', label: '排班表' },
   { key: 'summary', label: '数据总览' },
   { key: 'quality', label: '优质快讯' },
@@ -214,6 +216,7 @@ export default function NewsflashOperationsPanel({ refreshToken = 0 }: { refresh
       </div>
       {(error || message) && <div className={error ? 'notice error' : 'notice'}>{error || message}</div>}
       {tab === 'overview' && <Overview people={people} refreshToken={refreshToken} onError={setError} onMessage={setMessage} />}
+      {tab === 'post_dedup' && <PostDedupPanel refreshToken={refreshToken} />}
       {tab === 'schedule' && <Schedule refreshToken={refreshToken} onPeople={setPeople} onError={setError} onMessage={setMessage} />}
       {tab === 'summary' && <Summary refreshToken={refreshToken} onError={setError} />}
       {tab === 'quality' && <Quality refreshToken={refreshToken} onError={setError} />}

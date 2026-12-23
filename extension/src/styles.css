@@ -428,6 +428,17 @@ body {
   background: #d97706;
 }
 
+.feedCard__rail--post_dedup_alert {
+  background: #dc2626;
+}
+
+.postDedupLinks {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .feedCard__rail--writer3_context {
   background: #2563eb;
 }

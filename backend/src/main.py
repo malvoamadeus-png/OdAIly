@@ -464,6 +464,8 @@ def parse_args() -> argparse.Namespace:
 
     fact_worker = subparsers.add_parser("fact-auditor-worker", help="Review published news facts asynchronously.")
     fact_worker.add_argument("--once", action="store_true")
+    post_dedup = subparsers.add_parser("post-dedup-worker", help="Check published editorial newsflashes for duplicates.")
+    post_dedup.add_argument("--once", action="store_true")
     fact_case = subparsers.add_parser("fact-auditor-case", help="Review an offline JSON case without reading/writing product state.")
     fact_case.add_argument("--input", required=True, help="JSON file containing title, content, original_text, original_url.")
     fact_case.add_argument("--output", help="Write complete review evidence to this JSON file.")
@@ -2550,6 +2552,10 @@ def main() -> int:
             return auditor_init_db_command(args)
         if args.command == "auditor-worker":
             return auditor_worker_command(args)
+        if args.command == "post-dedup-worker":
+            from packages.post_dedup import run_worker
+
+            return run_worker(once=args.once)
         if args.command in {"fact-auditor-worker", "fact-auditor-case", "fact-auditor-retry"}:
             return fact_auditor_command(args)
         if args.command == "writing-review-report":
