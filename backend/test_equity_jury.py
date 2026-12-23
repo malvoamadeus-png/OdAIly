@@ -254,3 +254,138 @@ def test_write_newsflash_feed_forwards_equity_jury_heat() -> None:
     assert len(captured) == 1
     assert captured[0]["equity_jury_heat"] == 0.8712
 
+
+def test_detect_equity_wire_spam_blocks_research_and_markets_and_law_firm_ads() -> None:
+    from packages.equity_jury import detect_equity_wire_spam
+
+    assert (
+        detect_equity_wire_spam(
+            url="https://www.globenewswire.com/news-release/2026/12/22/3426322/28124/en/green-tea.html",
+            content="Market report body",
+            site_key="globenewswire",
+        )
+        == "globenewswire_research_and_markets_org"
+    )
+    assert (
+        detect_equity_wire_spam(
+            url="https://www.tradingview.com/news/globenewswire:1234/",
+            content='Dublin -- "Report" has been added to ResearchAndMarkets.com\'s offering.',
+            site_key="globenewswire",
+        )
+        is not None
+    )
+    assert (
+        detect_equity_wire_spam(
+            url="https://www.globenewswire.com/news-release/2026/12/21/3425612/32716/en/now.html",
+            content="Class action notice... Attorney Advertising. Prior results do not guarantee a similar outcome.",
+            site_key="globenewswire",
+        )
+        is not None
+    )
+    assert (
+        detect_equity_wire_spam(
+            url="https://www.businesswire.com/news/home/20261221/en/",
+            content="AMC Entertainment generated the highest four-day weekend revenue in 106 years.",
+            site_key="business_wire",
+        )
+        is None
+    )
+
+
+def test_strip_wire_boilerplate_preserves_early_deal_terms_and_cuts_tail() -> None:
+    import pytest
+
+    pytest.importorskip("psycopg_pool")
+    from packages.x_processing.worker import strip_wire_boilerplate
+
+    lead = "Amgen and Souffle announced a broad strategic collaboration. " * 10
+    deal = "Souffle will receive $100 million upfront and up to $1.5 billion in milestones. "
+    tail = "About Amgen Amgen discovers and develops medicines worldwide. Forward-Looking Statements apply."
+    full = f"{lead}{deal}{tail}"
+    stripped = strip_wire_boilerplate(full)
+    assert "$100 million upfront" in stripped
+    assert "$1.5 billion in milestones" in stripped
+    assert "About Amgen" not in stripped
+    assert "Forward-Looking Statements" not in stripped
+
+
+def test_equity_fast_writer_runs_without_news_type_and_uses_two_field_schema() -> None:
+    import pytest
+    from types import SimpleNamespace
+
+    pytest.importorskip("psycopg_pool")
+    from packages.common.config import XProcessingSettings
+    from packages.x_processing.models import PipelineRecord, PromptTemplateVersion, TaskRecord
+    from packages.x_processing.title_trace import EQUITY_FAST_WRITER_JSON_SCHEMA
+    from packages.x_processing.worker import XProcessingWorker
+
+    captured: dict[str, object] = {}
+
+    class _FakeRepo:
+        def get_pipeline(self, _task_id: int) -> PipelineRecord:
+            return PipelineRecord(task_id=501, news_type=None, search_result={"decision": "new_event"})
+
+        def complete_write(self, task_id: int, **kwargs: object) -> None:
+            captured["task_id"] = task_id
+            captured.update(kwargs)
+
+    class _FakeAI:
+        def generate_text(self, **kwargs: object) -> str:
+            captured["ai_kwargs"] = kwargs
+            return json.dumps(
+                {"title": "AMC创106年最高四日周末营收", "content": "AMC宣布四日周末总营收创106年新高，观影超900万人次。"},
+                ensure_ascii=False,
+            )
+
+    worker = XProcessingWorker.__new__(XProcessingWorker)
+    worker.repository = _FakeRepo()
+    worker.settings = XProcessingSettings(
+        database_url="postgresql://unused",
+        writer_model="odaily-deepseek-auditor",
+        writer_reasoning_effort="max",
+        mixed_source_writer_model="odaily-deepseek-fast",
+        mixed_source_writer_reasoning_effort="none",
+        writer_fallback_model=None,
+        writer_fallback_reasoning_effort=None,
+    )
+    worker._current_attempt_id = None
+    worker._get_ai_client = lambda: _FakeAI()
+    worker._get_prompt = lambda key: PromptTemplateVersion(
+        id=13,
+        template_key=key,
+        version_number=13,
+        content="Full template that should NOT be used for equity fast mode",
+        feature_mode_enabled=True,
+        feature_mode_text="Feature text",
+    )
+    worker._record_attempt_context = lambda **_kwargs: None
+    worker._record_attempt_response = lambda _raw: None
+    worker._event_tracking_cancelled = lambda _task_id: False
+    worker._hyperliquid_blocked = lambda _task: False
+
+    task = TaskRecord(
+        id=501,
+        source="ai_source",
+        source_item_id="https://www.businesswire.com/news/home/1",
+        source_url="https://www.businesswire.com/news/home/1",
+        title="AMC Entertainment Generates Record Weekend Revenue",
+        content=("AMC announced record four-day weekend revenue. " * 15) + " View source version on businesswire.com: https://www.businesswire.com/news/home/1 Contacts Ryan",
+        metadata={"site_key": "business_wire", "origin_source_group": "mixed_source", "equity_jury_direct_publish": True},
+        status="writing",
+    )
+
+    worker._run_write(task)
+
+    ai_kwargs = captured["ai_kwargs"]
+    assert ai_kwargs["model"] == "odaily-deepseek-fast"
+    assert ai_kwargs["reasoning_effort"] == "none"
+    assert ai_kwargs["text_format"] == EQUITY_FAST_WRITER_JSON_SCHEMA
+    assert "View source version on businesswire.com" not in ai_kwargs["prompt"]
+    assert "Full template that should NOT be used" not in ai_kwargs["prompt"]
+    assert captured["task_id"] == 501
+    assert captured["draft_title"] == "AMC创106年最高四日周末营收"
+    assert captured["trace"]["mode"] == "equity_fast"
+    assert captured["prompt"].template_key == "mainstream_media_writer"
+    assert captured["prompt"].feature_mode_enabled is False
+
+

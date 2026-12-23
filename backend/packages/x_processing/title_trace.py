@@ -67,6 +67,21 @@ WRITER_JSON_SCHEMA = {
     "strict": True,
 }
 
+EQUITY_FAST_WRITER_JSON_SCHEMA = {
+    "type": "json_schema",
+    "name": "odaily_equity_fast_writer",
+    "schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "title": {"type": "string"},
+            "content": {"type": "string"},
+        },
+        "required": ["title", "content"],
+    },
+    "strict": True,
+}
+
 EVENT_TRACKING_WRITER_JSON_SCHEMA = {
     **WRITER_JSON_SCHEMA,
     "name": "odaily_event_tracking_writer_with_priority",
@@ -155,6 +170,33 @@ def build_known_subject_prompt(matches: list[dict[str, str]]) -> str:
     return (
         f"当前材料命中知名人物：{'、'.join(names)}。"
         "遇到这些人物观点时可使用“人名：观点”标题。"
+    )
+
+
+def parse_equity_fast_writer_output(
+    raw_output: str,
+    *,
+    known_subjects: list[dict[str, str]],
+) -> StructuredWriterResult:
+    try:
+        payload = json.loads(_strip_json_fence(raw_output))
+    except Exception as exc:
+        raise ValueError("writer output must be a valid JSON object") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("writer output must be a JSON object")
+    title = payload.get("title")
+    content = payload.get("content")
+    if not isinstance(title, str) or not isinstance(content, str):
+        raise ValueError("writer output title and content must be strings")
+    draft = parse_draft_output(f"{title}\n\n{content}")
+    return StructuredWriterResult(
+        draft=draft,
+        trace={
+            "schema_version": 1,
+            "mode": "equity_fast",
+            "matched_known_subjects": known_subjects,
+            "feature_mode_applied": False,
+        },
     )
 
 

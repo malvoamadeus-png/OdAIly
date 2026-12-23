@@ -104,10 +104,12 @@ from .searcher import (
 )
 from .telegram import TelegramClient, skipped_telegram_result
 from .title_trace import (
+    EQUITY_FAST_WRITER_JSON_SCHEMA,
     EVENT_TRACKING_WRITER_JSON_SCHEMA,
     WRITER_JSON_SCHEMA,
     build_known_subject_prompt,
     match_known_title_subjects,
+    parse_equity_fast_writer_output,
     parse_structured_writer_output,
 )
 
@@ -1351,11 +1353,12 @@ class XProcessingWorker:
                 metadata = {**metadata, 'writer_template_key': prompt_key_for_event(event)}
             task = replace(task, metadata=metadata, raw_payload=store.with_address_notes(event, include_trade_story=True))
         pipeline = self.repository.get_pipeline(task.id)
+        is_equity_fast = is_equity_jury_direct_publish_task(task)
         template_key = None
         metadata_template_key = task.metadata.get("writer_template_key")
         if metadata_template_key:
             template_key = str(metadata_template_key)
-        elif is_mainstream_media_task(task):
+        elif is_mainstream_media_task(task) or is_equity_fast:
             template_key = "mainstream_media_writer"
         elif pipeline.news_type is not None:
             template_key = PROMPT_KEY_BY_NEWS_TYPE[pipeline.news_type]
@@ -1369,13 +1372,21 @@ class XProcessingWorker:
         include_priority = task.source == EVENT_TRACKING_SOURCE
         writer_model = resolve_writer_model(task, self.settings)
         reasoning_effort = resolve_writer_reasoning_effort(task, self.settings)
-        input_prompt = build_structured_writer_prompt(
-            task=task,
-            prompt=prompt,
-            known_subjects=known_subjects,
-            include_newsflash_priority=include_priority,
-            search_result=pipeline.search_result,
-        )
+        if is_equity_fast:
+            text_format = EQUITY_FAST_WRITER_JSON_SCHEMA
+            input_prompt = build_equity_fast_writer_prompt(
+                task=task,
+                search_result=pipeline.search_result,
+            )
+        else:
+            text_format = EVENT_TRACKING_WRITER_JSON_SCHEMA if include_priority else WRITER_JSON_SCHEMA
+            input_prompt = build_structured_writer_prompt(
+                task=task,
+                prompt=prompt,
+                known_subjects=known_subjects,
+                include_newsflash_priority=include_priority,
+                search_result=pipeline.search_result,
+            )
         self._record_attempt_context(
             input_evidence={"source": task.source, "source_item_id": task.source_item_id, "source_url": task.source_url,
                             "title": task.title, "input_prompt_sha256": hashlib.sha256(input_prompt.encode("utf-8")).hexdigest()},
@@ -1384,26 +1395,33 @@ class XProcessingWorker:
                 "content": prompt.content, "feature_mode_enabled": prompt.feature_mode_enabled,
                 "feature_mode_text": prompt.feature_mode_text, "model": writer_model,
                 "reasoning_effort": reasoning_effort,
-                "schema": EVENT_TRACKING_WRITER_JSON_SCHEMA if include_priority else WRITER_JSON_SCHEMA,
+                "schema": text_format,
+                "equity_fast_mode": is_equity_fast,
             },
         )
         write_result = generate_text_with_fallback(
             self._get_ai_client(),
             primary_model=writer_model,
             prompt=input_prompt,
-            text_format=EVENT_TRACKING_WRITER_JSON_SCHEMA if include_priority else WRITER_JSON_SCHEMA,
+            text_format=text_format,
             reasoning_effort=reasoning_effort,
             fallback_model=self.settings.writer_fallback_model,
             fallback_reasoning_effort=self.settings.writer_fallback_reasoning_effort,
         )
         raw_output = write_result.raw_output
         self._record_attempt_response(raw_output)
-        structured = parse_structured_writer_output(
-            raw_output,
-            known_subjects=known_subjects,
-            feature_mode_enabled=prompt.feature_mode_enabled,
-            include_newsflash_priority=include_priority,
-        )
+        if is_equity_fast:
+            structured = parse_equity_fast_writer_output(
+                raw_output,
+                known_subjects=known_subjects,
+            )
+        else:
+            structured = parse_structured_writer_output(
+                raw_output,
+                known_subjects=known_subjects,
+                feature_mode_enabled=prompt.feature_mode_enabled,
+                include_newsflash_priority=include_priority,
+            )
         if task.source == HYPERLIQUID_SOURCE:
             from packages.hyperliquid_news.copy import normalize_account_copy
             corrected = normalize_account_copy(structured.draft, task.raw_payload)
@@ -2287,9 +2305,76 @@ WRITER_CORE_RULE_TEMPLATE_KEYS = frozenset({
 })
 
 
+def is_equity_jury_direct_publish_task(task: TaskRecord) -> bool:
+    return bool((task.metadata or {}).get("equity_jury_direct_publish"))
+
+
+_WIRE_BOILERPLATE_RE = re.compile(
+    r"(?:(?<=[.!?])\s+|\n\s*)"
+    r"(?:"
+    r"About\s+[A-Z][A-Za-z0-9&.,'\-\s]{1,50}(?=\s+(?:[A-Z]|\()|\n)"
+    r"|Forward[- ]Looking\s+Statements?\b"
+    r"|Safe\s+Harbor(?:\s+Statement)?\b"
+    r"|Cautionary\s+(?:Statement|Note)\b"
+    r"|View\s+source\s+version\s+on\s+businesswire\.com"
+    r"|SOURCE\s+[A-Z]"
+    r"|Contacts?\s+(?:Media\s+Contact|[A-Z][a-z]+\s+[A-Z])"
+    r"|Media\s+Contact\s*:"
+    r"|CONTACT\s*:"
+    r"|For\s+more\s+information,\s+please\s+contact\b"
+    r")"
+)
+
+
+def strip_wire_boilerplate(text: str, *, min_lead_chars: int = 400) -> str:
+    """Trim standard PR/wire trailing boilerplate without truncating early deal terms."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= min_lead_chars:
+        return cleaned
+    for match in _WIRE_BOILERPLATE_RE.finditer(cleaned):
+        if match.start() >= min_lead_chars:
+            return cleaned[: match.start()].strip()
+    return cleaned
+
+
 def effective_writer_prompt(task: TaskRecord, prompt: PromptTemplateVersion) -> PromptTemplateVersion:
-    if task.source == HYPERLIQUID_SOURCE and prompt.feature_mode_enabled:
+    if (task.source == HYPERLIQUID_SOURCE or is_equity_jury_direct_publish_task(task)) and prompt.feature_mode_enabled:
         return replace(prompt, feature_mode_enabled=False, feature_mode_text="")
+    return prompt
+
+
+def build_equity_fast_writer_prompt(
+    *,
+    task: TaskRecord,
+    search_result: dict[str, Any] | None = None,
+) -> str:
+    body = strip_wire_boilerplate(task.content)
+    prompt = (
+        "你是财经快讯编辑。根据原文写一条极简中文快讯，只输出 JSON："
+        '{"title":"...","content":"..."}，不要 Markdown 或解释。\n'
+        "要求：\n"
+        "1. 标题不超过28字，直接写主体与核心动作或结果；勿加字段标签或 Odaily 刊头。\n"
+        "2. 正文1-2句（不超过100字），写清谁做了什么、核心数据与结果，少用泛化表达。\n"
+        "3. 严格忠于原文：主语、动作、对象和数字单位不得改错；百分比不擅自加“超/超过”；"
+        "负数盈亏写“亏损XX美元”；待批准/预期不得写成已完成。\n"
+        "4. 有通行中文名的知名美股公司用中文名（如苹果、英伟达、特斯拉、微软、亚马逊、谷歌），"
+        "其余保留英文原名。\n\n"
+        f"原文标题：{(task.title or '').strip()}\n"
+        f"原文正文：{body}"
+    )
+    update_target = search_result.get("update_target") if isinstance(search_result, dict) else None
+    if (
+        isinstance(search_result, dict)
+        and search_result.get("decision") == "same_event_update"
+        and isinstance(update_target, dict)
+    ):
+        prompt = (
+            f"{prompt}\n\n"
+            "【同一事件新增事实】\n"
+            "仅把新增事实作为本次主句，勿重复旧稿已披露内容。\n"
+            f"新增事实：{json.dumps(search_result.get('new_facts') or [], ensure_ascii=False)}\n"
+            f"旧稿标题：{update_target.get('title') or ''}"
+        )
     return prompt
 
 

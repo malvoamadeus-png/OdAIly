@@ -37,6 +37,26 @@ _APPLE_NON_COMPANY_FOLLOWERS = (
     r"trees?|fruits?|vinegar|sauce|blossoms?|industry|varieties|picking|season)"
 )
 
+_WIRE_BODY_SPAM_RE = re.compile(
+    r"ResearchAndMarkets\.com(?:'s|\u2019s)\s+offering"
+    r"|Attorney\s+Advertising"
+    r"|Prior\s+results\s+do\s+not\s+guarantee\s+a\s+similar\s+outcome"
+    r"|Past\s+results\s+do\s+not\s+guarantee\s+future\s+outcomes",
+    re.IGNORECASE,
+)
+
+
+def detect_equity_wire_spam(*, url: str = "", content: str = "", site_key: str = "") -> str | None:
+    """Return a short spam reason for low-value wire press releases, else None."""
+    norm_url = (url or "").strip().lower()
+    norm_site = (site_key or "").strip().lower()
+    if (norm_site == "globenewswire" or "globenewswire.com" in norm_url) and "/28124/" in norm_url:
+        return "globenewswire_research_and_markets_org"
+    hit = _WIRE_BODY_SPAM_RE.search(content or "")
+    if hit is not None:
+        return f"wire_body_spam:{hit.group(0)[:48]}"
+    return None
+
 
 @dataclass(slots=True, frozen=True)
 class MatchResult:

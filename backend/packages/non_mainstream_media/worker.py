@@ -21,6 +21,7 @@ from packages.common.source_exclusions import (
 )
 from packages.equity_jury import (
     EquityAliasMatcher,
+    detect_equity_wire_spam,
     get_jury_mode,
     get_jury_threshold,
     score_remote as score_equity_jury,
@@ -900,7 +901,16 @@ class NonMainstreamMediaWorker:
                         self._equity_matcher = EquityAliasMatcher.from_file()
                     equity_matcher = self._equity_matcher
                 match_res = equity_matcher.match(article.title, body_head)
-                if match_res.is_spam:
+                wire_spam_reason = (
+                    None
+                    if match_res.is_spam
+                    else detect_equity_wire_spam(
+                        url=article.canonical_url,
+                        content=article.content,
+                        site_key=source.site_key,
+                    )
+                )
+                if match_res.is_spam or wire_spam_reason is not None:
                     counts["equity_jury_spam_discard"] = counts.get("equity_jury_spam_discard", 0) + 1
                     counts["classified_discard"] = counts.get("classified_discard", 0) + 1
                     inserted = _mark_seen_item(article.canonical_url, include_fp=True)
