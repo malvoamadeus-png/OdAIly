@@ -840,11 +840,18 @@ def test_mixed_source_strict_two_branch_routing(monkeypatch):
             "latency_ms": 48.0,
         }
 
+    submitted_jobs: list[dict] = []
+
+    class RecordingPipelineClient:
+        def submit_job(self, **kwargs):
+            submitted_jobs.append(kwargs)
+
     monkeypatch.setattr("packages.non_mainstream_media.worker.predict_local_classifier", fake_predict)
     monkeypatch.setattr("packages.non_mainstream_media.worker.score_equity_jury", fake_jury)
     worker = NonMainstreamMediaWorker(
         repository=repository,
         site_registry={site.site_key: site},
+        pipeline_client=RecordingPipelineClient(),  # type: ignore[arg-type]
         mixed_classifier=VerifyClassifier(),
         enable_tv_sse=False,
     )
@@ -913,6 +920,11 @@ def test_mixed_source_strict_two_branch_routing(monkeypatch):
     assert repository.tasks[2]["metadata"]["classification_model"] == "equity-jury-v1"
     assert repository.tasks[2]["metadata"]["equity_jury"]["matched_tickers"] == ["NVDA"]
     assert "mixed_crypto_llm_verify" not in repository.tasks[2]["metadata"]
+
+    assert len(submitted_jobs) == 3
+    assert "payload" not in submitted_jobs[0]
+    assert submitted_jobs[1]["payload"] == {"priority_lane": "equity_fast"}
+    assert submitted_jobs[2]["payload"] == {"priority_lane": "equity_fast"}
 
 
 def test_mixed_source_verify_crypto_llm_can_be_disabled(monkeypatch):

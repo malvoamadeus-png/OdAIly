@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -90,6 +91,7 @@ class LocalPipelineProcessor:
         x_settings: XProcessingSettings,
         alert_settings: ExternalMediaAlertSettings,
         worker_id_suffix: str | None = None,
+        search_stage_lock: threading.Lock | None = None,
     ) -> None:
         self.database_url = database_url
         self.paths = get_paths()
@@ -101,6 +103,8 @@ class LocalPipelineProcessor:
         self.alert_settings = alert_settings
         suffix = f"-{worker_id_suffix.strip()}" if worker_id_suffix and worker_id_suffix.strip() else ""
         self.worker_id = f"local_pipeline-{os.getpid()}{suffix}"
+        self._search_stage_lock = search_stage_lock
+        self._heartbeat_lock = threading.Lock()
         self._x_workers: dict[str, XProcessingWorker] = {}
         self._alert_workers: dict[str, ExternalMediaAlertWorker] = {}
         if self.paths.searcher_cache_path is None:
@@ -208,12 +212,18 @@ class LocalPipelineProcessor:
         raise ValueError(f"unknown local pipeline job_type: {job.job_type}")
 
     def record_heartbeat(self, *, success: bool, error: str | None, metadata: dict | None = None) -> None:
-        self._heartbeat.send(
-            status="ok" if success else "failed",
-            success=success,
-            error=error,
-            metadata=metadata or {},
-        )
+        with self._heartbeat_lock:
+            self._heartbeat.send(
+                status="ok" if success else "failed",
+                success=success,
+                error=error,
+                metadata=metadata or {},
+            )
+
+    def _stage_lock(self, stage: str):
+        if stage == "search" and self._search_stage_lock is not None:
+            return self._search_stage_lock
+        return nullcontext()
 
     def _process_write_flow(self, job: LocalPipelineJob) -> LocalPipelineRunResult:
         self.x_repository.ensure_pipeline(job.task_id)
@@ -223,40 +233,41 @@ class LocalPipelineProcessor:
         task = self._x_worker("judge_crypto")._resolve_task_author_name(task)
         sequence = self._remaining_write_flow_sequence(task)
         for stage in sequence:
-            task = self.x_repository.get_task(job.task_id)
-            if task.status in X_TERMINAL_STATUSES:
-                return LocalPipelineRunResult(task.id, task.status, f"stopped at {task.status}")
-            worker = self._x_worker(stage)
-            claimed_task = self.x_repository.claim_task_by_id(
-                stage,  # type: ignore[arg-type]
-                task_id=task.id,
-                worker_id=worker.worker_id,
-            )
-            if claimed_task is None:
-                current = self.x_repository.get_task(task.id)
-                if current.status in X_TERMINAL_STATUSES:
-                    return LocalPipelineRunResult(current.id, current.status, f"stopped at {current.status}")
-                if current.status in X_FAILURE_STATUSES:
-                    raise RuntimeError(
-                        f"task {task.id} stage {stage} failed task could not be reclaimed; "
-                        f"current_status={current.status}"
-                    )
-                if current.status not in X_PROCESSING_STATUSES:
-                    raise RuntimeError(
-                        f"task {task.id} stage {stage} is not eligible for claim; "
-                        f"current_status={current.status}"
-                    )
-                raise RuntimeError(
-                    f"task {task.id} stage {stage} is owned by another worker; current_status={current.status}"
+            with self._stage_lock(stage):
+                task = self.x_repository.get_task(job.task_id)
+                if task.status in X_TERMINAL_STATUSES:
+                    return LocalPipelineRunResult(task.id, task.status, f"stopped at {task.status}")
+                worker = self._x_worker(stage)
+                claimed_task = self.x_repository.claim_task_by_id(
+                    stage,  # type: ignore[arg-type]
+                    task_id=task.id,
+                    worker_id=worker.worker_id,
                 )
-            task = worker._resolve_task_author_name(claimed_task)
-            if worker._expire_task_if_stale(task):
-                task = self.x_repository.get_task(job.task_id)
-                return LocalPipelineRunResult(task.id, task.status, "expired")
-            result = worker.process_claimed_task(task)
-            if result.failed:
-                task = self.x_repository.get_task(job.task_id)
-                raise RuntimeError(result.message or task.status)
+                if claimed_task is None:
+                    current = self.x_repository.get_task(task.id)
+                    if current.status in X_TERMINAL_STATUSES:
+                        return LocalPipelineRunResult(current.id, current.status, f"stopped at {current.status}")
+                    if current.status in X_FAILURE_STATUSES:
+                        raise RuntimeError(
+                            f"task {task.id} stage {stage} failed task could not be reclaimed; "
+                            f"current_status={current.status}"
+                        )
+                    if current.status not in X_PROCESSING_STATUSES:
+                        raise RuntimeError(
+                            f"task {task.id} stage {stage} is not eligible for claim; "
+                            f"current_status={current.status}"
+                        )
+                    raise RuntimeError(
+                        f"task {task.id} stage {stage} is owned by another worker; current_status={current.status}"
+                    )
+                task = worker._resolve_task_author_name(claimed_task)
+                if worker._expire_task_if_stale(task):
+                    task = self.x_repository.get_task(job.task_id)
+                    return LocalPipelineRunResult(task.id, task.status, "expired")
+                result = worker.process_claimed_task(task)
+                if result.failed:
+                    task = self.x_repository.get_task(job.task_id)
+                    raise RuntimeError(result.message or task.status)
         task = self.x_repository.get_task(job.task_id)
         return LocalPipelineRunResult(task.id, task.status, "write_flow completed")
 
@@ -266,22 +277,23 @@ class LocalPipelineProcessor:
         if task.status in ALERT_TERMINAL_STATUSES:
             return LocalPipelineRunResult(task.id, task.status, f"stopped at {task.status}")
         for stage in self._remaining_alert_sequence(task.status):
-            task = self.alert_repository.get_task(job.task_id)
-            if task.status in ALERT_TERMINAL_STATUSES:
-                return LocalPipelineRunResult(task.id, task.status, f"stopped at {task.status}")
-            worker = self._alert_worker(stage)
-            claimed_task = self.alert_repository.claim_task_by_id(
-                stage, task_id=task.id, worker_id=worker.worker_id,
-            )
-            if claimed_task is None or claimed_task.id != task.id:
-                raise RuntimeError(f"task {task.id} stage {stage} could not be claimed")
-            try:
-                result = worker.process_claimed_task(claimed_task)
-                if result.failed:
-                    raise RuntimeError(result.message)
-            except AlertHandledStageError as exc:
+            with self._stage_lock(stage):
                 task = self.alert_repository.get_task(job.task_id)
-                raise RuntimeError(str(exc) or task.status) from exc
+                if task.status in ALERT_TERMINAL_STATUSES:
+                    return LocalPipelineRunResult(task.id, task.status, f"stopped at {task.status}")
+                worker = self._alert_worker(stage)
+                claimed_task = self.alert_repository.claim_task_by_id(
+                    stage, task_id=task.id, worker_id=worker.worker_id,
+                )
+                if claimed_task is None or claimed_task.id != task.id:
+                    raise RuntimeError(f"task {task.id} stage {stage} could not be claimed")
+                try:
+                    result = worker.process_claimed_task(claimed_task)
+                    if result.failed:
+                        raise RuntimeError(result.message)
+                except AlertHandledStageError as exc:
+                    task = self.alert_repository.get_task(job.task_id)
+                    raise RuntimeError(str(exc) or task.status) from exc
         task = self.alert_repository.get_task(job.task_id)
         return LocalPipelineRunResult(task.id, task.status, "alert_only completed")
 

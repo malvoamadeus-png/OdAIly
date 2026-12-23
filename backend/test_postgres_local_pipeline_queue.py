@@ -290,3 +290,130 @@ def test_postgres_local_pipeline_http_job_is_processed(queue_settings, monkeypat
         with connect_postgres(schema="main", application_name="odaily-local-pipeline-test-cleanup", settings=queue_settings) as cleanup:
             cleanup.execute("DELETE FROM main._odaily_schema_migrations WHERE schema_name=%s AND component='local_pipeline'", (schema,))
             cleanup.execute("DROP SCHEMA IF EXISTS " + sql.Identifier(schema).as_string(cleanup) + " CASCADE")
+
+
+def test_postgres_queue_sql_for_lane_filtering_and_multi_worker_exclusion() -> None:
+    from contextlib import contextmanager
+    from packages.local_pipeline.postgres_queue import PostgresLocalPipelineQueue
+
+    executed: list[tuple[str, tuple]] = []
+
+    class _Result:
+        rowcount = 1
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return [
+                {"lane": "default", "status": "pending", "count": 2},
+                {"lane": "equity_fast", "status": "running", "count": 1},
+            ]
+
+    class _Conn:
+        @contextmanager
+        def transaction(self):
+            yield self
+
+        def execute(self, sql_text, params=()):
+            executed.append((str(sql_text), tuple(params)))
+            return _Result()
+
+    queue = object.__new__(PostgresLocalPipelineQueue)
+    queue.storage_epoch = "unit-epoch"
+    queue.max_attempts = 3
+    queue.schema = "local_pipeline"
+
+    @contextmanager
+    def _fake_connect(role: str):
+        yield _Conn()
+
+    queue._connect = _fake_connect  # type: ignore[method-assign]
+
+    assert queue.claim_next(worker_id="fast-0", lane="equity_fast") is None
+    sql_fast, params_fast = executed[-1]
+    assert "COALESCE(payload->>'priority_lane','')=%s" in sql_fast
+    assert params_fast[-1] == "equity_fast"
+
+    assert queue.claim_next(worker_id="default", exclude_lanes=("equity_fast",)) is None
+    sql_default, params_default = executed[-1]
+    assert "NOT (COALESCE(payload->>'priority_lane','') = ANY(%s))" in sql_default
+    assert params_default[-1] == ["equity_fast"]
+
+    recovered = queue.requeue_stale_running_jobs(
+        stale_before=datetime.now(UTC) - timedelta(minutes=30),
+        exclude_worker_id="default",
+        exclude_worker_ids=("default", "fast-0", "fast-1"),
+    )
+    assert recovered == 1
+    sql_recover, params_recover = executed[-1]
+    assert "NOT (locked_by = ANY(%s))" in sql_recover
+    assert params_recover[-1] == ["default", "fast-0", "fast-1"]
+
+    by_lane = queue.stats_by_lane()
+    assert by_lane == {"default": {"pending": 2}, "equity_fast": {"running": 1}}
+
+
+def test_postgres_queue_lane_filtering_and_multi_worker_stale_exclusion(queue_settings, monkeypatch) -> None:
+    from packages.common.pg_native import connect_postgres
+    from packages.local_pipeline.postgres_queue import PostgresLocalPipelineQueue
+    from psycopg.sql import Identifier
+
+    schema = "test_lp_lane_" + uuid.uuid4().hex[:10]
+    monkeypatch.setattr("packages.local_pipeline.postgres_queue.load_storage_settings", lambda: type("Storage", (), {"epoch": "lane-test"})())
+    monkeypatch.setattr("packages.local_pipeline.postgres_queue.load_postgres_settings", lambda: queue_settings)
+    original_connect = connect_postgres
+    monkeypatch.setattr(
+        "packages.local_pipeline.postgres_queue.connect_postgres",
+        lambda *, schema, application_name=None, settings=None: original_connect(
+            schema=schema, application_name=application_name, settings=settings or queue_settings
+        ),
+    )
+    try:
+        queue = PostgresLocalPipelineQueue(max_attempts=3, schema=schema)
+        queue.enqueue(job_type="write_flow", task_id=1, source="non_mainstream_media", source_item_id="normal-1")
+        queue.enqueue(
+            job_type="write_flow",
+            task_id=2,
+            source="ai_source",
+            source_item_id="equity-1",
+            payload={"priority_lane": "equity_fast"},
+        )
+        queue.enqueue(
+            job_type="write_flow",
+            task_id=3,
+            source="ai_source",
+            source_item_id="equity-2",
+            payload={"priority_lane": "equity_fast"},
+        )
+        assert queue.stats_by_lane() == {
+            "default": {"pending": 1},
+            "equity_fast": {"pending": 2},
+        }
+
+        default_job = queue.claim_next(worker_id="default-worker", exclude_lanes=("equity_fast",))
+        assert default_job is not None and default_job.task_id == 1
+        assert queue.claim_next(worker_id="default-worker", exclude_lanes=("equity_fast",)) is None
+
+        fast0_job = queue.claim_next(worker_id="fast-0", lane="equity_fast")
+        fast1_job = queue.claim_next(worker_id="fast-1", lane="equity_fast")
+        assert fast0_job is not None and fast0_job.task_id == 2
+        assert fast1_job is not None and fast1_job.task_id == 3
+        assert queue.claim_next(worker_id="fast-0", lane="equity_fast") is None
+
+        old = datetime.now(UTC) - timedelta(minutes=35)
+        with connect_postgres(schema=schema, settings=queue_settings) as conn:
+            conn.execute("UPDATE local_pipeline_jobs SET locked_at=%s", (old,))
+        # Excluding default-worker and fast-0 must recover ONLY fast-1's job
+        recovered = queue.requeue_stale_running_jobs(
+            stale_before=datetime.now(UTC) - timedelta(minutes=30),
+            exclude_worker_ids=("default-worker", "fast-0"),
+        )
+        assert recovered == 1
+        reclaimed = queue.claim_next(worker_id="fast-1", lane="equity_fast")
+        assert reclaimed is not None and reclaimed.task_id == 3
+    finally:
+        with connect_postgres(schema="main", application_name="odaily-local-pipeline-test-cleanup", settings=queue_settings) as cleanup:
+            cleanup.execute("DELETE FROM main._odaily_schema_migrations WHERE schema_name=%s AND component='local_pipeline'", (schema,))
+            cleanup.execute("DROP SCHEMA IF EXISTS " + Identifier(schema).as_string(cleanup) + " CASCADE")
+

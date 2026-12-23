@@ -10,6 +10,7 @@ WorkingDirectory=/opt/OdAIly
 EnvironmentFile=-/opt/OdAIly/.env
 Environment=PYTHONUNBUFFERED=1
 Environment=ODAILY_SYSTEM_OBSERVABILITY_DIR=/data/OdAIly/system-observability
+Environment=ODAILY_POSTGRES_POOL_MAX_SIZE=4
 ExecStart=/opt/OdAIly/.venv/bin/python backend/src/main.py local-pipeline-server --host 127.0.0.1 --port 8776
 Restart=always
 RestartSec=10

@@ -31,7 +31,7 @@ from packages.local_classifier import (
     get_mode as get_local_classifier_mode,
     predict_remote as predict_local_classifier,
 )
-from packages.local_pipeline.client import LocalPipelineClient
+from packages.local_pipeline.client import EQUITY_FAST_LANE, LocalPipelineClient
 from .classifier import MixedSourceClassifier, build_mixed_source_classifier
 from . import public_text
 from .fetcher import (
@@ -1156,7 +1156,7 @@ class NonMainstreamMediaWorker:
                 ),
                 source_item_id=article.canonical_url,
                 payload=(
-                    {"priority_lane": "equity_fast"}
+                    {"priority_lane": EQUITY_FAST_LANE}
                     if bool(article.metadata.get("equity_jury_direct_publish"))
                     else None
                 ),

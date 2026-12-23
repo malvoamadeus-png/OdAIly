@@ -4,7 +4,7 @@ import json
 import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Sequence
 
 from packages.common.pg_native import PostgresMigration, apply_schema_migrations, connect_postgres
 from packages.common.storage import load_postgres_settings, load_storage_settings
@@ -173,19 +173,41 @@ class PostgresLocalPipelineQueue:
                 """, (worker_id, now, token, now, row["id"])).fetchone()
         return self._job(claimed)
 
-    def requeue_stale_running_jobs(self, *, stale_before: datetime, exclude_worker_id: str | None = None) -> int:
+    def requeue_stale_running_jobs(
+        self,
+        *,
+        stale_before: datetime,
+        exclude_worker_id: str | None = None,
+        exclude_worker_ids: Sequence[str] | None = None,
+    ) -> int:
         now = utc_now()
+        excluded = list(
+            dict.fromkeys(
+                worker_id
+                for worker_id in (*(exclude_worker_ids or ()), exclude_worker_id)
+                if worker_id
+            )
+        )
+        where_clauses = [
+            "status='running'",
+            "storage_epoch=%s",
+            "locked_at < %s",
+        ]
+        params: list[Any] = [self.max_attempts, now, now, self.storage_epoch, stale_before]
+        if excluded:
+            where_clauses.append("(locked_by IS NULL OR NOT (locked_by = ANY(%s)))")
+            params.append(excluded)
+        where_sql = " AND ".join(where_clauses)
         with self._connect("recover") as conn:
-            result = conn.execute("""
+            result = conn.execute(f"""
                 UPDATE local_pipeline_jobs SET
                     status=CASE WHEN attempt_count >= %s THEN 'exhausted' ELSE 'failed' END,
                     locked_by=NULL,locked_at=NULL,lease_token=NULL,
                     last_error=CASE WHEN coalesce(last_error,'')='' THEN 'stale running job requeued after worker restart'
                         ELSE left(last_error,1800) || E'\\n[stale running job requeued after worker restart]' END,
                     next_attempt_at=%s,updated_at=%s
-                WHERE status='running' AND storage_epoch=%s AND locked_at < %s
-                  AND (%s::text IS NULL OR locked_by IS NULL OR locked_by <> %s)
-            """, (self.max_attempts, now, now, self.storage_epoch, stale_before, exclude_worker_id, exclude_worker_id))
+                WHERE {where_sql}
+            """, tuple(params))
             return result.rowcount or 0
 
     def mark_succeeded(self, job_id: int, *, lease_token: str | None = None) -> bool:
@@ -220,6 +242,27 @@ class PostgresLocalPipelineQueue:
         with self._connect("stats") as conn:
             rows = conn.execute("SELECT status,count(*) AS count FROM local_pipeline_jobs WHERE storage_epoch=%s GROUP BY status", (self.storage_epoch,)).fetchall()
         return {row["status"]: int(row["count"]) for row in rows}
+
+    def stats_by_lane(self) -> dict[str, dict[str, int]]:
+        with self._connect("stats") as conn:
+            rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(payload->>'priority_lane',''), 'default') AS lane,
+                       status,
+                       count(*) AS count
+                FROM local_pipeline_jobs
+                WHERE storage_epoch=%s
+                  AND status IN ('pending','running','failed')
+                  AND attempt_count < %s
+                GROUP BY 1, 2
+                ORDER BY 1, 2
+                """,
+                (self.storage_epoch, self.max_attempts),
+            ).fetchall()
+        result: dict[str, dict[str, int]] = {}
+        for row in rows:
+            result.setdefault(str(row["lane"]), {})[str(row["status"])] = int(row["count"])
+        return result
 
     def stats_by_epoch(self) -> dict[str, dict[str, int]]:
         with self._connect("stats") as conn:

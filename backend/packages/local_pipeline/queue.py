@@ -6,13 +6,14 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from packages.common.storage import load_storage_settings
 
+from .client import EQUITY_FAST_LANE
+
 
 LocalPipelineJobType = Literal["write_flow", "alert_only"]
-EQUITY_FAST_LANE = "equity_fast"
 
 
 def utc_now() -> datetime:
@@ -206,12 +207,37 @@ class LocalPipelineQueue:
             conn.commit()
             return self._row_to_job(row)
 
-    def requeue_stale_running_jobs(self, *, stale_before: datetime, exclude_worker_id: str | None = None) -> int:
+    def requeue_stale_running_jobs(
+        self,
+        *,
+        stale_before: datetime,
+        exclude_worker_id: str | None = None,
+        exclude_worker_ids: Sequence[str] | None = None,
+    ) -> int:
         now = encode_dt()
         cutoff = encode_dt(stale_before)
+        excluded = tuple(
+            dict.fromkeys(
+                worker_id
+                for worker_id in (*(exclude_worker_ids or ()), exclude_worker_id)
+                if worker_id
+            )
+        )
+        where_clauses = [
+            "status = 'running'",
+            "storage_epoch = ?",
+            "locked_at IS NOT NULL",
+            "locked_at < ?",
+        ]
+        params: list[Any] = [self.max_attempts, now, now, self.storage_epoch, cutoff]
+        if excluded:
+            placeholders = ",".join("?" for _ in excluded)
+            where_clauses.append(f"(locked_by IS NULL OR locked_by NOT IN ({placeholders}))")
+            params.extend(excluded)
+        where_sql = "\n                  AND ".join(where_clauses)
         with self._connect() as conn:
             cursor = conn.execute(
-                """
+                f"""
                 UPDATE local_pipeline_jobs
                 SET status = CASE WHEN attempt_count >= ? THEN 'exhausted' ELSE 'failed' END,
                     locked_by = NULL,
@@ -223,13 +249,9 @@ class LocalPipelineQueue:
                     END,
                     next_attempt_at = ?,
                     updated_at = ?
-                WHERE status = 'running'
-                  AND storage_epoch = ?
-                  AND locked_at IS NOT NULL
-                  AND locked_at < ?
-                  AND (? IS NULL OR locked_by IS NULL OR locked_by <> ?)
+                WHERE {where_sql}
                 """,
-                (self.max_attempts, now, now, self.storage_epoch, cutoff, exclude_worker_id, exclude_worker_id),
+                tuple(params),
             )
             return int(cursor.rowcount or 0)
 
@@ -346,6 +368,27 @@ class LocalPipelineQueue:
                 (self.storage_epoch,),
             ).fetchall()
         return {str(row["status"]): int(row["count"]) for row in rows}
+
+    def stats_by_lane(self) -> dict[str, dict[str, int]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(json_extract(payload, '$.priority_lane'), ''), 'default') AS lane,
+                       status,
+                       count(*) AS count
+                FROM local_pipeline_jobs
+                WHERE storage_epoch = ?
+                  AND status IN ('pending', 'running', 'failed')
+                  AND attempt_count < ?
+                GROUP BY lane, status
+                ORDER BY lane, status
+                """,
+                (self.storage_epoch, self.max_attempts),
+            ).fetchall()
+        result: dict[str, dict[str, int]] = {}
+        for row in rows:
+            result.setdefault(str(row["lane"]), {})[str(row["status"])] = int(row["count"])
+        return result
 
     def stats_by_epoch(self) -> dict[str, dict[str, int]]:
         with self._connect() as conn:
