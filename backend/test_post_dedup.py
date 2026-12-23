@@ -50,7 +50,8 @@ def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatc
         feed = PostgresEditorPluginLocalStore()
         now = datetime.now(UTC)
         with repo.connect() as conn:
-            conn.execute("INSERT INTO post_dedup_state(enabled_at) VALUES(%s)", (now-timedelta(hours=1),))
+            # The two reports were published just before activation and became due after it.
+            conn.execute("INSERT INTO post_dedup_state(enabled_at) VALUES(%s)", (now-timedelta(minutes=7),))
 
         def insert(id: str, seconds: int, category: str | None, subject: str = "示例协议"):
             published = now-timedelta(minutes=8)+timedelta(seconds=seconds)

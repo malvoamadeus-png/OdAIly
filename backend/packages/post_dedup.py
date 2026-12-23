@@ -171,12 +171,12 @@ class PostDedupRepository:
     def enqueue(self):
         with self.connect() as conn, conn.transaction():
             conn.execute("INSERT INTO post_dedup_state(singleton,enabled_at) VALUES(true,now()) ON CONFLICT DO NOTHING")
-            state = conn.execute("SELECT enabled_at,now() AS now FROM post_dedup_state").fetchone()
+            state = conn.execute("SELECT enabled_at-interval '5 minutes' AS earliest_publication,now() AS now FROM post_dedup_state").fetchone()
             conn.execute(f"""INSERT INTO post_dedup_jobs(source_id,title,content,published_at,category)
                 SELECT id,title,content,published_at,category FROM ({ELIGIBLE}) e
                 WHERE category IN ('manual','ai_regular') AND published_at <= now()-interval '5 minutes'
                 AND NOT EXISTS(SELECT 1 FROM post_dedup_jobs j WHERE j.source_id=e.id)
-                ORDER BY published_at LIMIT 100 ON CONFLICT DO NOTHING""", (state["enabled_at"], state["now"]))
+                ORDER BY published_at LIMIT 100 ON CONFLICT DO NOTHING""", (state["earliest_publication"], state["now"]))
             conn.execute("""UPDATE post_dedup_alerts a SET wechat_state='skipped',wechat_note='无可领取的在线会话或提醒已更新处理'
                 WHERE a.wechat_state='pending' AND (a.superseded_by IS NOT NULL OR a.handling<>'pending' OR
                 (a.created_at<now()-interval '90 seconds' AND NOT EXISTS (SELECT 1 FROM post_dedup_wechat_sessions s
