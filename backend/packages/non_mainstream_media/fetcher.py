@@ -94,6 +94,9 @@ HANKYUNG_PREMIUM_LIST_URL = "https://www.hankyung.com/premium9/0100001"
 HANKYUNG_TIMEZONE = timezone(timedelta(hours=9))
 BUSINESS_INSIDER_BASE_URL = "https://www.businessinsider.com"
 BUSINESS_INSIDER_LATEST_URL = "https://www.businessinsider.com/latest"
+BUSINESS_INSIDER_NEWS_SITEMAP_URL = "https://www.businessinsider.com/sitemap/google-news.xml"
+PRNEWSWIRE_GLOBAL_ALLOWED_LANGUAGES = ("en",)
+PRNEWSWIRE_APAC_ALLOWED_LANGUAGES = ("en", "zh")
 PRNEWSWIRE_APAC_BASE_URL = "https://www.prnewswire.com/apac/news-releases/news-releases-list/"
 PRNEWSWIRE_APAC_LIST_URL = f"{PRNEWSWIRE_APAC_BASE_URL}?pagesize=100"
 PRNEWSWIRE_APAC_RSS_URL = "https://www.prnewswire.com/apac/rss/news-releases-list.rss"
@@ -465,8 +468,12 @@ def fetch_discovered_pages(
             backoff_seconds=backoff_seconds,
         )
     if site.site_key == "businessinsider_latest":
-        html = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
-        return discover_businessinsider_pages(html, base_url=site.homepage_url)
+        return fetch_businessinsider_discovered_pages(
+            site,
+            timeout_seconds=timeout_seconds,
+            max_attempts=max_attempts,
+            backoff_seconds=backoff_seconds,
+        )
     if site.site_key == "treasury_press_releases":
         html = fetch_html(site.list_url, timeout_seconds=timeout_seconds, max_attempts=max_attempts, backoff_seconds=backoff_seconds)
         return discover_treasury_press_release_pages(html, base_url=site.homepage_url)
@@ -787,7 +794,21 @@ def fetch_routed_payload(url: str, *, timeout_seconds: float, route: str = "dire
     )
 
 
-def discover_news_sitemap_pages(xml: str, *, matches_url: Callable[[str], bool]) -> list[DiscoveredPage]:
+def _language_allowed(raw_language: str, allowed_languages: tuple[str, ...] | None) -> bool:
+    if not allowed_languages:
+        return True
+    normalized = clean_inline_text(raw_language).lower()
+    if not normalized:
+        return True
+    return any(normalized == lang or normalized.startswith(f"{lang}-") for lang in allowed_languages)
+
+
+def discover_news_sitemap_pages(
+    xml: str,
+    *,
+    matches_url: Callable[[str], bool],
+    allowed_languages: tuple[str, ...] | None = None,
+) -> list[DiscoveredPage]:
     root = ET.fromstring(xml)
     if root.tag.split("}")[-1] != "urlset":
         raise ValueError("invalid news sitemap: missing urlset")
@@ -796,7 +817,10 @@ def discover_news_sitemap_pages(xml: str, *, matches_url: Callable[[str], bool])
         link = clean_inline_text(entry.findtext("{*}loc", default=""))
         title = clean_inline_text(entry.findtext("{*}news/{*}title", default=""))
         published = clean_inline_text(entry.findtext("{*}news/{*}publication_date", default=""))
+        language = clean_inline_text(entry.findtext("{*}news/{*}publication/{*}language", default=""))
         if not link or not title:
+            continue
+        if not _language_allowed(language, allowed_languages):
             continue
         url = normalize_url(link)
         if matches_url(url):
@@ -884,8 +908,18 @@ def fetch_routed_discovery(site: SiteDefinition, *, timeout_seconds: float) -> l
     def read(url: str, parser: Callable[[str], list[DiscoveredPage]], route: str = "direct") -> list[DiscoveredPage]:
         return parser(fetch_routed_payload(url, timeout_seconds=timeout_seconds, route=route))
 
-    def sitemap(url: str, predicate: Callable[[str], bool], route: str = "direct") -> list[DiscoveredPage]:
-        return read(url, lambda xml: discover_news_sitemap_pages(xml, matches_url=predicate), route)
+    def sitemap(
+        url: str,
+        predicate: Callable[[str], bool],
+        route: str = "direct",
+        *,
+        allowed_languages: tuple[str, ...] | None = None,
+    ) -> list[DiscoveredPage]:
+        return read(
+            url,
+            lambda xml: discover_news_sitemap_pages(xml, matches_url=predicate, allowed_languages=allowed_languages),
+            route,
+        )
 
     def first_valid(*attempts: Callable[[], list[DiscoveredPage]], allow_empty: bool = False) -> list[DiscoveredPage]:
         errors = []
@@ -945,9 +979,23 @@ def fetch_routed_discovery(site: SiteDefinition, *, timeout_seconds: float) -> l
             rss_future = pool.submit(read, PRNEWSWIRE_GLOBAL_RSS_URL, discover_prnewswire_global_rss_pages)
             sitemap_future = pool.submit(
                 first_valid,
-                lambda: sitemap(PRNEWSWIRE_GLOBAL_SITEMAP_URL, is_prnewswire_global_release_url),
-                lambda: sitemap(PRNEWSWIRE_GLOBAL_SITEMAP_URL, is_prnewswire_global_release_url, "jina_fresh"),
-                lambda: sitemap(PRNEWSWIRE_GLOBAL_SITEMAP_URL, is_prnewswire_global_release_url, "jina"),
+                lambda: sitemap(
+                    PRNEWSWIRE_GLOBAL_SITEMAP_URL,
+                    is_prnewswire_global_release_url,
+                    allowed_languages=PRNEWSWIRE_GLOBAL_ALLOWED_LANGUAGES,
+                ),
+                lambda: sitemap(
+                    PRNEWSWIRE_GLOBAL_SITEMAP_URL,
+                    is_prnewswire_global_release_url,
+                    "jina_fresh",
+                    allowed_languages=PRNEWSWIRE_GLOBAL_ALLOWED_LANGUAGES,
+                ),
+                lambda: sitemap(
+                    PRNEWSWIRE_GLOBAL_SITEMAP_URL,
+                    is_prnewswire_global_release_url,
+                    "jina",
+                    allowed_languages=PRNEWSWIRE_GLOBAL_ALLOWED_LANGUAGES,
+                ),
             )
             for future in (rss_future, sitemap_future):
                 try:
@@ -967,12 +1015,26 @@ def fetch_routed_discovery(site: SiteDefinition, *, timeout_seconds: float) -> l
         attempt1_future = pool.submit(
             first_valid,
             lambda: read(PRNEWSWIRE_APAC_RSS_URL, discover_prnewswire_rss_pages),
-            lambda: sitemap(PRNEWSWIRE_APAC_SITEMAP_URL, is_prnewswire_apac_release_url),
+            lambda: sitemap(
+                PRNEWSWIRE_APAC_SITEMAP_URL,
+                is_prnewswire_apac_release_url,
+                allowed_languages=PRNEWSWIRE_APAC_ALLOWED_LANGUAGES,
+            ),
         )
         attempt2_future = pool.submit(
             first_valid,
-            lambda: sitemap(PRNEWSWIRE_APAC_SITEMAP_URL, is_prnewswire_apac_release_url, "jina_fresh"),
-            lambda: sitemap(PRNEWSWIRE_APAC_SITEMAP_URL, is_prnewswire_apac_release_url, "jina"),
+            lambda: sitemap(
+                PRNEWSWIRE_APAC_SITEMAP_URL,
+                is_prnewswire_apac_release_url,
+                "jina_fresh",
+                allowed_languages=PRNEWSWIRE_APAC_ALLOWED_LANGUAGES,
+            ),
+            lambda: sitemap(
+                PRNEWSWIRE_APAC_SITEMAP_URL,
+                is_prnewswire_apac_release_url,
+                "jina",
+                allowed_languages=PRNEWSWIRE_APAC_ALLOWED_LANGUAGES,
+            ),
             lambda: read(site.list_url, discover_prnewswire_pages, "jina"),
         )
         asia_rss_future = pool.submit(fetch_routed_payload, PRNEWSWIRE_ASIA_RSS_URL, timeout_seconds=timeout_seconds)
@@ -1548,6 +1610,7 @@ def discover_rss_pages(
     base_url: str,
     href_patterns: tuple[str, ...],
     excluded_patterns: tuple[str, ...] = (),
+    allowed_languages: tuple[str, ...] | None = None,
 ) -> list[DiscoveredPage]:
     seen: set[str] = set()
     results: list[DiscoveredPage] = []
@@ -1559,6 +1622,12 @@ def discover_rss_pages(
         link = clean_inline_text(item.findtext("link", default=""))
         title = clean_inline_text(item.findtext("title", default=""))
         description = item.findtext("description", default="")
+        language = ""
+        for child in item:
+            if child.tag.split("}")[-1].lower() == "language":
+                language = clean_inline_text(child.text or "")
+                if language:
+                    break
         published_at_raw = clean_inline_text(
             item.findtext("pubDate", default="")
             or item.findtext("published", default="")
@@ -1566,6 +1635,8 @@ def discover_rss_pages(
             or item.findtext("{http://www.w3.org/2005/Atom}updated", default="")
         )
         if not link or not title:
+            continue
+        if not _language_allowed(language, allowed_languages):
             continue
         detail_url = normalize_url(urljoin(base_url, link))
         if href_patterns and not any(re.match(pattern, detail_url) for pattern in href_patterns):
@@ -1593,6 +1664,7 @@ def discover_prnewswire_rss_pages(xml_text: str) -> list[DiscoveredPage]:
         xml_text,
         base_url=PRNEWSWIRE_APAC_BASE_URL,
         href_patterns=(r"^https://www\.prnewswire\.com/apac/news-releases/.+\.html/$",),
+        allowed_languages=PRNEWSWIRE_APAC_ALLOWED_LANGUAGES,
     )
 
 
@@ -1601,6 +1673,7 @@ def discover_prnewswire_global_rss_pages(xml_text: str) -> list[DiscoveredPage]:
         xml_text,
         base_url=PRNEWSWIRE_GLOBAL_BASE_URL,
         href_patterns=(r"^https://www\.prnewswire\.com/news-releases/.+\.html/$",),
+        allowed_languages=PRNEWSWIRE_GLOBAL_ALLOWED_LANGUAGES,
     )
 
 
@@ -1687,6 +1760,50 @@ def discover_hk01_pages(html: str, *, base_url: str = HK01_BASE_URL) -> list[Dis
             title = clean_inline_text(str(article_data.get("title") or article_data.get("name") or ""))
             results.append(DiscoveredPage(source_item_id=detail_url, detail_url=detail_url, title=title or None))
     return results
+
+
+def fetch_businessinsider_discovered_pages(
+    site: SiteDefinition,
+    *,
+    timeout_seconds: float,
+    max_attempts: int = 3,
+    backoff_seconds: float = 1.0,
+) -> list[DiscoveredPage]:
+    """Fetch Business Insider's uncached google-news sitemap alongside /latest fallback."""
+    groups: list[list[DiscoveredPage]] = []
+    errors: list[str] = []
+
+    def _fetch_sitemap() -> list[DiscoveredPage]:
+        xml = fetch_html(
+            BUSINESS_INSIDER_NEWS_SITEMAP_URL,
+            timeout_seconds=timeout_seconds,
+            max_attempts=max_attempts,
+            backoff_seconds=backoff_seconds,
+        )
+        return discover_news_sitemap_pages(xml, matches_url=is_businessinsider_article_url)
+
+    def _fetch_latest() -> list[DiscoveredPage]:
+        html = fetch_html(
+            site.list_url,
+            timeout_seconds=timeout_seconds,
+            max_attempts=max_attempts,
+            backoff_seconds=backoff_seconds,
+        )
+        return discover_businessinsider_pages(html, base_url=site.homepage_url)
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="bi-discover") as pool:
+        sitemap_future = pool.submit(_fetch_sitemap)
+        latest_future = pool.submit(_fetch_latest)
+        for future in (sitemap_future, latest_future):
+            try:
+                pages = future.result()
+                if pages:
+                    groups.append(pages)
+            except Exception as exc:
+                errors.append(str(exc))
+    if not groups:
+        raise RuntimeError(f"{site.display_name} discovery failed: " + "; ".join(errors))
+    return merge_discovery_pages(*groups)
 
 
 def discover_businessinsider_pages(html: str, *, base_url: str = BUSINESS_INSIDER_BASE_URL) -> list[DiscoveredPage]:

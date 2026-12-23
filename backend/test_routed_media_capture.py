@@ -309,6 +309,81 @@ def test_prnewswire_global_discovery_and_article_fetch(monkeypatch):
     assert article.content == "Global press release body."
 
 
+def test_prnewswire_language_filtering_drops_translated_duplicates(monkeypatch):
+    en_rss_url = "https://www.prnewswire.com/news-releases/en-release-302900001.html/"
+    de_rss_url = "https://www.prnewswire.com/news-releases/de-release-302900002.html/"
+    en_sm_url = "https://www.prnewswire.com/news-releases/en-sm-302900003.html/"
+    fr_sm_url = "https://www.prnewswire.com/news-releases/fr-sm-302900004.html/"
+    rss = f'''<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+    <item><title>English release</title><link>{en_rss_url.rstrip('/')}</link>
+    <pubDate>Wed, 23 Dec 2026 01:00:00 +0000</pubDate><dc:language>en-us</dc:language></item>
+    <item><title>German translation</title><link>{de_rss_url.rstrip('/')}</link>
+    <pubDate>Wed, 23 Dec 2026 01:00:00 +0000</pubDate><dc:language>de</dc:language></item>
+    </channel></rss>'''
+    sitemap = f'''<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+    xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+    <url><loc>{en_sm_url.rstrip('/')}</loc><news:news><news:publication><news:language>en</news:language></news:publication>
+    <news:title>EN sitemap</news:title><news:publication_date>2026-12-23T01:00:00Z</news:publication_date></news:news></url>
+    <url><loc>{fr_sm_url.rstrip('/')}</loc><news:news><news:publication><news:language>fr</news:language></news:publication>
+    <news:title>FR sitemap</news:title><news:publication_date>2026-12-23T01:00:00Z</news:publication_date></news:news></url>
+    </urlset>'''
+    assert [p.detail_url for p in fetcher.discover_prnewswire_global_rss_pages(rss)] == [en_rss_url]
+    monkeypatch.setattr(
+        fetcher,
+        "fetch_routed_payload",
+        lambda url, **kwargs: sitemap if "sitemap-news.xml" in url else rss,
+    )
+    pages = fetcher.fetch_discovered_pages(fetcher.get_site_registry()["prnewswire_global"], timeout_seconds=1)
+    assert {p.detail_url for p in pages} == {en_rss_url, en_sm_url}
+
+    apac_en = "https://www.prnewswire.com/apac/news-releases/apac-en-302900010.html/"
+    apac_zh = "https://www.prnewswire.com/apac/news-releases/apac-zh-302900011.html/"
+    apac_ms = "https://www.prnewswire.com/apac/news-releases/apac-ms-302900012.html/"
+    apac_rss = f'''<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+    <item><title>APAC EN</title><link>{apac_en.rstrip('/')}</link><dc:language>en-us</dc:language></item>
+    <item><title>APAC ZH</title><link>{apac_zh.rstrip('/')}</link><dc:language>zh-cn</dc:language></item>
+    <item><title>APAC MS</title><link>{apac_ms.rstrip('/')}</link><dc:language>ms</dc:language></item>
+    </channel></rss>'''
+    assert {p.detail_url for p in fetcher.discover_prnewswire_rss_pages(apac_rss)} == {apac_en, apac_zh}
+
+
+def test_businessinsider_merges_uncached_sitemap_with_latest_fallback(monkeypatch):
+    sm_url = "https://www.businessinsider.com/chip-stocks-fall-export-curbs-bill-ai-nvda-amd-asml-2026-12/"
+    latest_only_url = "https://www.businessinsider.com/latest-only-story-2026-12/"
+    sitemap = f'''<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+    xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+    <url><loc>{sm_url.rstrip('/')}</loc><news:news><news:publication><news:language>en</news:language></news:publication>
+    <news:title>Chip stocks tumble</news:title>
+    <news:publication_date>2026-12-22T22:20:14.636Z</news:publication_date></news:news></url>
+    </urlset>'''
+    latest_html = f'''<a href="{sm_url}">Fallback anchor text</a><a href="{latest_only_url}">Latest only</a>'''
+
+    def fake_fetch(url, **kwargs):
+        if url == fetcher.BUSINESS_INSIDER_NEWS_SITEMAP_URL:
+            return sitemap
+        return latest_html
+
+    monkeypatch.setattr(fetcher, "fetch_html", fake_fetch)
+    site = fetcher.get_site_registry()["businessinsider_latest"]
+    pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
+    by_url = {p.detail_url: p for p in pages}
+    assert set(by_url) == {sm_url, latest_only_url}
+    # Sitemap entry must win so title and exact publication timestamp are preserved.
+    assert by_url[sm_url].title == "Chip stocks tumble"
+    assert by_url[sm_url].published_at is not None
+    assert by_url[sm_url].published_at_raw == "2026-12-22T22:20:14.636Z"
+
+    # Single-source error isolation: if sitemap fails, /latest still returns pages.
+    def sitemap_fails(url, **kwargs):
+        if url == fetcher.BUSINESS_INSIDER_NEWS_SITEMAP_URL:
+            raise RuntimeError("sitemap timeout")
+        return latest_html
+
+    monkeypatch.setattr(fetcher, "fetch_html", sitemap_fails)
+    fallback_pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
+    assert {p.detail_url for p in fallback_pages} == {sm_url, latest_only_url}
+
+
 def test_tradingview_wire_ast_and_story_parsing():
     ast_doc = {
         "type": "root",
