@@ -141,7 +141,7 @@ REVIEW_PROMPT = """你是 Odaily 发布后的查重编辑。逐条比较源快�
 
 CONFIRMATION_PROMPT = """你是 Odaily 后查重的独立确认编辑。对每一对快讯独立核实：稿件是否确实报道同一具体新闻点？先按两个发布时间划定早晚及早稿累计统计的截止范围。只依照两稿的实际措辞提供依据，不推断早稿的当日累计金额包含后来发生的交易。禁止以同主体、同币种、同日、金额接近、单笔金额小于累计值、关键词一致证明动作相同。对再次买入、额外收到、新转账及持仓或成本更新，优先识别该具体新动作；若没有证据证明它已经包含在早稿中，明确新增动作判 independent_progress，动作身份无法确认判 uncertain。
 例如 14:55 报道某交易者当日买入48.6万美元某资产，17:49 报道该交易者再次收到8256枚该资产、价值24.63万美元，且持仓和入场成本有所变化。早稿未明确披露此笔额外交易，后稿构成独立进展。不得因24.63小于48.6推断该笔已经计算在内。若后稿明确描述早稿已披露的同一笔交易（例如相同交易哈希、具体交易动作的时间数量及对象相符，或明确称是早稿已报道交易的拆分），则可以判为同一新闻点。对同一公告或同一已确认结果也同样要求明确事实对应。关键不确定事实的首次确认和后续重要状态变化可独立报道。
-仅当两稿都能提供实际支持同一具体新闻点的原文，才允许 duplicate 或 merge。evidence_kind 分别为 same_transaction_or_operation（可对应的同一具体交易或操作）、same_specific_report（同一明确公告、结果或新闻事实）、explicit_reference（明确引用已报道的同一动作）、none（证据不足或各自独立）。source_quote 与 candidate_quote 应原样摘录两稿标题或正文中支持该判断的具体事实。仅主体名称、币种、同日或概括性累计数字无法支持同一动作。不能确认时选择 none，判为 independent_progress、unrelated 或 uncertain。
+仅当两稿都能提供实际支持同一具体新闻点的原文，才允许 duplicate 或 merge。evidence_kind 分别为 same_transaction_or_operation（可对应的同一具体交易或操作）、same_specific_report（同一明确公告、结果或新闻事实）、explicit_reference（明确引用已报道的同一动作）、none（证据不足或各自独立）。source_quote 与 candidate_quote 必须从各自标题或正文复制一段短而连续的原文，可直接引用相同交易哈希等独特标识；勿改写、拼接或加省略号、标签和引号。仅主体名称、币种、同日或概括性累计数字无法支持同一动作。不能确认时选择 none，判为 independent_progress、unrelated 或 uncertain。
 真实同一新闻点没有实质新增判 duplicate；有真实新增且适合并入原稿，时间差12小时内要求主要事实多数一致，超过12小时要求高度一致，判 merge。真正新进展即使重复大量历史背景也判 independent_progress。输出每个候选恰好一项比较，包含候选ID、decision、source_point、candidate_point、overlap、new_facts、independent_value、reason、evidence_kind、source_quote、candidate_quote。JSON 对象格式，保持候选ID原样。"""
 
 
@@ -174,6 +174,20 @@ def confirmed_alert(comparison: dict) -> bool:
             and confirmation.get("confirmed") is True and confirmation.get("evidence_kind") in SAME_POINT_EVIDENCE)
 
 
+def grounded_quote(quote: object, article: dict) -> bool:
+    if not isinstance(quote, str):
+        return False
+    needle = "".join(normalize(quote).strip("\"'“”‘’").split())
+    haystack = "".join(normalize(f"{article['title']}\n{article['content']}").split())
+    return bool(needle) and needle in haystack
+
+
+def identity_confirmed(result: dict, source: dict, candidate: dict) -> bool:
+    return (result["decision"] in LABELS and result.get("evidence_kind") in SAME_POINT_EVIDENCE
+            and grounded_quote(result.get("source_quote"), source)
+            and grounded_quote(result.get("candidate_quote"), candidate))
+
+
 def review_batch(source: dict, candidates: list[dict], generate) -> dict[str, dict]:
     prompt = REVIEW_PROMPT + "\n" + json.dumps({"source":source,"candidates":candidates},ensure_ascii=False)
     raw = generate("review", REVIEW_FORMAT, prompt)
@@ -186,19 +200,20 @@ def review_batch(source: dict, candidates: list[dict], generate) -> dict[str, di
     prompt = CONFIRMATION_PROMPT + "\n" + json.dumps({"source":source,"candidates":proposed},ensure_ascii=False)
     raw = generate("identity_confirmation", CONFIRMATION_FORMAT, prompt)
     confirmations = validate_comparisons(parse_object(raw), {row["id"] for row in proposed})
+    retry = [row for row in proposed if confirmations[row["id"]]["decision"] in LABELS
+             and not identity_confirmed(confirmations[row["id"]], source, row)]
+    if retry:
+        # Repair malformed quotations once before rejecting a possibly valid alert.
+        prompt = CONFIRMATION_PROMPT + "\n原文引句须是连续且可直接检索的短文本。请重新核实。\n" + json.dumps({"source":source,"candidates":retry},ensure_ascii=False)
+        raw = generate("identity_confirmation", CONFIRMATION_FORMAT, prompt)
+        confirmations.update(validate_comparisons(parse_object(raw), {row["id"] for row in retry}))
     for candidate in proposed:
         candidate_id = candidate["id"]
         result = confirmations[candidate_id]
         source_quote = result.get("source_quote")
         candidate_quote = result.get("candidate_quote")
         evidence_kind = result.get("evidence_kind")
-        grounded = (
-            isinstance(source_quote,str) and bool(normalize(source_quote))
-            and isinstance(candidate_quote,str) and bool(normalize(candidate_quote))
-            and normalize(source_quote) in normalize(f"{source['title']}\n{source['content']}")
-            and normalize(candidate_quote) in normalize(f"{candidate['title']}\n{candidate['content']}")
-        )
-        confirmed = result["decision"] in LABELS and evidence_kind in SAME_POINT_EVIDENCE and grounded
+        confirmed = identity_confirmed(result, source, candidate)
         confirmation = {"confirmed":confirmed,"evidence_kind":evidence_kind,"source_quote":source_quote,
                         "candidate_quote":candidate_quote,"decision":result["decision"],"reason":result["reason"]}
         if result["decision"] in LABELS and not confirmed:

@@ -62,7 +62,7 @@ def test_same_trade_alert_requires_verifiable_confirmation():
     def generate(stage, _format, _prompt):
         item = comparison("candidate")
         if stage=="identity_confirmation":
-            item.update({"source_quote":"交易哈希 abc123","candidate_quote":"交易哈希 abc123",
+            item.update({"source_quote":"“交易哈希 abc123”","candidate_quote":"交易哈希 abc123",
                          "evidence_kind":"same_transaction_or_operation"})
         return json.dumps({"comparisons":[item]},ensure_ascii=False)
     assert review_batch(source,[candidate],generate)["candidate"]["decision"] == "duplicate"
@@ -73,6 +73,17 @@ def test_same_trade_alert_requires_verifiable_confirmation():
             item["candidate_quote"]="交易哈希从不存在"
         return json.dumps({"comparisons":[item]},ensure_ascii=False)
     assert review_batch(source,[candidate],invented_quote)["candidate"]["decision"] == "uncertain"
+
+    attempts = 0
+    def repair_quote(stage, fmt, prompt):
+        nonlocal attempts
+        if stage=="identity_confirmation":
+            attempts += 1
+            if attempts==1:
+                return invented_quote(stage,fmt,prompt)
+        return generate(stage,fmt,prompt)
+    assert review_batch(source,[candidate],repair_quote)["candidate"]["decision"] == "duplicate"
+    assert attempts==2
 
 
 def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatch):
