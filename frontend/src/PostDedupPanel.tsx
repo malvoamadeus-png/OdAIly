@@ -6,7 +6,9 @@ type Comparison = {
   related_id: string;
   article: Article;
   comparison: { source_id: string; candidate_id: string; decision: string; source_point: string; candidate_point: string;
-    overlap: string[]; new_facts: string[]; independent_value: string; reason: string };
+    overlap: string[]; new_facts: string[]; independent_value: string; reason: string;
+    initial_review?: { decision: string; reason: string };
+    identity_confirmation?: { confirmed: boolean; evidence_kind: string; source_quote?: string; candidate_quote?: string; decision: string; reason: string } };
 };
 type Alert = { id: number; decision: string; message: string; members: Article[]; created_at: string; superseded_by: number | null;
   accuracy: string; handling: string; note: string; reviewed_by: string | null; reviewed_at: string | null;
@@ -30,6 +32,13 @@ function ComparisonDetails({ items }: { items: Comparison[] }) {
       <p>新增事实 — {comparison.new_facts.join('；') || '无'}</p>
       <p>独立报道价值 — {comparison.independent_value}</p>
       <p>判定依据 — {comparison.reason}</p>
+      {comparison.identity_confirmation && <details>
+        <summary>同一新闻点复核 · {comparison.identity_confirmation.confirmed ? '确认' : '不成立'}</summary>
+        {comparison.initial_review && <p>初判 {labels[comparison.initial_review.decision] || comparison.initial_review.decision} — {comparison.initial_review.reason}</p>}
+        <p>源稿原文 — {comparison.identity_confirmation.source_quote || '无'}</p>
+        <p>候选原文 — {comparison.identity_confirmation.candidate_quote || '无'}</p>
+        <p>复核 {labels[comparison.decision] || comparison.decision} — {comparison.identity_confirmation.reason}</p>
+      </details>}
       <details><summary>候选正文</summary><p style={{ whiteSpace: 'pre-wrap' }}>{article.content}</p></details>
     </details>
   ));

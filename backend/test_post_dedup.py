@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -8,13 +9,18 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from packages.post_dedup import PostDedupRepository, keyword_matches, validate_comparisons, validate_keywords
+from packages.post_dedup import PostDedupRepository, keyword_matches, review_batch, validate_comparisons, validate_keywords
 
 
 def comparison(candidate_id: str, decision: str = "duplicate") -> dict:
     return {"candidate_id":candidate_id,"decision":decision,"source_point":"某协议被盗",
             "candidate_point":"某协议被盗","overlap":["同一被盗事件"],"new_facts":[],
             "independent_value":"无新增新闻点","reason":"相同事实"}
+
+
+def confirmed_comparison(candidate_id: str) -> dict:
+    return {**comparison(candidate_id),"identity_confirmation":{"confirmed":True,"evidence_kind":"same_specific_report",
+            "source_quote":"同一次攻击","candidate_quote":"同一次攻击"}}
 
 
 def test_keyword_groups_and_strict_candidate_coverage():
@@ -27,6 +33,46 @@ def test_keyword_groups_and_strict_candidate_coverage():
         validate_comparisons({"comparisons":[comparison("1")]},{"1","2"})
     with pytest.raises(ValueError):
         validate_comparisons({"comparisons":[comparison("1","merge")]},{"1"})
+
+
+def test_later_vvv_transaction_is_not_part_of_earlier_daily_total():
+    source = {"id":"later","title":"Arthur Hayes再次从Wintermute收到8256枚VVV，价值24.63万美元",
+        "content":"据 Onchain Lens 监测，Arthur Hayes 从 Wintermute 收到额外 8256 枚 VVV，价值 24.63 万美元，其预计平均入场价升至 29.54 美元，此次买入价格较此前买入价高 44.6%。他当前持有 2.4806 万枚 VVV，价值 74.02 万美元。",
+        "published_at":"2026-12-23T09:49:58+00:00"}
+    earlier = {"id":"earlier","title":"Arthur Hayes今日买入48.6万美元VVV，12月8日起累计花费632.1万美元建仓山寨币",
+        "content":"据链上分析师 Ai 姨监测，Arthur Hayes 今日买入 48.6 万美元 VVV，自 12 月 8 日起累计花费 632.1 万美元建仓山寨币。",
+        "published_at":"2026-12-23T06:55:27+00:00"}
+    mistaken = {**comparison("earlier","merge"),"source_point":"再次收到8256枚VVV","candidate_point":"今日累计买入48.6万美元VVV",
+                "overlap":["当日总额包含后稿交易"],"new_facts":["后稿披露对手方"],"reason":"较早累计金额已覆盖后稿交易"}
+    corrected = {**comparison("earlier","independent_progress"),"source_point":"再次收到8256枚VVV","candidate_point":"今日累计买入48.6万美元VVV",
+                 "overlap":["同一账户同一币种"],"new_facts":["后稿收到额外8256枚VVV"],"independent_value":"后稿报告了新的交易动作",
+                 "reason":"较早时点的累计数据并未明确覆盖后稿交易","source_quote":"收到额外 8256 枚 VVV","candidate_quote":"今日买入 48.6 万美元 VVV","evidence_kind":"none"}
+    def generate(stage, _format, _prompt):
+        return json.dumps({"comparisons":[mistaken if stage=="review" else corrected]},ensure_ascii=False)
+    result = review_batch(source,[earlier],generate)
+    assert result["earlier"]["decision"] == "independent_progress"
+    assert result["earlier"]["initial_review"]["decision"] == "merge"
+
+
+def test_same_trade_alert_requires_verifiable_confirmation():
+    source = {"id":"source","title":"示例鲸鱼买入8256枚VVV","content":"交易哈希 abc123 显示买入8256枚VVV。",
+              "published_at":"2026-12-23T10:00:00+00:00"}
+    candidate = {"id":"candidate","title":"示例鲸鱼再次买入8256枚VVV","content":"交易哈希 abc123 显示买入8256枚VVV。",
+                 "published_at":"2026-12-23T09:59:55+00:00"}
+    def generate(stage, _format, _prompt):
+        item = comparison("candidate")
+        if stage=="identity_confirmation":
+            item.update({"source_quote":"交易哈希 abc123","candidate_quote":"交易哈希 abc123",
+                         "evidence_kind":"same_transaction_or_operation"})
+        return json.dumps({"comparisons":[item]},ensure_ascii=False)
+    assert review_batch(source,[candidate],generate)["candidate"]["decision"] == "duplicate"
+
+    def invented_quote(stage, _format, _prompt):
+        item=json.loads(generate(stage,_format,_prompt))["comparisons"][0]
+        if stage=="identity_confirmation":
+            item["candidate_quote"]="交易哈希从不存在"
+        return json.dumps({"comparisons":[item]},ensure_ascii=False)
+    assert review_batch(source,[candidate],invented_quote)["candidate"]["decision"] == "uncertain"
 
 
 def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatch):
@@ -74,7 +120,12 @@ def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatc
         groups = [["示例协议","被盗"]]
         candidates = repo.candidates(job,groups)
         assert [row["id"] for row in candidates] == ["2"]
-        repo.complete(job,groups,candidates,{"2":comparison("2")})
+        # Positive legacy decisions are not trusted until the identity confirmation runs.
+        from psycopg.types.json import Jsonb
+        with repo.connect() as conn:
+            conn.execute("INSERT INTO post_dedup_pairs(left_id,right_id,decision,comparison) VALUES('1','2','duplicate',%s)", (Jsonb(comparison("2")),))
+        assert repo.cached(job["source_id"],candidates)=={}
+        repo.complete(job,groups,candidates,{"2":confirmed_comparison("2")})
         repo.publish_feed(feed)
         alerts = repo.console("post_dedup_list",{},"editor")
         assert alerts["total"] == 1
@@ -95,7 +146,7 @@ def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatc
         third = repo.claim()
         candidates = repo.candidates(third,groups)
         assert {row["id"] for row in candidates} == {"1","2"}
-        repo.complete(third,groups,candidates,{row["id"]:comparison(row["id"]) for row in candidates})
+        repo.complete(third,groups,candidates,{row["id"]:confirmed_comparison(row["id"]) for row in candidates})
         repo.publish_feed(feed)
         repo.publish_feed(feed)
         alerts = repo.console("post_dedup_list",{},"editor")["items"]
@@ -117,7 +168,7 @@ def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatc
             assert len(candidates) == 2
             cached = repo.cached(identifier,candidates)
             for row in candidates:
-                cached.setdefault(row["id"],comparison(row["id"]))
+                cached.setdefault(row["id"],confirmed_comparison(row["id"]))
             repo.complete(job,[["另一协议","被盗"]],candidates,cached)
         alerts = repo.console("post_dedup_list",{},"editor")["items"]
         assert len(alerts) == 3
