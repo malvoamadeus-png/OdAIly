@@ -24,7 +24,7 @@ from packages.common.config import (
 from packages.common.paths import ensure_runtime_dirs, get_paths
 
 from .processor import LocalPipelineProcessor
-from .queue import LocalPipelineQueue
+from .queue import EQUITY_FAST_LANE, LocalPipelineQueue
 from .postgres_queue import create_local_pipeline_queue
 
 
@@ -65,18 +65,29 @@ class LocalPipelineInstanceLock:
 
 
 class LocalPipelineService:
-    def __init__(self, *, queue: LocalPipelineQueue, processor: LocalPipelineProcessor) -> None:
+    def __init__(
+        self,
+        *,
+        queue: LocalPipelineQueue,
+        processor: LocalPipelineProcessor,
+        fast_processors: list[LocalPipelineProcessor] | None = None,
+    ) -> None:
         self.queue = queue
         self.processor = processor
+        self.fast_processors = list(fast_processors or [])
         self._wake_event = threading.Event()
+        self._fast_wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._accepting = threading.Event()
         self._worker_lock = threading.Lock()
         self._enqueue_lock = threading.Lock()
         self._claim_lock = threading.Lock()
         self._worker_thread: threading.Thread | None = None
+        self._fast_worker_threads: list[threading.Thread | None] = [None] * len(self.fast_processors)
         self._worker_restart_count = 0
+        self._fast_worker_restart_count = 0
         self._last_worker_error: str | None = None
+        self._last_fast_worker_error: str | None = None
         self._last_stale_recovery = 0.0
 
     def start(self) -> None:
@@ -100,6 +111,9 @@ class LocalPipelineService:
         worker = self._worker_thread
         if worker is not None:
             worker.join()
+        for fast_thread in self._fast_worker_threads:
+            if fast_thread is not None:
+                fast_thread.join()
         if hasattr(self.processor, "stop_background_tasks"):
             self.processor.stop_background_tasks()
 
@@ -109,6 +123,7 @@ class LocalPipelineService:
         with self._claim_lock:
             self._stop_event.set()
         self._wake_event.set()
+        self._fast_wake_event.set()
 
     def enqueue(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._enqueue_lock:
@@ -128,31 +143,41 @@ class LocalPipelineService:
             raise ValueError("job_type must be write_flow or alert_only")
         if not source or not source_item_id:
             raise ValueError("source and source_item_id are required")
+        job_payload = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
         job = self.queue.enqueue(
             job_type=job_type,  # type: ignore[arg-type]
             task_id=task_id,
             source=source,
             source_item_id=source_item_id,
-            payload=payload.get("payload") if isinstance(payload.get("payload"), dict) else {},
+            payload=job_payload,
         )
         self._ensure_worker_running()
-        self._wake_event.set()
+        if self.fast_processors and str(job_payload.get("priority_lane") or "") == EQUITY_FAST_LANE:
+            self._fast_wake_event.set()
+        else:
+            self._wake_event.set()
         return {"id": job.id, "status": job.status, "storage_epoch": job.storage_epoch}
 
     def health(self) -> dict[str, Any]:
         worker = self._worker_thread
         worker_alive = worker is not None and worker.is_alive()
+        fast_workers_alive = sum(1 for t in self._fast_worker_threads if t is not None and t.is_alive())
+        fast_all_alive = fast_workers_alive == len(self.fast_processors)
         accepting = self._accepting.is_set()
         queue_stats = self._safe_queue_stats()
         inflight = int(queue_stats.get("running", 0))
         state = "accepting" if accepting else "draining" if inflight else "stopped"
         return {
-            "ok": worker_alive and accepting,
+            "ok": worker_alive and fast_all_alive and accepting,
             "state": state,
             "storage_epoch": self.queue.storage_epoch,
             "queue": queue_stats,
             "queue_by_epoch": self.queue.stats_by_epoch(),
             "worker_alive": worker_alive,
+            "fast_worker_count": len(self.fast_processors),
+            "fast_workers_alive": fast_workers_alive,
+            "fast_worker_restarts": self._fast_worker_restart_count,
+            "last_fast_worker_error": self._last_fast_worker_error,
             "accepting": accepting,
             "draining": not accepting and inflight > 0,
             "inflight": inflight,
@@ -187,8 +212,14 @@ class LocalPipelineService:
             self._last_stale_recovery = now_monotonic
             if recovered:
                 print(f"[odaily] local pipeline recovered abandoned jobs count={recovered}")
+        exclude_lanes = (EQUITY_FAST_LANE,) if self.fast_processors else ()
         with self._claim_lock:
-            job = None if self._stop_event.is_set() else self.queue.claim_next(worker_id=self.processor.worker_id)
+            if self._stop_event.is_set():
+                job = None
+            elif exclude_lanes:
+                job = self.queue.claim_next(worker_id=self.processor.worker_id, exclude_lanes=exclude_lanes)
+            else:
+                job = self.queue.claim_next(worker_id=self.processor.worker_id)
         if job is None:
             if self._stop_event.is_set():
                 return
@@ -236,17 +267,79 @@ class LocalPipelineService:
             f"job_id={job.id} task_id={result.task_id} status={result.status} message={result.message}"
         )
 
+    def _run_fast_worker(self, idx: int, processor: LocalPipelineProcessor) -> None:
+        print(f"[odaily] local pipeline equity_fast worker started idx={idx} worker_id={processor.worker_id}")
+        while not self._stop_event.is_set():
+            try:
+                had_job = self._run_fast_worker_once(processor)
+                if had_job:
+                    continue
+            except Exception as exc:
+                self._last_fast_worker_error = str(exc)
+                print(f"[odaily] local pipeline equity_fast worker loop error idx={idx}: {exc}")
+            self._fast_wake_event.wait(1)
+            self._fast_wake_event.clear()
+
+    def _run_fast_worker_once(self, processor: LocalPipelineProcessor) -> bool:
+        with self._claim_lock:
+            job = (
+                None
+                if self._stop_event.is_set()
+                else self.queue.claim_next(worker_id=processor.worker_id, lane=EQUITY_FAST_LANE)
+            )
+        if job is None:
+            return False
+        try:
+            result = processor.process(job)
+        except Exception as exc:
+            updated = self.queue.mark_failed(
+                job.id,
+                error=str(exc),
+                attempt_count=job.attempt_count,
+                lease_token=job.lease_token,
+            )
+            if updated is False:
+                print(f"[odaily] local pipeline equity_fast ignored failure from expired lease job_id={job.id}")
+                return True
+            self._last_fast_worker_error = str(exc)
+            print(f"[odaily] local pipeline equity_fast failed job_id={job.id} task_id={job.task_id} error={exc}")
+            return True
+        updated = self.queue.mark_succeeded(job.id, lease_token=job.lease_token)
+        if updated is False:
+            print(f"[odaily] local pipeline equity_fast ignored completion from expired lease job_id={job.id}")
+            return True
+        self._last_fast_worker_error = None
+        print(
+            "[odaily] local pipeline equity_fast completed "
+            f"job_id={job.id} task_id={result.task_id} status={result.status} message={result.message}"
+        )
+        return True
+
     def _ensure_worker_running(self) -> None:
         if self._stop_event.is_set():
             return
         with self._worker_lock:
-            if self._worker_thread is not None and self._worker_thread.is_alive():
-                return
-            if self._worker_thread is not None:
-                self._worker_restart_count += 1
-                print("[odaily] local pipeline worker restarting")
-            self._worker_thread = threading.Thread(target=self._run_worker, name="local-pipeline-worker", daemon=False)
-            self._worker_thread.start()
+            if self._worker_thread is None or not self._worker_thread.is_alive():
+                if self._worker_thread is not None:
+                    self._worker_restart_count += 1
+                    print("[odaily] local pipeline worker restarting")
+                self._worker_thread = threading.Thread(target=self._run_worker, name="local-pipeline-worker", daemon=False)
+                self._worker_thread.start()
+            for idx, fast_proc in enumerate(self.fast_processors):
+                thread = self._fast_worker_threads[idx]
+                if thread is not None and thread.is_alive():
+                    continue
+                if thread is not None:
+                    self._fast_worker_restart_count += 1
+                    print(f"[odaily] local pipeline equity_fast worker restarting idx={idx}")
+                new_thread = threading.Thread(
+                    target=self._run_fast_worker,
+                    args=(idx, fast_proc),
+                    name=f"local-pipeline-equity-fast-{idx}",
+                    daemon=False,
+                )
+                self._fast_worker_threads[idx] = new_thread
+                new_thread.start()
 
     def _safe_queue_stats(self) -> dict[str, int]:
         try:
@@ -336,12 +429,23 @@ def run_local_pipeline_server(
             max_attempts=settings.max_attempts,
         )
         requeued = queue.requeue_stale_running_jobs(stale_before=datetime.now(UTC) - timedelta(minutes=30))
+        x_settings = load_x_processing_settings()
+        alert_settings = load_external_media_alert_settings()
         processor = LocalPipelineProcessor(
             database_url=database_url,
-            x_settings=load_x_processing_settings(),
-            alert_settings=load_external_media_alert_settings(),
+            x_settings=x_settings,
+            alert_settings=alert_settings,
         )
-        service = LocalPipelineService(queue=queue, processor=processor)
+        fast_processors = [
+            LocalPipelineProcessor(
+                database_url=database_url,
+                x_settings=x_settings,
+                alert_settings=alert_settings,
+                worker_id_suffix=f"equity_fast-{idx}",
+            )
+            for idx in range(settings.equity_fast_workers)
+        ]
+        service = LocalPipelineService(queue=queue, processor=processor, fast_processors=fast_processors)
         service.start()
         server = LocalPipelineHTTPServer((host, port), LocalPipelineHandler)
         server.service = service

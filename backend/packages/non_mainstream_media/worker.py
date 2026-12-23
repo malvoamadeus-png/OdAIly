@@ -1155,6 +1155,11 @@ class NonMainstreamMediaWorker:
                     else write_flow_task_source(source)
                 ),
                 source_item_id=article.canonical_url,
+                payload=(
+                    {"priority_lane": "equity_fast"}
+                    if bool(article.metadata.get("equity_jury_direct_publish"))
+                    else None
+                ),
             )
         except Exception as exc:
             return "error", f"local pipeline enqueue failed: {exc}", counts
@@ -1417,15 +1422,26 @@ class NonMainstreamMediaWorker:
             return False
         return urlparse(discovery_url).netloc.lower() in {"news.google.com", "www.news.google.com"}
 
-    def _submit_pipeline_job(self, *, job_type: str, task_id: int, source: str, source_item_id: str) -> None:
+    def _submit_pipeline_job(
+        self,
+        *,
+        job_type: str,
+        task_id: int,
+        source: str,
+        source_item_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
         if self.pipeline_client is None:
             return
-        self.pipeline_client.submit_job(
-            job_type=job_type,  # type: ignore[arg-type]
-            task_id=task_id,
-            source=source,
-            source_item_id=source_item_id,
-        )
+        kwargs: dict[str, Any] = {
+            "job_type": job_type,  # type: ignore[arg-type]
+            "task_id": task_id,
+            "source": source,
+            "source_item_id": source_item_id,
+        }
+        if payload:
+            kwargs["payload"] = payload
+        self.pipeline_client.submit_job(**kwargs)
 
     def _record_heartbeat(
         self,

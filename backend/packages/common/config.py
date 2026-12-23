@@ -388,12 +388,15 @@ class XProcessingSettings(BaseModel):
 
 class LocalPipelineSettings(BaseModel):
     max_attempts: int = Field(default=3, ge=1, le=100)
+    equity_fast_workers: int = Field(default=2, ge=0, le=4)
 
 
 def load_local_pipeline_settings() -> LocalPipelineSettings:
     load_dotenv()
+    raw_fast = (os.getenv("LOCAL_PIPELINE_EQUITY_FAST_WORKERS") or "").strip()
     payload = {
         "max_attempts": int(os.getenv("LOCAL_PIPELINE_MAX_ATTEMPTS") or 3),
+        "equity_fast_workers": int(raw_fast) if raw_fast else 2,
     }
     try:
         return LocalPipelineSettings.model_validate(payload)

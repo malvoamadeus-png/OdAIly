@@ -89,6 +89,7 @@ class LocalPipelineProcessor:
         database_url: str | None,
         x_settings: XProcessingSettings,
         alert_settings: ExternalMediaAlertSettings,
+        worker_id_suffix: str | None = None,
     ) -> None:
         self.database_url = database_url
         self.paths = get_paths()
@@ -98,7 +99,8 @@ class LocalPipelineProcessor:
         self.x_capture_repository = create_x_capture_repository(database_url)
         self.x_settings = x_settings
         self.alert_settings = alert_settings
-        self.worker_id = f"local_pipeline-{os.getpid()}"
+        suffix = f"-{worker_id_suffix.strip()}" if worker_id_suffix and worker_id_suffix.strip() else ""
+        self.worker_id = f"local_pipeline-{os.getpid()}{suffix}"
         self._x_workers: dict[str, XProcessingWorker] = {}
         self._alert_workers: dict[str, ExternalMediaAlertWorker] = {}
         if self.paths.searcher_cache_path is None:

@@ -134,17 +134,36 @@ class PostgresLocalPipelineQueue:
             "source_status_counts": {str(row["status"]): int(row["count"]) for row in rows},
         }
 
-    def claim_next(self, *, worker_id: str) -> LocalPipelineJob | None:
+    def claim_next(
+        self,
+        *,
+        worker_id: str,
+        lane: str | None = None,
+        exclude_lanes: tuple[str, ...] = (),
+    ) -> LocalPipelineJob | None:
         now = utc_now()
         token = uuid.uuid4().hex
+        clauses = [
+            "status IN ('pending','failed')",
+            "attempt_count < %s",
+            "storage_epoch=%s",
+            "next_attempt_at <= %s",
+        ]
+        params: list[Any] = [self.max_attempts, self.storage_epoch, now]
+        if lane is not None:
+            clauses.append("COALESCE(payload->>'priority_lane','')=%s")
+            params.append(lane)
+        elif exclude_lanes:
+            clauses.append("NOT (COALESCE(payload->>'priority_lane','') = ANY(%s))")
+            params.append(list(exclude_lanes))
+        where_sql = " AND ".join(clauses)
         with self._connect("claim") as conn:
             with conn.transaction():
-                row = conn.execute("""
+                row = conn.execute(f"""
                     SELECT id FROM local_pipeline_jobs
-                    WHERE status IN ('pending','failed') AND attempt_count < %s
-                      AND storage_epoch=%s AND next_attempt_at <= %s
+                    WHERE {where_sql}
                     ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
-                """, (self.max_attempts, self.storage_epoch, now)).fetchone()
+                """, tuple(params)).fetchone()
                 if row is None:
                     return None
                 claimed = conn.execute("""

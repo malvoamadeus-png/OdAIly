@@ -12,6 +12,7 @@ from packages.common.storage import load_storage_settings
 
 
 LocalPipelineJobType = Literal["write_flow", "alert_only"]
+EQUITY_FAST_LANE = "equity_fast"
 
 
 def utc_now() -> datetime:
@@ -149,23 +150,41 @@ class LocalPipelineQueue:
             ).fetchone()
             return self._row_to_job(row)
 
-    def claim_next(self, *, worker_id: str) -> LocalPipelineJob | None:
+    def claim_next(
+        self,
+        *,
+        worker_id: str,
+        lane: str | None = None,
+        exclude_lanes: tuple[str, ...] = (),
+    ) -> LocalPipelineJob | None:
         now = encode_dt()
         lease_token = uuid.uuid4().hex
+        clauses = [
+            "status IN ('pending', 'failed')",
+            "attempt_count < ?",
+            "storage_epoch = ?",
+            "next_attempt_at <= ?",
+        ]
+        params: list[Any] = [self.max_attempts, self.storage_epoch, now]
+        if lane is not None:
+            clauses.append("COALESCE(json_extract(payload, '$.priority_lane'), '') = ?")
+            params.append(lane)
+        elif exclude_lanes:
+            placeholders = ",".join("?" for _ in exclude_lanes)
+            clauses.append(f"COALESCE(json_extract(payload, '$.priority_lane'), '') NOT IN ({placeholders})")
+            params.extend(exclude_lanes)
+        where_sql = " AND ".join(clauses)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                """
+                f"""
                 SELECT *
                 FROM local_pipeline_jobs
-                WHERE status IN ('pending', 'failed')
-                  AND attempt_count < ?
-                  AND storage_epoch = ?
-                  AND next_attempt_at <= ?
+                WHERE {where_sql}
                 ORDER BY created_at ASC, id ASC
                 LIMIT 1
                 """,
-                (self.max_attempts, self.storage_epoch, now),
+                tuple(params),
             ).fetchone()
             if row is None:
                 conn.commit()

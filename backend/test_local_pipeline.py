@@ -131,3 +131,109 @@ def test_shutdown_drains_active_job_and_rejects_new_enqueue(tmp_path) -> None:
     assert not stopper.is_alive()
     assert ledger == ["external-result", "background-stopped"]
     assert queue.stats() == {"succeeded": 1}
+
+
+def test_equity_fast_lane_bypasses_blocked_default_worker(tmp_path) -> None:
+    slow_started = threading.Event()
+    slow_release = threading.Event()
+    fast_done = threading.Event()
+    seen: list[tuple[str, int]] = []
+
+    class SlowProcessor(_Processor):
+        worker_id = "default-worker"
+
+        def process(self, job):
+            slow_started.set()
+            assert slow_release.wait(5)
+            seen.append(("default", job.task_id))
+            return type("Result", (), {"task_id": job.task_id, "status": "published", "message": "ok"})()
+
+    class FastProcessor(_Processor):
+        def __init__(self, worker_id: str) -> None:
+            super().__init__([])
+            self.worker_id = worker_id
+
+        def process(self, job):
+            seen.append((self.worker_id, job.task_id))
+            fast_done.set()
+            return type("Result", (), {"task_id": job.task_id, "status": "auto_published", "message": "ok"})()
+
+    queue = LocalPipelineQueue(tmp_path / "queue.sqlite", storage_epoch="lanes")
+    service = LocalPipelineService(
+        queue=queue,
+        processor=SlowProcessor([]),  # type: ignore[arg-type]
+        fast_processors=[FastProcessor("fast-0"), FastProcessor("fast-1")],  # type: ignore[list-item]
+    )
+    service.start()
+    try:
+        # Enqueue a blocking normal job first, then a fast-lane US equity job.
+        service.enqueue({"job_type": "write_flow", "task_id": 10, "source": "non_mainstream_media", "source_item_id": "slow-1"})
+        assert slow_started.wait(2)
+        service.enqueue({
+            "job_type": "write_flow",
+            "task_id": 20,
+            "source": "ai_source",
+            "source_item_id": "fast-1",
+            "payload": {"priority_lane": "equity_fast"},
+        })
+        # Fast lane must finish even while the default worker is still blocked!
+        assert fast_done.wait(2)
+        assert seen[0][1] == 20
+        assert seen[0][0].startswith("fast-")
+        health = service.health()
+        assert health["fast_worker_count"] == 2
+        assert health["fast_workers_alive"] == 2
+        assert health["ok"] is True
+        slow_release.set()
+    finally:
+        slow_release.set()
+        service.stop()
+
+    assert queue.stats() == {"succeeded": 2}
+    assert ("default", 10) in seen
+
+
+def test_equity_fast_lane_queue_claim_filtering(tmp_path) -> None:
+    queue = LocalPipelineQueue(tmp_path / "queue.sqlite", storage_epoch="filter")
+    queue.enqueue(job_type="write_flow", task_id=1, source="non_mainstream_media", source_item_id="normal-1")
+    queue.enqueue(
+        job_type="write_flow",
+        task_id=2,
+        source="ai_source",
+        source_item_id="equity-1",
+        payload={"priority_lane": "equity_fast"},
+    )
+    default_job = queue.claim_next(worker_id="default", exclude_lanes=("equity_fast",))
+    assert default_job is not None and default_job.task_id == 1
+    assert queue.claim_next(worker_id="default", exclude_lanes=("equity_fast",)) is None
+    fast_job = queue.claim_next(worker_id="fast-0", lane="equity_fast")
+    assert fast_job is not None and fast_job.task_id == 2
+    assert queue.claim_next(worker_id="fast-0", lane="equity_fast") is None
+
+
+def test_local_pipeline_client_forwards_priority_lane_payload(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    class _Resp:
+        def raise_for_status(self) -> None:
+            return None
+
+    def _fake_post(url: str, *, json: dict, timeout: float):
+        captured["url"] = url
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return _Resp()
+
+    monkeypatch.setattr("packages.local_pipeline.client.requests.post", _fake_post)
+    from packages.local_pipeline.client import LocalPipelineClient
+
+    LocalPipelineClient(base_url="http://127.0.0.1:9999").submit_job(
+        job_type="write_flow",
+        task_id=42,
+        source="ai_source",
+        source_item_id="https://example.com/pr",
+        payload={"priority_lane": "equity_fast"},
+    )
+    assert captured["url"] == "http://127.0.0.1:9999/pipeline/jobs"
+    assert captured["json"]["payload"] == {"priority_lane": "equity_fast"}
+
