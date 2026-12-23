@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Literal
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, HttpUrl, ValidationError, field_validator
@@ -1076,6 +1076,73 @@ class EditorPluginNewsGenService:
         if repo is None:
             raise EditorPluginApiError("微信贡献快讯库未就绪", status_code=HTTPStatus.SERVICE_UNAVAILABLE)
         return {"items": repo.list_recent(limit=limit)}
+
+    def claim_business_articles_for_forward(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from packages.business_news.helpers import format_article_forward_text, resolve_safe_document_path
+
+        try:
+            limit = int(payload.get("limit") or 5)
+        except (TypeError, ValueError) as exc:
+            raise EditorPluginApiError("limit 必须是整数") from exc
+        peek = bool(payload.get("peek"))
+        rows = self.business_news.claim_articles_for_forward(limit=max(1, min(20, limit)), peek=peek)
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            doc_path = resolve_safe_document_path(row.get("document_local_path"))
+            has_doc = doc_path is not None
+            items.append(
+                {
+                    "id": int(row["id"]),
+                    "customer_name": str(row.get("customer_name") or ""),
+                    "chat_title": str(row.get("chat_title") or ""),
+                    "source_url": row.get("source_url"),
+                    "raw_text": row.get("raw_text"),
+                    "forward_text": format_article_forward_text(
+                        customer_name=row.get("customer_name"),
+                        chat_title=row.get("chat_title"),
+                        source_url=row.get("source_url"),
+                        raw_text=row.get("raw_text"),
+                        document_name=row.get("document_name"),
+                    ),
+                    "has_document": has_doc,
+                    "document_name": row.get("document_name"),
+                    "document_mime_type": row.get("document_mime_type"),
+                    "document_size": row.get("document_size"),
+                    "received_at": row.get("received_at"),
+                }
+            )
+        return {"items": items}
+
+    def get_business_article_document(self, inbox_id: int) -> tuple[bytes, str, str]:
+        from packages.business_news.helpers import resolve_safe_document_path, sanitize_filename
+
+        row = self.business_news.get_message_for_document(int(inbox_id))
+        if row is None:
+            raise EditorPluginApiError("稿件不存在", status_code=HTTPStatus.NOT_FOUND)
+        doc_path = resolve_safe_document_path(row.get("document_local_path"))
+        if doc_path is None:
+            raise EditorPluginApiError("附件文件不存在或已清理", status_code=HTTPStatus.NOT_FOUND)
+        data = doc_path.read_bytes()
+        filename = sanitize_filename(str(row.get("document_name") or doc_path.name))
+        mime_type = str(row.get("document_mime_type") or "application/octet-stream").strip()
+        return data, filename, mime_type
+
+    def ack_business_article_forward(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from packages.business_news.helpers import cleanup_document_file
+
+        raw_id = payload.get("id")
+        try:
+            inbox_id = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise EditorPluginApiError("id 必须是整数") from exc
+        ok = bool(payload.get("ok"))
+        note = str(payload.get("note") or "").strip()[:300] or None
+        result = self.business_news.ack_article_forward(inbox_id, ok=ok, note=note)
+        if result is None:
+            raise EditorPluginApiError("稿件不存在", status_code=HTTPStatus.NOT_FOUND)
+        if ok and result.get("document_local_path"):
+            cleanup_document_file(str(result["document_local_path"]))
+        return {"id": int(result["id"]), "status": str(result["status"])}
 
     def get_hottopic_dashboard(self, actor: AuthenticatedEditor) -> dict[str, Any]:
         del actor
@@ -2241,6 +2308,38 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, no_store=True)
             return
+        if parsed_path.path == "/internal/business-articles/document":
+            if not self._authorize_wechat_contribution():
+                return
+            query = parse_qs(parsed_path.query)
+            try:
+                inbox_id = int((query.get("id") or [""])[0])
+                if inbox_id < 1:
+                    raise ValueError
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "Invalid id"}, no_store=True)
+                return
+            try:
+                body, filename, mime_type = self.server.service.get_business_article_document(inbox_id)
+            except EditorPluginApiError as exc:
+                self._send_json(exc.status_code, {"ok": False, "message": str(exc)}, no_store=True)
+                return
+            except Exception:
+                self.log_error("business article document download failed")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": "Download failed"}, no_store=True)
+                return
+            encoded_name = quote(filename)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime_type)
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if parsed_path.path == "/integration/newsflashes":
             expected_token = self.server.service.api_settings.newsflash_export_api_token
             if not expected_token:
@@ -2496,6 +2595,33 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
                 return
             try:
                 data = self.server.service.ingest_wechat_contribution(self._read_json())
+                self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, no_store=True)
+            except EditorPluginApiError as exc:
+                self._send_json(exc.status_code, {"ok": False, "message": str(exc)}, no_store=True)
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "请求体不是有效 JSON"}, no_store=True)
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": str(exc)}, no_store=True)
+            return
+        if parsed_path.path == "/internal/business-articles/claim":
+            if not self._authorize_wechat_contribution():
+                return
+            try:
+                payload = self._read_json() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                data = self.server.service.claim_business_articles_for_forward(payload)
+                self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, no_store=True)
+            except EditorPluginApiError as exc:
+                self._send_json(exc.status_code, {"ok": False, "message": str(exc)}, no_store=True)
+            except json.JSONDecodeError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "请求体不是有效 JSON"}, no_store=True)
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": str(exc)}, no_store=True)
+            return
+        if parsed_path.path == "/internal/business-articles/ack":
+            if not self._authorize_wechat_contribution():
+                return
+            try:
+                data = self.server.service.ack_business_article_forward(self._read_json())
                 self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, no_store=True)
             except EditorPluginApiError as exc:
                 self._send_json(exc.status_code, {"ok": False, "message": str(exc)}, no_store=True)

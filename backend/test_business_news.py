@@ -102,12 +102,12 @@ def test_short_and_non_text_messages_are_filtered_before_ai(tmp_path: Path) -> N
     repository = BusinessNewsRepository(tmp_path / "main.sqlite")
     _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
     repository.ingest_update(
-        _message_update(2, 2, text="12345678901234"),
+        _message_update(2, 2, text="123456789"),
         source_urls=[],
         own_bot_id="999",
     )
     repository.ingest_update(
-        _message_update(3, 3, text="123456789012345"),
+        _message_update(3, 3, text="@shark919 @Leoandcrypto 1234567890"),
         source_urls=[],
         own_bot_id="999",
     )
@@ -120,11 +120,113 @@ def test_short_and_non_text_messages_are_filtered_before_ai(tmp_path: Path) -> N
     dashboard = repository.list_dashboard({})
 
     assert [(item["status"], item["raw_text"]) for item in dashboard["items"]] == [
-        ("pending", "123456789012345"),
+        ("pending", "@shark919 @Leoandcrypto 1234567890"),
         ("filtered_short", None),
     ]
     assert repository.last_update_id() == 4
     assert len(repository.claim_pending(4)) == 1
+
+
+def test_at_mentions_excluded_from_length_and_forward_text() -> None:
+    from packages.business_news.helpers import compact_text_length, format_article_forward_text
+
+    assert compact_text_length("你好 @shark919 https://x.com/a @Leo") == 2
+    formatted = format_article_forward_text(
+        customer_name="BiyaPay",
+        chat_title="BiyaPay群",
+        source_url="https://example.com/2666",
+        raw_text="1篇文章ID：2666 ，辛苦审核一下~ @shark919 @Leoandcrypto",
+    )
+    assert formatted == "BiyaPay有稿件\nhttps://example.com/2666\n1篇文章ID：2666 ，辛苦审核一下~"
+    assert "Telegram" not in formatted
+
+
+def test_short_followup_uses_reply_context_and_lightweight_classifier(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+    update = _message_update(2, 2, text="老师这个辛苦更新一下呀")
+    update["message"]["reply_to_message"] = {"message_id": 1, "text": "Gate 上线新币快讯"}
+    repository.ingest_update(update, source_urls=[], own_bot_id="999")
+    item = repository.claim_pending(1)[0]
+    assert item["reply_to_message_id"] == 1
+    assert item["reply_to_excerpt"] == "Gate 上线新币快讯"
+
+    ai = _FakeAI({"classification": "follow_up", "reason": "引用快讯催促更新"})
+    push = _FakePush()
+    feed = _FakeFeed()
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=ai,
+        model="odaily-gpt-writer",
+        push_client=push,  # type: ignore[arg-type]
+        feed_writer=feed,  # type: ignore[arg-type]
+    )
+    processor.process(item)
+
+    row = repository.list_dashboard({})["items"][0]
+    assert row["classification"] == "follow_up"
+    assert row["status"] == "follow_up_detected"
+    assert row["raw_text"] == "老师这个辛苦更新一下呀"
+    assert "Gate 上线新币快讯" in ai.prompts[0]
+    assert push.calls == []
+    assert feed.notices == []
+
+
+def test_document_upload_ingested_downloaded_and_forwarded_queue(tmp_path: Path, monkeypatch) -> None:
+    docs_dir = tmp_path / "docs"
+    monkeypatch.setenv("ODAILY_BUSINESS_NEWS_DOCS_DIR", str(docs_dir))
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+
+    update = _message_update(2, 2, text=None)
+    update["message"]["document"] = {
+        "file_id": "file_abc",
+        "file_name": "BiyaPay投教稿件.docx",
+        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "file_size": 1024,
+    }
+    repository.ingest_update(update, source_urls=[], own_bot_id="999")
+    item = repository.claim_pending(1)[0]
+    assert item["document_name"] == "BiyaPay投教稿件.docx"
+
+    class _FakeTelegram:
+        def get_file(self, file_id: str) -> dict:
+            assert file_id == "file_abc"
+            return {"file_path": "documents/file_abc.docx"}
+
+        def download_file(self, file_path: str, destination, *, max_bytes: int) -> int:
+            Path(destination).parent.mkdir(parents=True, exist_ok=True)
+            Path(destination).write_bytes(b"fake-docx-bytes")
+            return 15
+
+    ai = _FakeAI({})
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=ai,
+        model="odaily-gpt-writer",
+        push_client=_FakePush(),  # type: ignore[arg-type]
+        feed_writer=_FakeFeed(),  # type: ignore[arg-type]
+        telegram=_FakeTelegram(),  # type: ignore[arg-type]
+    )
+    processor.process(item)
+    assert ai.calls == 0
+
+    peeked = repository.claim_articles_for_forward(limit=5, peek=True)
+    assert len(peeked) == 1
+    assert peeked[0]["status"] == "article_pending_forward"
+
+    claimed = repository.claim_articles_for_forward(limit=5, peek=False)
+    assert len(claimed) == 1
+    assert Path(claimed[0]["document_local_path"]).is_file()
+
+    acked = repository.ack_article_forward(int(claimed[0]["id"]), ok=True, note="已发")
+    assert acked is not None and acked["status"] == "article_forwarded"
+    assert acked["document_local_path"] is not None
+    # Verify cleanup helper deletes file inside docs_dir
+    from packages.business_news.helpers import cleanup_document_file
+
+    assert cleanup_document_file(acked["document_local_path"]) is True
+    assert not Path(acked["document_local_path"]).exists()
 
 
 def test_adjacent_url_uses_same_sender_and_only_immediate_neighbor(tmp_path: Path) -> None:

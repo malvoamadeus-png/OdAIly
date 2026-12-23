@@ -9,6 +9,14 @@ from zoneinfo import ZoneInfo
 
 from packages.common.storage import connect_sqlite, load_storage_settings
 
+from .helpers import (
+    MIN_TEXT_LENGTH,
+    compact_text_length,
+    extract_document_meta,
+    extract_reply_context,
+    is_short_followup_candidate,
+)
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -68,6 +76,15 @@ class BusinessNewsRepository:
                     status_reason TEXT,
                     push_result TEXT,
                     plugin_notice_result TEXT,
+                    reply_to_message_id INTEGER,
+                    reply_to_excerpt TEXT,
+                    document_file_id TEXT,
+                    document_name TEXT,
+                    document_mime_type TEXT,
+                    document_size INTEGER,
+                    document_local_path TEXT,
+                    forwarded_at TEXT,
+                    forward_note TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(chat_id, message_id),
@@ -100,6 +117,23 @@ class BusinessNewsRepository:
                 );
                 """
             )
+            existing_cols = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(business_message_inbox)").fetchall()
+            }
+            for col_name, col_type in (
+                ("reply_to_message_id", "INTEGER"),
+                ("reply_to_excerpt", "TEXT"),
+                ("document_file_id", "TEXT"),
+                ("document_name", "TEXT"),
+                ("document_mime_type", "TEXT"),
+                ("document_size", "INTEGER"),
+                ("document_local_path", "TEXT"),
+                ("forwarded_at", "TEXT"),
+                ("forward_note", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE business_message_inbox ADD COLUMN {col_name} {col_type}")
 
     def last_update_id(self, bot_id: str | None = None) -> int | None:
         state_key = _cursor_key(bot_id)
@@ -156,6 +190,9 @@ class BusinessNewsRepository:
         if not isinstance(text_content, str) or not text_content.strip():
             text_content = None
         is_text = text_content is not None
+        doc_meta = extract_document_meta(message)
+        reply_to_message_id, reply_to_excerpt = extract_reply_context(message)
+        should_ingest = is_text or (doc_meta is not None)
 
         with connect_sqlite(self.database_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -184,17 +221,22 @@ class BusinessNewsRepository:
             if (
                 isinstance(message, dict)
                 and isinstance(message_id, int)
-                and is_text
+                and should_ingest
                 and enabled
                 and not startup_backfill
                 and str(sender.get("id") or "") != str(own_bot_id or "")
             ):
                 raw_text = text_content
-                compact_length = sum(1 for char in _without_urls(raw_text or "") if not char.isspace())
-                if link_only:
+                compact_length = compact_text_length(raw_text or "")
+                if doc_meta is not None:
+                    status, reason, stored_text = "pending", None, raw_text
+                elif link_only:
                     status, reason, stored_text = "skipped_link", "纯链接内容，不生成快讯", None
-                elif compact_length < 15:
-                    status, reason, stored_text = "filtered_short", "去掉空白和 URL 后不足 15 字", None
+                elif compact_length < MIN_TEXT_LENGTH:
+                    if is_short_followup_candidate(raw_text, reply_to_message_id=reply_to_message_id):
+                        status, reason, stored_text = "pending", "短消息命中催单线索，待轻量识别", raw_text
+                    else:
+                        status, reason, stored_text = "filtered_short", f"去掉空白、URL 和 @ 后不足 {MIN_TEXT_LENGTH} 字", None
                 else:
                     status, reason, stored_text = "pending", None, raw_text
                 message_date = message.get("date")
@@ -205,8 +247,11 @@ class BusinessNewsRepository:
                 conn.execute(
                     """INSERT OR IGNORE INTO business_message_inbox
                        (update_id,chat_id,message_id,sender_id,sender_name,received_at,message_date,
-                        is_text,raw_text,source_url,status,status_reason,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        is_text,raw_text,source_url,status,status_reason,
+                        reply_to_message_id,reply_to_excerpt,
+                        document_file_id,document_name,document_mime_type,document_size,
+                        created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         update_id,
                         chat_id,
@@ -220,6 +265,12 @@ class BusinessNewsRepository:
                         source_urls[0] if source_urls else None,
                         status,
                         reason,
+                        reply_to_message_id,
+                        reply_to_excerpt,
+                        doc_meta["file_id"] if doc_meta else None,
+                        doc_meta["file_name"] if doc_meta else None,
+                        doc_meta["mime_type"] if doc_meta else None,
+                        doc_meta["file_size"] if doc_meta else None,
                         _iso(now),
                         _iso(now),
                     ),
@@ -313,6 +364,92 @@ class BusinessNewsRepository:
         next_urls = json.loads(following["urls_json"] or "[]") if following and following["sender_id"] == item["sender_id"] else []
         return prev_urls, next_urls
 
+    def claim_articles_for_forward(self, limit: int = 5, *, peek: bool = False) -> list[dict[str, Any]]:
+        capped = max(1, min(20, int(limit)))
+        now = _iso()
+        with connect_sqlite(self.database_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """SELECT m.*, g.chat_title, g.customer_name
+                   FROM business_message_inbox m
+                   JOIN business_telegram_groups g USING(chat_id)
+                   WHERE m.status='article_pending_forward'
+                   ORDER BY m.id ASC LIMIT ?""",
+                (capped,),
+            ).fetchall()
+            ids = [row["id"] for row in rows]
+            if ids and not peek:
+                conn.executemany(
+                    "UPDATE business_message_inbox SET status='article_forwarding', updated_at=? WHERE id=? AND status='article_pending_forward'",
+                    [(now, row_id) for row_id in ids],
+                )
+        return [dict(row) for row in rows]
+
+    def get_message_for_document(self, inbox_id: int) -> dict[str, Any] | None:
+        with connect_sqlite(self.database_path) as conn:
+            row = conn.execute(
+                """SELECT id, status, document_name, document_mime_type, document_size, document_local_path
+                   FROM business_message_inbox WHERE id=?""",
+                (int(inbox_id),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def ack_article_forward(
+        self,
+        inbox_id: int,
+        *,
+        ok: bool,
+        note: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = _iso()
+        clean_note = str(note or "").strip()[:300] or None
+        with connect_sqlite(self.database_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, document_local_path FROM business_message_inbox WHERE id=?",
+                (int(inbox_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            old_doc_path = row["document_local_path"]
+            if ok:
+                conn.execute(
+                    """UPDATE business_message_inbox
+                       SET status='article_forwarded',
+                           status_reason='稿件已转发微信群',
+                           forwarded_at=?,
+                           forward_note=?,
+                           document_local_path=NULL,
+                           updated_at=?
+                       WHERE id=?""",
+                    (now, clean_note, now, int(inbox_id)),
+                )
+            else:
+                conn.execute(
+                    """UPDATE business_message_inbox
+                       SET status='article_forward_failed',
+                           status_reason=?,
+                           forward_note=?,
+                           updated_at=?
+                       WHERE id=?""",
+                    (clean_note or "稿件转发失败", clean_note, now, int(inbox_id)),
+                )
+        return {
+            "id": int(inbox_id),
+            "status": "article_forwarded" if ok else "article_forward_failed",
+            "document_local_path": old_doc_path if ok else None,
+        }
+
+    def lookup_recent_text(self, chat_id: str, message_id: int) -> str | None:
+        with connect_sqlite(self.database_path) as conn:
+            row = conn.execute(
+                "SELECT text_content FROM business_telegram_recent_messages WHERE chat_id=? AND message_id=?",
+                (str(chat_id), int(message_id)),
+            ).fetchone()
+        if row is None or not row["text_content"]:
+            return None
+        return str(row["text_content"]).strip()[:300] or None
+
     def update_message(self, inbox_id: int, **fields: Any) -> None:
         allowed = {
             "classification",
@@ -328,6 +465,10 @@ class BusinessNewsRepository:
             "push_result",
             "plugin_notice_result",
             "raw_text",
+            "reply_to_excerpt",
+            "document_local_path",
+            "forwarded_at",
+            "forward_note",
         }
         updates = {key: value for key, value in fields.items() if key in allowed}
         if not updates:

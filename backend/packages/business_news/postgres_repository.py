@@ -10,6 +10,13 @@ from typing import Any
 from packages.common.pg_native import PostgresMigration, apply_schema_migrations, connect_postgres, postgres_transaction
 from packages.common.storage import load_storage_settings
 from psycopg.types.json import Jsonb
+from .helpers import (
+    MIN_TEXT_LENGTH,
+    compact_text_length,
+    extract_document_meta,
+    extract_reply_context,
+    is_short_followup_candidate,
+)
 from .repository import _cursor_key, _date_boundary, _iso, _without_urls
 
 SCHEMA_SQL = """
@@ -44,6 +51,19 @@ def _jsonb_param(value):
     return Jsonb(value)
 
 
+MIGRATION_V2_SQL = """
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS reply_to_message_id bigint;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS reply_to_excerpt text;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS document_file_id text;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS document_name text;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS document_mime_type text;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS document_size bigint;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS document_local_path text;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS forwarded_at timestamptz;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS forward_note text;
+"""
+
+
 class PostgresBusinessNewsRepository:
     def __init__(self): self.backend='postgres'; self.initialize()
     @contextmanager
@@ -56,7 +76,15 @@ class PostgresBusinessNewsRepository:
     @staticmethod
     def initialize_schema():
         with connect_postgres(schema='business_news',application_name='odaily-business-news-migrate') as c:
-            apply_schema_migrations(c,schema='business_news',component='business_news',migrations=(PostgresMigration(1,'business_news_initial',sha256(SCHEMA_SQL.encode()).hexdigest(),lambda x:x.execute(SCHEMA_SQL)),))
+            apply_schema_migrations(
+                c,
+                schema='business_news',
+                component='business_news',
+                migrations=(
+                    PostgresMigration(1,'business_news_initial',sha256(SCHEMA_SQL.encode()).hexdigest(),lambda x:x.execute(SCHEMA_SQL)),
+                    PostgresMigration(2,'business_news_article_forward_followup_docs',sha256(MIGRATION_V2_SQL.encode()).hexdigest(),lambda x:x.execute(MIGRATION_V2_SQL)),
+                ),
+            )
     def last_update_id(self,bot_id=None):
         with self._connect() as c:r=c.execute('SELECT state_value FROM business_telegram_state WHERE state_key=%s',(_cursor_key(bot_id),)).fetchone()
         return int(r['state_value']) if r else None
@@ -78,23 +106,46 @@ class PostgresBusinessNewsRepository:
         text=message.get('text') if isinstance(message,dict) else None
         if not isinstance(text,str) and isinstance(message,dict):text=message.get('caption')
         if not isinstance(text,str) or not text.strip():text=None
+        doc_meta=extract_document_meta(message)
+        reply_to_message_id,reply_to_excerpt=extract_reply_context(message)
+        should_ingest=(text is not None) or (doc_meta is not None)
         with self._connect() as c:
             existed=c.execute('SELECT 1 FROM business_telegram_groups WHERE chat_id=%s',(chat_id,)).fetchone() is not None
             c.execute("INSERT INTO business_telegram_groups(chat_id,chat_title,chat_username,discovered_at,updated_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT(chat_id) DO UPDATE SET chat_title=CASE WHEN excluded.chat_title<>'' THEN excluded.chat_title ELSE business_telegram_groups.chat_title END,chat_username=coalesce(excluded.chat_username,business_telegram_groups.chat_username),updated_at=excluded.updated_at",(chat_id,title,username,now,now))
             group=c.execute('SELECT is_enabled FROM business_telegram_groups WHERE chat_id=%s',(chat_id,)).fetchone()
             if isinstance(message,dict):c.execute('UPDATE business_telegram_groups SET last_message_at=%s,updated_at=%s WHERE chat_id=%s',(now,now,chat_id))
-            if isinstance(message,dict) and isinstance(message_id,int) and text is not None and group['is_enabled'] and not startup_backfill and str(sender.get('id') or '')!=str(own_bot_id or ''):
-                compact=sum(1 for ch in _without_urls(text) if not ch.isspace()); status,reason,stored=('skipped_link','纯链接内容，不生成快讯',None) if link_only else ('filtered_short','去掉空白和 URL 后不足 15 字',None) if compact<15 else ('pending',None,text)
+            if isinstance(message,dict) and isinstance(message_id,int) and should_ingest and group['is_enabled'] and not startup_backfill and str(sender.get('id') or '')!=str(own_bot_id or ''):
+                compact=compact_text_length(text or '')
+                if doc_meta is not None:
+                    status,reason,stored='pending',None,text
+                elif link_only:
+                    status,reason,stored='skipped_link','纯链接内容，不生成快讯',None
+                elif compact<MIN_TEXT_LENGTH:
+                    if is_short_followup_candidate(text,reply_to_message_id=reply_to_message_id):
+                        status,reason,stored='pending','短消息命中催单线索，待轻量识别',text
+                    else:
+                        status,reason,stored='filtered_short',f'去掉空白、URL 和 @ 后不足 {MIN_TEXT_LENGTH} 字',None
+                else:
+                    status,reason,stored='pending',None,text
                 try: msg_date=datetime.fromtimestamp(int(message.get('date')),UTC)
                 except (TypeError,ValueError,OverflowError):msg_date=None
                 c.execute(
                     """INSERT INTO business_message_inbox(
                            update_id,chat_id,message_id,sender_id,sender_name,received_at,message_date,
-                           is_text,raw_text,source_url,status,status_reason,created_at,updated_at
-                       ) VALUES(%s,%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s,%s,%s)
+                           is_text,raw_text,source_url,status,status_reason,
+                           reply_to_message_id,reply_to_excerpt,
+                           document_file_id,document_name,document_mime_type,document_size,
+                           created_at,updated_at
+                       ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        ON CONFLICT DO NOTHING""",
-                    (update_id,chat_id,message_id,sender_id,sender_name,now,msg_date,stored,
-                     source_urls[0] if source_urls else None,status,reason,now,now),
+                    (update_id,chat_id,message_id,sender_id,sender_name,now,msg_date,text is not None,stored,
+                     source_urls[0] if source_urls else None,status,reason,
+                     reply_to_message_id,reply_to_excerpt,
+                     doc_meta['file_id'] if doc_meta else None,
+                     doc_meta['file_name'] if doc_meta else None,
+                     doc_meta['mime_type'] if doc_meta else None,
+                     doc_meta['file_size'] if doc_meta else None,
+                     now,now),
                 )
                 c.execute("INSERT INTO business_telegram_recent_messages(chat_id,message_id,sender_id,received_at,expires_at,text_content,urls_json) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(chat_id,message_id) DO UPDATE SET sender_id=excluded.sender_id,received_at=excluded.received_at,expires_at=excluded.expires_at,text_content=excluded.text_content,urls_json=excluded.urls_json",(chat_id,message_id,sender_id,now,now+timedelta(minutes=10),text,json.dumps(source_urls,ensure_ascii=False)))
             c.execute('DELETE FROM business_telegram_recent_messages WHERE expires_at<%s',(now,)); self._save_cursor_in(c,update_id,bot_id)
@@ -115,7 +166,7 @@ class PostgresBusinessNewsRepository:
         following = _as_json(n['urls_json']) if n and n['sender_id']==item['sender_id'] else []
         return (previous if isinstance(previous, list) else [], following if isinstance(following, list) else [])
     def update_message(self,inbox_id,**fields):
-        allowed={'classification','classification_reason','writing_style','writer4_title','writer4_content','writer2_title','writer2_content','source_url','status','status_reason','push_result','plugin_notice_result','raw_text'}; updates={k:v for k,v in fields.items() if k in allowed}
+        allowed={'classification','classification_reason','writing_style','writer4_title','writer4_content','writer2_title','writer2_content','source_url','status','status_reason','push_result','plugin_notice_result','raw_text','reply_to_excerpt','document_local_path','forwarded_at','forward_note'}; updates={k:v for k,v in fields.items() if k in allowed}
         if not updates:return
         updates['updated_at']=datetime.now(UTC)
         for key in ('push_result','plugin_notice_result'):
@@ -150,6 +201,35 @@ class PostgresBusinessNewsRepository:
             c.execute('UPDATE business_telegram_groups SET customer_name=%s,is_enabled=%s,updated_at=now() WHERE chat_id=%s',(name,enabled,chat_id)); row=c.execute('SELECT chat_id,chat_title,chat_username,customer_name,is_enabled,discovered_at,updated_at,last_message_at FROM business_telegram_groups WHERE chat_id=%s',(chat_id,)).fetchone()
         if row is None:raise ValueError('群尚未由 Telegram 自动发现')
         return dict(row)
+    def claim_articles_for_forward(self,limit=5,*,peek=False):
+        capped=max(1,min(20,int(limit)))
+        with self._connect() as c:
+            if peek:
+                rows=c.execute("SELECT m.*,g.chat_title,g.customer_name FROM business_message_inbox m JOIN business_telegram_groups g USING(chat_id) WHERE m.status='article_pending_forward' ORDER BY m.id ASC LIMIT %s",(capped,)).fetchall()
+            else:
+                rows=c.execute("SELECT m.*,g.chat_title,g.customer_name FROM business_message_inbox m JOIN business_telegram_groups g USING(chat_id) WHERE m.status='article_pending_forward' ORDER BY m.id ASC LIMIT %s FOR UPDATE OF m SKIP LOCKED",(capped,)).fetchall()
+                ids=[r['id'] for r in rows]
+                if ids:c.execute("UPDATE business_message_inbox SET status='article_forwarding',updated_at=now() WHERE id=ANY(%s) AND status='article_pending_forward'",(ids,))
+        return [dict(r) for r in rows]
+    def get_message_for_document(self,inbox_id):
+        with self._connect() as c:
+            r=c.execute('SELECT id,status,document_name,document_mime_type,document_size,document_local_path FROM business_message_inbox WHERE id=%s',(int(inbox_id),)).fetchone()
+        return dict(r) if r is not None else None
+    def ack_article_forward(self,inbox_id,*,ok,note=None):
+        clean_note=str(note or '').strip()[:300] or None
+        with self._connect() as c:
+            row=c.execute('SELECT id,document_local_path FROM business_message_inbox WHERE id=%s FOR UPDATE',(int(inbox_id),)).fetchone()
+            if row is None:return None
+            old_path=row['document_local_path']
+            if ok:
+                c.execute("UPDATE business_message_inbox SET status='article_forwarded',status_reason='稿件已转发微信群',forwarded_at=now(),forward_note=%s,document_local_path=NULL,updated_at=now() WHERE id=%s",(clean_note,int(inbox_id)))
+            else:
+                c.execute("UPDATE business_message_inbox SET status='article_forward_failed',status_reason=%s,forward_note=%s,updated_at=now() WHERE id=%s",(clean_note or '稿件转发失败',clean_note,int(inbox_id)))
+        return {'id':int(inbox_id),'status':'article_forwarded' if ok else 'article_forward_failed','document_local_path':old_path if ok else None}
+    def lookup_recent_text(self,chat_id,message_id):
+        with self._connect() as c:
+            r=c.execute('SELECT text_content FROM business_telegram_recent_messages WHERE chat_id=%s AND message_id=%s',(str(chat_id),int(message_id))).fetchone()
+        return str(r['text_content']).strip()[:300] or None if r and r['text_content'] else None
 
 
 def create_business_news_repository(database_path=None):

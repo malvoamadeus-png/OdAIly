@@ -14,6 +14,7 @@ const classificationLabels: Record<string, string> = {
   newsflash: '快讯',
   activity: '活动',
   article: '稿件',
+  follow_up: '催单/追问',
   long_content: '长内容',
   other: '其他',
   uncertain: '不确定',
@@ -26,6 +27,10 @@ const statusLabels: Record<string, string> = {
   filtered_short: '字数过滤',
   activity_pending_api: '活动待接 API',
   article_pending_forward: '稿件待接转发',
+  article_forwarding: '稿件转发中',
+  article_forwarded: '稿件已转发',
+  article_forward_failed: '稿件转发失败',
+  follow_up_detected: '待跟进催单',
   skipped_long_content: '长内容跳过',
   skipped_other: '其他跳过',
   skipped_uncertain: '不确定跳过',
@@ -189,10 +194,13 @@ function BusinessNewsRow({ item }: { item: BusinessNewsItem }) {
       <td>{item.source_url ? <a href={item.source_url} target="_blank" rel="noreferrer">打开</a> : '—'}</td>
       <td><details className="businessNewsDetails"><summary>查看</summary><div>
         <strong>原文</strong><p>{item.raw_text || '原文已清理'}</p>
+        {item.reply_to_excerpt && <><strong>引用消息</strong><p>{item.reply_to_excerpt}</p></>}
+        {item.document_name && <><strong>附件文档</strong><p>{item.document_name}{item.document_size ? ` (${Math.max(1, Math.round(item.document_size / 1024))} KB)` : ''}</p></>}
         {item.writer4_title && <><strong>Writer4 标题 / 正文</strong><p>{item.writer4_title}<br />{item.writer4_content}</p></>}
         {item.writer2_title && <><strong>Writer2 定稿</strong><p>{item.writer2_title}<br />{item.writer2_content}</p></>}
         {item.push_result && <><strong>Push API</strong><p>{item.push_result}</p></>}
         {item.plugin_notice_result && <><strong>插件提示</strong><p>{item.plugin_notice_result}</p></>}
+        {(item.forwarded_at || item.forward_note) && <><strong>转发记录</strong><p>{item.forwarded_at ? fmtTime(item.forwarded_at) : ''}{item.forward_note ? ` ${item.forward_note}` : ''}</p></>}
       </div></details></td>
     </tr>
   );
