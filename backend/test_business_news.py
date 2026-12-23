@@ -181,7 +181,7 @@ def test_initial_publish_request_uses_unquoted_recent_material_and_does_not_repu
     update = _message_update(3, 3, text="@editor 老师 这个也麻烦啦")
     update["message"]["date"] += 9
     repository.ingest_update(update, source_urls=[], own_bot_id="999")
-    ai = _FakeAI({"classification": "publish_request", "reason": "9秒前发送新素材", "related_message_id": 2})
+    ai = _FakeAI({"classification": "publish_request", "reason": "9秒前发送新素材", "related_message_index": 1})
     push, feed = _FakePush(), _FakeFeed()
     processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
     processor.process(repository.claim_pending(1)[0])
@@ -202,7 +202,7 @@ def test_explicit_old_reply_uses_telegram_time_and_checks_publication(tmp_path: 
     }
     repository.ingest_update(update, source_urls=[], own_bot_id="999")
     ai = _FakeAI({
-        "classification": "follow_up", "reason": "追问两小时前的快讯", "related_message_id": 1,
+        "classification": "follow_up", "reason": "追问两小时前的快讯", "related_message_index": 1,
         "writing_style": "none", "title": "", "content": "",
     })
     monkeypatch.setattr(repository, "related_publication", lambda chat_id, message_id: "尚未查到正式发布记录")

@@ -46,12 +46,12 @@ BUSINESS_NEWS_JSON_SCHEMA = {
                 "enum": ["newsflash", "activity", "article", "publish_request", "follow_up", "long_content", "other", "uncertain"],
             },
             "reason": {"type": "string"},
-            "related_message_id": {"type": ["integer", "null"]},
+            "related_message_index": {"type": ["integer", "null"]},
             "writing_style": {"type": "string", "enum": ["plain", "promotional", "none"]},
             "title": {"type": "string"},
             "content": {"type": "string"},
         },
-        "required": ["classification", "reason", "related_message_id", "writing_style", "title", "content"],
+        "required": ["classification", "reason", "related_message_index", "writing_style", "title", "content"],
     },
 }
 
@@ -65,9 +65,9 @@ BUSINESS_FOLLOWUP_JSON_SCHEMA = {
         "properties": {
             "classification": {"type": "string", "enum": ["publish_request", "follow_up", "other"]},
             "reason": {"type": "string"},
-            "related_message_id": {"type": ["integer", "null"]},
+            "related_message_index": {"type": ["integer", "null"]},
         },
-        "required": ["classification", "reason", "related_message_id"],
+        "required": ["classification", "reason", "related_message_index"],
     },
 }
 
@@ -79,8 +79,9 @@ REQUEST_CLASSIFICATION_RULES = (
     "超过30分钟且针对同一旧事项再次要求处理，可判 follow_up。"
     "明确追问旧任务进度（如“上午那条怎么还没发”“昨天的快讯发了吗”）可直接判 follow_up，即使无法查到素材。"
     "没有足够上下文证明是再次催促时，普通发布请求判 publish_request。"
-    "对 publish_request 或 follow_up，related_message_id 返回确实对应的素材消息ID，无法确定则为 null；"
-    "不得随意关联最近消息、其他话题或猜测 ID。其他分类返回 null。"
+    "对 publish_request 或 follow_up，related_message_index 返回确实对应的素材序号（从1开始），无法确定则为 null；"
+    "上下文按时间从近到远排列（显式引用优先）。刚发素材后的普通请求优先关联时间吻合、同一发送者的素材。"
+    "核对该序号与判定理由中的时间差一致，不得随意关联其他话题。其他分类返回 null。"
 )
 
 _URL_PATTERN = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -331,7 +332,7 @@ class BusinessNewsProcessor:
                 return found
         return None
 
-    def _request_context(self, item: dict[str, Any], reply_excerpt: str | None) -> tuple[str, set[int]]:
+    def _request_context(self, item: dict[str, Any], reply_excerpt: str | None) -> tuple[str, dict[int, int]]:
         rows = self.repository.request_context(item)
         reply_id = item.get("reply_to_message_id")
         if reply_id is not None and not any(row["message_id"] == reply_id for row in rows):
@@ -342,6 +343,7 @@ class BusinessNewsProcessor:
             })
         current_date = _parse_datetime(item.get("message_date"))
         context = []
+        candidate_ids = {}
         for row in rows:
             message_id = row["message_id"]
             if message_id >= item["message_id"]:
@@ -350,22 +352,23 @@ class BusinessNewsProcessor:
                 item.get("reply_to_message_date") if message_id == reply_id else None
             ))
             delay = (current_date - date).total_seconds() if current_date and date else None
+            index = len(context) + 1
+            candidate_ids[index] = message_id
             context.append({
-                "message_id": message_id,
+                "序号": index,
                 "显式引用": message_id == reply_id,
                 "同一发送者": row.get("sender_id") == item.get("sender_id"),
                 "距本条秒数": round(delay) if delay is not None and delay >= 0 else None,
-                "消息摘要": str(row.get("raw_text") or row.get("writer2_title") or "")[:350],
+                "消息摘要": str(row.get("raw_text") or row.get("writer2_title") or "")[:200],
                 "分类": row.get("classification"),
                 "处理状态": row.get("status"),
             })
-        return json.dumps(context, ensure_ascii=False), {row["message_id"] for row in context}
+        return json.dumps(context, ensure_ascii=False), candidate_ids
 
-    def _record_request(self, item: dict[str, Any], result: dict[str, Any], candidate_ids: set[int]) -> None:
+    def _record_request(self, item: dict[str, Any], result: dict[str, Any], candidate_ids: dict[int, int]) -> None:
         classification = result["classification"]
-        related_id = result.get("related_message_id")
-        if type(related_id) is not int or related_id not in candidate_ids:
-            related_id = None
+        index = result.get("related_message_index")
+        related_id = candidate_ids.get(index) if type(index) is int else None
         reason = result["reason"]
         if classification == "follow_up":
             publication = "未确定对应快讯"
@@ -556,7 +559,7 @@ class BusinessNewsProcessor:
         reason = str(result.get("reason") or "").strip()[:120]
         if classification not in {"publish_request", "follow_up", "other"} or not reason:
             raise ValueError("Follow-up classifier returned invalid output")
-        return {"classification": classification, "reason": reason, "related_message_id": result.get("related_message_id")}
+        return {"classification": classification, "reason": reason, "related_message_index": result.get("related_message_index")}
 
     def _classify_and_write(
         self,
@@ -632,7 +635,7 @@ class BusinessNewsProcessor:
         return {
             "classification": classification,
             "reason": reason,
-            "related_message_id": result.get("related_message_id"),
+            "related_message_index": result.get("related_message_index"),
             "writing_style": style,
             "title": title,
             "content": content,
