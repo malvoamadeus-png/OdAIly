@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +105,16 @@ def extract_reply_context(message: dict[str, Any] | None) -> tuple[int | None, s
             text = f"[文档] {doc.get('file_name')}"
     excerpt = str(text or "").strip().replace("\r\n", "\n")[:300] or None
     return reply_id, excerpt
+
+
+def extract_reply_date(message: dict[str, Any] | None) -> str | None:
+    reply = (message or {}).get("reply_to_message")
+    if not isinstance(reply, dict):
+        return None
+    try:
+        return datetime.fromtimestamp(int(reply.get("date")), UTC).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def is_short_followup_candidate(

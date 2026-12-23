@@ -15,6 +15,7 @@ from .helpers import (
     compact_text_length,
     extract_document_meta,
     extract_reply_context,
+    extract_reply_date,
     is_short_followup_candidate,
 )
 from .repository import _cursor_key, _date_boundary, _iso, _without_urls
@@ -63,6 +64,11 @@ ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS forwarded_at timesta
 ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS forward_note text;
 """
 
+MIGRATION_V3_SQL = """
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS reply_to_message_date timestamptz;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS related_message_id bigint;
+"""
+
 
 class PostgresBusinessNewsRepository:
     def __init__(self): self.backend='postgres'; self.initialize()
@@ -83,6 +89,7 @@ class PostgresBusinessNewsRepository:
                 migrations=(
                     PostgresMigration(1,'business_news_initial',sha256(SCHEMA_SQL.encode()).hexdigest(),lambda x:x.execute(SCHEMA_SQL)),
                     PostgresMigration(2,'business_news_article_forward_followup_docs',sha256(MIGRATION_V2_SQL.encode()).hexdigest(),lambda x:x.execute(MIGRATION_V2_SQL)),
+                    PostgresMigration(3,'business_news_publish_request_context',sha256(MIGRATION_V3_SQL.encode()).hexdigest(),lambda x:x.execute(MIGRATION_V3_SQL)),
                 ),
             )
     def last_update_id(self,bot_id=None):
@@ -133,14 +140,14 @@ class PostgresBusinessNewsRepository:
                     """INSERT INTO business_message_inbox(
                            update_id,chat_id,message_id,sender_id,sender_name,received_at,message_date,
                            is_text,raw_text,source_url,status,status_reason,
-                           reply_to_message_id,reply_to_excerpt,
+                           reply_to_message_id,reply_to_excerpt,reply_to_message_date,
                            document_file_id,document_name,document_mime_type,document_size,
                            created_at,updated_at
-                       ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        ON CONFLICT DO NOTHING""",
                     (update_id,chat_id,message_id,sender_id,sender_name,now,msg_date,text is not None,stored,
                      source_urls[0] if source_urls else None,status,reason,
-                     reply_to_message_id,reply_to_excerpt,
+                     reply_to_message_id,reply_to_excerpt,extract_reply_date(message),
                      doc_meta['file_id'] if doc_meta else None,
                      doc_meta['file_name'] if doc_meta else None,
                      doc_meta['mime_type'] if doc_meta else None,
@@ -166,7 +173,7 @@ class PostgresBusinessNewsRepository:
         following = _as_json(n['urls_json']) if n and n['sender_id']==item['sender_id'] else []
         return (previous if isinstance(previous, list) else [], following if isinstance(following, list) else [])
     def update_message(self,inbox_id,**fields):
-        allowed={'classification','classification_reason','writing_style','writer4_title','writer4_content','writer2_title','writer2_content','source_url','status','status_reason','push_result','plugin_notice_result','raw_text','reply_to_excerpt','document_local_path','forwarded_at','forward_note'}; updates={k:v for k,v in fields.items() if k in allowed}
+        allowed={'classification','classification_reason','writing_style','writer4_title','writer4_content','writer2_title','writer2_content','source_url','status','status_reason','push_result','plugin_notice_result','raw_text','reply_to_excerpt','related_message_id','document_local_path','forwarded_at','forward_note'}; updates={k:v for k,v in fields.items() if k in allowed}
         if not updates:return
         updates['updated_at']=datetime.now(UTC)
         for key in ('push_result','plugin_notice_result'):
@@ -230,6 +237,32 @@ class PostgresBusinessNewsRepository:
         with self._connect() as c:
             r=c.execute('SELECT text_content FROM business_telegram_recent_messages WHERE chat_id=%s AND message_id=%s',(str(chat_id),int(message_id))).fetchone()
         return str(r['text_content']).strip()[:300] or None if r and r['text_content'] else None
+
+    def request_context(self, item):
+        with self._connect() as c:
+            rows = c.execute(
+                """SELECT message_id,sender_id,message_date,raw_text,writer2_title,classification,status
+                   FROM business_message_inbox WHERE chat_id=%s AND message_id<%s
+                   AND (raw_text IS NOT NULL OR writer2_title IS NOT NULL OR message_id=%s)
+                   ORDER BY CASE WHEN message_id=%s THEN 0 ELSE 1 END,message_id DESC LIMIT 30""",
+                (item['chat_id'], item['message_id'], item.get('reply_to_message_id'), item.get('reply_to_message_id')),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def related_publication(self, chat_id, message_id):
+        with self._connect() as c:
+            tables = c.execute(
+                "SELECT to_regclass('main.newsflash_production_metadata') AS metadata,to_regclass('main.odaily_reference_items') AS reference"
+            ).fetchone()
+            if not tables['metadata'] or not tables['reference']:
+                return "未核实正式发布"
+            row = c.execute(
+                """SELECT r.published_at FROM main.newsflash_production_metadata m
+                   JOIN main.odaily_reference_items r ON r.source_item_id=m.odaily_id
+                   WHERE m.delivery_key=%s AND r.published_at IS NOT NULL""",
+                (f"business-telegram:{chat_id}:{message_id}",),
+            ).fetchone()
+        return f"已正式发布（{row['published_at']}）" if row else "尚未查到正式发布记录"
 
 
 def create_business_news_repository(database_path=None):

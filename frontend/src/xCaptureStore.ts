@@ -158,7 +158,7 @@ export type BusinessNewsItem = {
   message_date: string | null;
   is_text: number;
   raw_text: string | null;
-  classification: 'newsflash' | 'activity' | 'article' | 'follow_up' | 'long_content' | 'other' | 'uncertain' | null;
+  classification: 'newsflash' | 'activity' | 'article' | 'publish_request' | 'follow_up' | 'long_content' | 'other' | 'uncertain' | null;
   classification_reason: string | null;
   writing_style: 'plain' | 'promotional' | null;
   writer4_title: string | null;
@@ -172,6 +172,7 @@ export type BusinessNewsItem = {
   plugin_notice_result: string | null;
   reply_to_message_id?: number | null;
   reply_to_excerpt?: string | null;
+  related_message_id?: number | null;
   document_name?: string | null;
   document_size?: number | null;
   forwarded_at?: string | null;

@@ -14,6 +14,7 @@ from .helpers import (
     compact_text_length,
     extract_document_meta,
     extract_reply_context,
+    extract_reply_date,
     is_short_followup_candidate,
 )
 
@@ -78,6 +79,8 @@ class BusinessNewsRepository:
                     plugin_notice_result TEXT,
                     reply_to_message_id INTEGER,
                     reply_to_excerpt TEXT,
+                    reply_to_message_date TEXT,
+                    related_message_id INTEGER,
                     document_file_id TEXT,
                     document_name TEXT,
                     document_mime_type TEXT,
@@ -124,6 +127,8 @@ class BusinessNewsRepository:
             for col_name, col_type in (
                 ("reply_to_message_id", "INTEGER"),
                 ("reply_to_excerpt", "TEXT"),
+                ("reply_to_message_date", "TEXT"),
+                ("related_message_id", "INTEGER"),
                 ("document_file_id", "TEXT"),
                 ("document_name", "TEXT"),
                 ("document_mime_type", "TEXT"),
@@ -248,10 +253,10 @@ class BusinessNewsRepository:
                     """INSERT OR IGNORE INTO business_message_inbox
                        (update_id,chat_id,message_id,sender_id,sender_name,received_at,message_date,
                         is_text,raw_text,source_url,status,status_reason,
-                        reply_to_message_id,reply_to_excerpt,
+                        reply_to_message_id,reply_to_excerpt,reply_to_message_date,
                         document_file_id,document_name,document_mime_type,document_size,
                         created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         update_id,
                         chat_id,
@@ -267,6 +272,7 @@ class BusinessNewsRepository:
                         reason,
                         reply_to_message_id,
                         reply_to_excerpt,
+                        extract_reply_date(message),
                         doc_meta["file_id"] if doc_meta else None,
                         doc_meta["file_name"] if doc_meta else None,
                         doc_meta["mime_type"] if doc_meta else None,
@@ -450,6 +456,32 @@ class BusinessNewsRepository:
             return None
         return str(row["text_content"]).strip()[:300] or None
 
+    def request_context(self, item: dict[str, Any]) -> list[dict[str, Any]]:
+        with connect_sqlite(self.database_path) as conn:
+            rows = conn.execute(
+                """SELECT message_id,sender_id,message_date,raw_text,writer2_title,classification,status
+                   FROM business_message_inbox WHERE chat_id=? AND message_id<?
+                   AND (raw_text IS NOT NULL OR writer2_title IS NOT NULL OR message_id=?)
+                   ORDER BY CASE WHEN message_id=? THEN 0 ELSE 1 END,message_id DESC LIMIT 30""",
+                (item["chat_id"], item["message_id"], item.get("reply_to_message_id"), item.get("reply_to_message_id")),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def related_publication(self, chat_id: str, message_id: int) -> str:
+        with connect_sqlite(self.database_path) as conn:
+            tables = conn.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('newsflash_production_metadata','odaily_reference_items')"
+            ).fetchone()[0]
+            if tables != 2:
+                return "未核实正式发布"
+            row = conn.execute(
+                """SELECT r.published_at FROM newsflash_production_metadata m
+                   JOIN odaily_reference_items r ON r.source_item_id=m.odaily_id
+                   WHERE m.delivery_key=? AND r.published_at IS NOT NULL""",
+                (f"business-telegram:{chat_id}:{message_id}",),
+            ).fetchone()
+        return f"已正式发布（{row[0]}）" if row else "尚未查到正式发布记录"
+
     def update_message(self, inbox_id: int, **fields: Any) -> None:
         allowed = {
             "classification",
@@ -466,6 +498,7 @@ class BusinessNewsRepository:
             "plugin_notice_result",
             "raw_text",
             "reply_to_excerpt",
+            "related_message_id",
             "document_local_path",
             "forwarded_at",
             "forward_note",

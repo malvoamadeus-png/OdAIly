@@ -172,6 +172,50 @@ def test_short_followup_uses_reply_context_and_lightweight_classifier(tmp_path: 
     assert feed.notices == []
 
 
+def test_initial_publish_request_uses_unquoted_recent_material_and_does_not_republish(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1))
+    repository.ingest_update(_message_update(2, 2), source_urls=[], own_bot_id="999")
+    material = repository.claim_pending(1)[0]
+    repository.update_message(material["id"], classification="newsflash", status="backgrounded")
+    update = _message_update(3, 3, text="@editor 老师 这个也麻烦啦")
+    update["message"]["date"] += 9
+    repository.ingest_update(update, source_urls=[], own_bot_id="999")
+    ai = _FakeAI({"classification": "publish_request", "reason": "9秒前发送新素材", "related_message_id": 2})
+    push, feed = _FakePush(), _FakeFeed()
+    processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
+    processor.process(repository.claim_pending(1)[0])
+    row = repository.list_dashboard({"classification": "publish_request"})["items"][0]
+    assert row["status"] == "publish_request_detected"
+    assert row["related_message_id"] == 2
+    assert row["raw_text"] == update["message"]["text"]
+    assert '"距本条秒数": 9' in ai.prompts[0]
+    assert push.calls == feed.notices == []
+
+
+def test_explicit_old_reply_uses_telegram_time_and_checks_publication(tmp_path: Path, monkeypatch) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1))
+    update = _message_update(2, 2, text="上午的快讯怎么还没有发出来呢")
+    update["message"]["reply_to_message"] = {
+        "message_id": 1, "text": "上午提交的快讯", "date": update["message"]["date"] - 7200,
+    }
+    repository.ingest_update(update, source_urls=[], own_bot_id="999")
+    ai = _FakeAI({
+        "classification": "follow_up", "reason": "追问两小时前的快讯", "related_message_id": 1,
+        "writing_style": "none", "title": "", "content": "",
+    })
+    monkeypatch.setattr(repository, "related_publication", lambda chat_id, message_id: "尚未查到正式发布记录")
+    push, feed = _FakePush(), _FakeFeed()
+    processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
+    processor.process(repository.claim_pending(1)[0])
+    row = repository.list_dashboard({"classification": "follow_up"})["items"][0]
+    assert row["related_message_id"] == 1
+    assert "尚未查到正式发布记录" in row["status_reason"]
+    assert '"距本条秒数": 7200' in ai.prompts[0]
+    assert push.calls == feed.notices == []
+
+
 def test_document_upload_ingested_downloaded_and_forwarded_queue(tmp_path: Path, monkeypatch) -> None:
     docs_dir = tmp_path / "docs"
     monkeypatch.setenv("ODAILY_BUSINESS_NEWS_DOCS_DIR", str(docs_dir))

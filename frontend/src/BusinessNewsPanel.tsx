@@ -14,6 +14,7 @@ const classificationLabels: Record<string, string> = {
   newsflash: '快讯',
   activity: '活动',
   article: '稿件',
+  publish_request: '首次发布请求',
   follow_up: '催单/追问',
   long_content: '长内容',
   other: '其他',
@@ -30,6 +31,7 @@ const statusLabels: Record<string, string> = {
   article_forwarding: '稿件转发中',
   article_forwarded: '稿件已转发',
   article_forward_failed: '稿件转发失败',
+  publish_request_detected: '首次发布请求',
   follow_up_detected: '待跟进催单',
   skipped_long_content: '长内容跳过',
   skipped_other: '其他跳过',
@@ -195,6 +197,7 @@ function BusinessNewsRow({ item }: { item: BusinessNewsItem }) {
       <td><details className="businessNewsDetails"><summary>查看</summary><div>
         <strong>原文</strong><p>{item.raw_text || '原文已清理'}</p>
         {item.reply_to_excerpt && <><strong>引用消息</strong><p>{item.reply_to_excerpt}</p></>}
+        {item.related_message_id != null && <><strong>关联素材消息 ID</strong><p>{item.related_message_id}</p></>}
         {item.document_name && <><strong>附件文档</strong><p>{item.document_name}{item.document_size ? ` (${Math.max(1, Math.round(item.document_size / 1024))} KB)` : ''}</p></>}
         {item.writer4_title && <><strong>Writer4 标题 / 正文</strong><p>{item.writer4_title}<br />{item.writer4_content}</p></>}
         {item.writer2_title && <><strong>Writer2 定稿</strong><p>{item.writer2_title}<br />{item.writer2_content}</p></>}
