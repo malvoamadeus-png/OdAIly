@@ -43,6 +43,13 @@ docs/工具运维私有/
 docs/工具与运维私有/
 tests/
 tools/
+!tools/
+tools/*
+!tools/wechat_assistant/
+tools/wechat_assistant/*
+!tools/wechat_assistant/*.py
+!tools/wechat_assistant/README.md
+tools/wechat_assistant/.wechat_contribution_token
 
 data/config/*.json
 !data/config/*.example.json
