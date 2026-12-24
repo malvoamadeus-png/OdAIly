@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from contextlib import contextmanager
 import json
 import hashlib
+import uuid
 from typing import Any, Iterable
 
 from psycopg.types.json import Jsonb
@@ -109,6 +110,35 @@ class HotTopicAggregationUnitOfWork:
             "participant_velocity=%s,hotness_score=%s WHERE topic_id=%s",
             (last_participation_at,counts[0],counts[1],counts[2],velocity,hotness,topic_id),
         )
+
+    def enqueue_hot_topic_threshold_alert(self, *, topic_id: str, participant_count: int, at: datetime) -> bool:
+        self.connection.execute("SELECT pg_advisory_xact_lock(hashtext('hottopic-threshold-alert-lineage'))")
+        lineage = self.connection.execute(
+            "WITH RECURSIVE lineage(topic_id) AS (SELECT %s UNION "
+            "SELECT m.target_topic_id FROM topic_merges m JOIN lineage l ON m.source_topic_id=l.topic_id UNION "
+            "SELECT m.source_topic_id FROM topic_merges m JOIN lineage l ON m.target_topic_id=l.topic_id) "
+            "SELECT topic_id FROM lineage ORDER BY topic_id", (topic_id,),
+        ).fetchall()
+        ids = [str(row["topic_id"]) for row in lineage]
+        if not ids or self.connection.execute(
+            "SELECT 1 FROM hottopic_threshold_alerts WHERE topic_id=ANY(%s) LIMIT 1", (ids,),
+        ).fetchone():
+            return False
+        topic = self.connection.execute(
+            "SELECT t.working_title,b.title FROM topics t LEFT JOIN LATERAL ("
+            "SELECT title FROM brief_revisions WHERE topic_id=t.topic_id ORDER BY revision DESC LIMIT 1) b ON true "
+            "WHERE t.topic_id=%s", (topic_id,),
+        ).fetchone()
+        if not topic:
+            return False
+        title = str(topic["title"] or topic["working_title"] or "").strip()
+        if not title:
+            return False
+        self.connection.execute(
+            "INSERT INTO hottopic_threshold_alerts(alert_id,topic_id,title,participant_count,created_at) VALUES(%s,%s,%s,%s,%s)",
+            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),at),
+        )
+        return True
 
     def insert_content_item(self, *, item: Any, fingerprint: str) -> bool:
         row = self.connection.execute(
@@ -868,7 +898,7 @@ class HotTopicPostgresRepository:
         content_hash = hashlib.sha256((title + "\n" + brief).encode()).hexdigest()
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             with connection.transaction():
-                locked = connection.execute("SELECT topic_id FROM topics WHERE topic_id=%s FOR UPDATE", (topic_id,)).fetchone()
+                locked = connection.execute("SELECT topic_id,visibility,participant_count_24h FROM topics WHERE topic_id=%s FOR UPDATE", (topic_id,)).fetchone()
                 if not locked:
                     return False
                 current = connection.execute(
@@ -890,6 +920,10 @@ class HotTopicPostgresRepository:
                     "UPDATE topics SET visibility='visible',retention_tier='permanent',brief_status='ready',brief_error=NULL,brief_error_at=NULL,"
                     "brief_retry_count=0,brief_retry_after=NULL WHERE topic_id=%s", (topic_id,),
                 )
+                if locked["visibility"] != "visible" and int(locked["participant_count_24h"] or 0) >= 10:
+                    HotTopicAggregationUnitOfWork(connection).enqueue_hot_topic_threshold_alert(
+                        topic_id=topic_id,participant_count=int(locked["participant_count_24h"]),at=generated_at,
+                    )
         return True
 
     def record_brief_error(self, *, topic_id: str, at: datetime, error_code: str, error_message: str,
@@ -929,6 +963,43 @@ class HotTopicPostgresRepository:
                     "ON CONFLICT(singleton_key) DO NOTHING"
                 )
         return versions
+
+    def wechat_threshold_poll(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(payload.get("session_id") or "")
+        if len(session_id) != 32 or any(char not in "0123456789abcdef" for char in session_id):
+            raise ValueError("无效会话")
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                session = connection.execute(
+                    "INSERT INTO hottopic_threshold_wechat_sessions(session_id,started_at,last_seen_at) VALUES(%s,now(),now()) "
+                    "ON CONFLICT(session_id) DO UPDATE SET started_at=CASE WHEN hottopic_threshold_wechat_sessions.last_seen_at<now()-interval '90 seconds' "
+                    "THEN now() ELSE hottopic_threshold_wechat_sessions.started_at END,last_seen_at=now() RETURNING started_at",
+                    (session_id,),
+                ).fetchone()
+                if payload.get("ready") is not True:
+                    return {"items": []}
+                row = connection.execute(
+                    "WITH due AS (SELECT alert_id FROM hottopic_threshold_alerts WHERE status='pending' AND created_at>=%s "
+                    "ORDER BY created_at,alert_id FOR UPDATE SKIP LOCKED LIMIT 1) "
+                    "UPDATE hottopic_threshold_alerts a SET status='claimed',session_id=%s FROM due WHERE a.alert_id=due.alert_id "
+                    "RETURNING a.alert_id,a.title,a.participant_count", (session["started_at"],session_id),
+                ).fetchone()
+                if not row:
+                    return {"items": []}
+                message = f"X突然热点：“{row['title']}”（讨论人数{row['participant_count']}）"
+                return {"items": [{"id": row["alert_id"], "message": message}]}
+
+    def wechat_threshold_ack(self, payload: dict[str, Any]) -> dict[str, bool]:
+        alert_id = str(payload.get("id") or "")
+        session_id = str(payload.get("session_id") or "")
+        if not alert_id or len(session_id) != 32:
+            raise ValueError("无效提醒或会话")
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            row = connection.execute(
+                "UPDATE hottopic_threshold_alerts SET status=%s,note=%s WHERE alert_id=%s AND session_id=%s AND status='claimed' RETURNING alert_id",
+                ("sent" if payload.get("ok") is True else "failed",str(payload.get("note") or "")[:1000],alert_id,session_id),
+            ).fetchone()
+            return {"acknowledged": bool(row)}
 
     def deployment_started_at(self) -> datetime:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:

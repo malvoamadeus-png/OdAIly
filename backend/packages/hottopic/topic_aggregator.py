@@ -18,6 +18,7 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 import urllib.error
@@ -521,6 +522,15 @@ CREATE TABLE IF NOT EXISTS topic_merges (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_topic_merge_target ON topic_merges(target_topic_id);
+CREATE TABLE IF NOT EXISTS hottopic_threshold_alerts (
+  alert_id TEXT PRIMARY KEY,topic_id TEXT NOT NULL,title TEXT NOT NULL,participant_count INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','sent','failed')),
+  session_id TEXT,note TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hottopic_threshold_alerts_due ON hottopic_threshold_alerts(status,created_at,alert_id);
+CREATE TABLE IF NOT EXISTS hottopic_threshold_wechat_sessions (
+  session_id TEXT PRIMARY KEY,started_at TEXT NOT NULL,last_seen_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS topic_pair_reviews (
   left_topic_id TEXT NOT NULL REFERENCES topics(topic_id),
   right_topic_id TEXT NOT NULL REFERENCES topics(topic_id),
@@ -3789,6 +3799,10 @@ class TopicAggregator:
                         velocity = counts[0] / 1.0
                         hotness = round(counts[0] + counts[1]*0.5 + counts[2]*0.25 + velocity*0.1, 4)
                         became_hotspot = counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies
+                        if status == "active" and visibility == "visible" and counts[2] >= 10 and (
+                            old_status != "active" or old_visibility != "visible" or int(row["participant_count_24h"] or 0) < 10
+                        ):
+                            unit.enqueue_hot_topic_threshold_alert(topic_id=topic_id,participant_count=counts[2],at=current)
                         archived_at = at if status == "archived" and old_status != "archived" else row["archived_at"]
                         edges = [dt(iso(event["last_participation_at"]))+timedelta(hours=hours,microseconds=1) for event in events for hours in (1,6,24)]
                         edges = [edge for edge in edges if edge > current]
@@ -3841,6 +3855,10 @@ class TopicAggregator:
             velocity = counts[0] / 1.0
             hotness = round(counts[0] * 1.0 + counts[1] * 0.5 + counts[2] * 0.25 + velocity * 0.1, 4)
             became_hotspot = counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies
+            if status == "active" and visibility == "visible" and counts[2] >= 10 and (
+                old_status != "active" or old_visibility != "visible" or int(row["participant_count_24h"] or 0) < 10
+            ):
+                self._enqueue_hot_topic_threshold_alert(topic_id,counts[2],at)
             archived_at = at if status == "archived" and old_status != "archived" else row["archived_at"]
             refresh_edges = []
             for event in events:
@@ -3872,6 +3890,76 @@ class TopicAggregator:
             "affected_topic_ids": sorted(affected),
             "refreshed_count": len(rows),
         }
+
+    def _topic_lineage_ids(self, topic_id: str) -> list[str]:
+        rows = self.connection.execute(
+            "WITH RECURSIVE lineage(topic_id) AS (SELECT ? UNION "
+            "SELECT m.target_topic_id FROM topic_merges m JOIN lineage l ON m.source_topic_id=l.topic_id UNION "
+            "SELECT m.source_topic_id FROM topic_merges m JOIN lineage l ON m.target_topic_id=l.topic_id) "
+            "SELECT topic_id FROM lineage ORDER BY topic_id", (topic_id,),
+        ).fetchall()
+        return [str(row["topic_id"]) for row in rows]
+
+    def _enqueue_hot_topic_threshold_alert(self, topic_id: str, participant_count: int, at: str) -> bool:
+        lineage_ids = self._topic_lineage_ids(topic_id)
+        if not lineage_ids:
+            return False
+        marks = ",".join("?" for _ in lineage_ids)
+        if self.connection.execute(
+            f"SELECT 1 FROM hottopic_threshold_alerts WHERE topic_id IN ({marks}) LIMIT 1", lineage_ids,
+        ).fetchone():
+            return False
+        topic = self.connection.execute(
+            "SELECT t.working_title,b.title FROM topics t LEFT JOIN brief_revisions b ON b.topic_id=t.topic_id "
+            "AND b.revision=(SELECT MAX(x.revision) FROM brief_revisions x WHERE x.topic_id=t.topic_id) "
+            "WHERE t.topic_id=?", (topic_id,),
+        ).fetchone()
+        if not topic:
+            return False
+        title = str(topic["title"] or topic["working_title"] or "").strip()
+        if not title:
+            return False
+        self.connection.execute(
+            "INSERT INTO hottopic_threshold_alerts(alert_id,topic_id,title,participant_count,created_at) VALUES(?,?,?,?,?)",
+            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),at),
+        )
+        return True
+
+    def wechat_threshold_poll(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(payload.get("session_id") or "")
+        if len(session_id) != 32 or any(char not in "0123456789abcdef" for char in session_id):
+            raise ValueError("无效会话")
+        now = iso(UTC_NOW())
+        with self._state_lock, self.connection:
+            session = self.connection.execute(
+                "INSERT INTO hottopic_threshold_wechat_sessions(session_id,started_at,last_seen_at) VALUES(?,?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET started_at=CASE WHEN julianday(hottopic_threshold_wechat_sessions.last_seen_at)<julianday(?,'-90 seconds') "
+                "THEN excluded.last_seen_at ELSE hottopic_threshold_wechat_sessions.started_at END,last_seen_at=excluded.last_seen_at "
+                "RETURNING started_at", (session_id,now,now,now),
+            ).fetchone()
+            if payload.get("ready") is not True:
+                return {"items": []}
+            row = self.connection.execute(
+                "UPDATE hottopic_threshold_alerts SET status='claimed',session_id=? WHERE alert_id=("
+                "SELECT alert_id FROM hottopic_threshold_alerts WHERE status='pending' AND created_at>=? "
+                "ORDER BY created_at,alert_id LIMIT 1) RETURNING alert_id,title,participant_count",
+                (session_id,session["started_at"]),
+            ).fetchone()
+            if not row:
+                return {"items": []}
+            return {"items": [{"id": row["alert_id"], "message": f"X突然热点：“{row['title']}”（讨论人数{row['participant_count']}）"}]}
+
+    def wechat_threshold_ack(self, payload: dict[str, Any]) -> dict[str, bool]:
+        alert_id = str(payload.get("id") or "")
+        session_id = str(payload.get("session_id") or "")
+        if not alert_id or len(session_id) != 32:
+            raise ValueError("无效提醒或会话")
+        with self._state_lock, self.connection:
+            result = self.connection.execute(
+                "UPDATE hottopic_threshold_alerts SET status=?,note=? WHERE alert_id=? AND session_id=? AND status='claimed'",
+                ("sent" if payload.get("ok") is True else "failed",str(payload.get("note") or "")[:1000],alert_id,session_id),
+            )
+            return {"acknowledged": result.rowcount == 1}
 
     def _assess_topic(self, topic_id: str, current: datetime) -> TopicAssessment:
         """Decide whether a coherent event exists without asking the brief renderer."""
@@ -4274,6 +4362,9 @@ class TopicAggregator:
             for row in binding_rows[:8]
         ]
         content_hash = hashlib.sha256((title + "\n" + text).encode()).hexdigest()
+        prior_visibility = self.connection.execute(
+            "SELECT visibility FROM topics WHERE topic_id=?", (topic_id,),
+        ).fetchone()
         self.connection.execute(
             "INSERT OR REPLACE INTO brief_revisions VALUES (?,?,?,?,?,?,?,?,?)",
             (topic_id, revision, title, text, json_dumps(source_claim_ids), json_dumps(bindings), at, reason, content_hash),
@@ -4288,6 +4379,11 @@ class TopicAggregator:
             "WHERE topic_id=?",
             (topic_id,),
         )
+        topic = self.connection.execute(
+            "SELECT participant_count_24h FROM topics WHERE topic_id=?", (topic_id,),
+        ).fetchone()
+        if prior_visibility and prior_visibility["visibility"] != "visible" and topic and int(topic["participant_count_24h"] or 0) >= 10:
+            self._enqueue_hot_topic_threshold_alert(topic_id,int(topic["participant_count_24h"]),at)
         return {"brief_status": "ready", "visibility": "visible", "title": title, "brief": text}
 
     @staticmethod

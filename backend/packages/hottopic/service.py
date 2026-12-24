@@ -2969,6 +2969,22 @@ class HotTopicService:
         return ModelBriefWriter._split_long_brief(brief) if len(brief) >= 180 and "\n" not in brief else brief
 
     @_serialized
+    def wechat_threshold_poll(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.postgres_repository is not None:
+            return self.postgres_repository.wechat_threshold_poll(payload)
+        if self.aggregator is None:
+            raise RuntimeError("HotTopic aggregation is not initialized")
+        return self.aggregator.wechat_threshold_poll(payload)
+
+    @_serialized
+    def wechat_threshold_ack(self, payload: dict[str, Any]) -> dict[str, bool]:
+        if self.postgres_repository is not None:
+            return self.postgres_repository.wechat_threshold_ack(payload)
+        if self.aggregator is None:
+            raise RuntimeError("HotTopic aggregation is not initialized")
+        return self.aggregator.wechat_threshold_ack(payload)
+
+    @_serialized
     def topic_detail(self, topic_id: str) -> dict[str, Any] | None:
         if self.postgres_repository is not None:
             row, speakers = self.postgres_repository.topic_detail_rows(topic_id)

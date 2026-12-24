@@ -2613,6 +2613,21 @@ class EditorPluginApiHandler(BaseHTTPRequestHandler):
                 self.log_error("post-dedup WeChat delivery failed")
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": "Delivery failed"}, no_store=True)
             return
+        if parsed_path.path in {"/internal/hottopic/wechat/poll", "/internal/hottopic/wechat/ack"}:
+            if not self._authorize_wechat_contribution():
+                return
+            try:
+                payload = self._read_json()
+                data = (self.server.service.hottopic.wechat_threshold_poll(payload)
+                        if parsed_path.path.endswith("/poll")
+                        else self.server.service.hottopic.wechat_threshold_ack(payload))
+                self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, no_store=True)
+            except (ValueError, TypeError, KeyError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(exc)}, no_store=True)
+            except Exception:
+                self.log_error("HotTopic WeChat delivery failed")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": "Delivery failed"}, no_store=True)
+            return
         if parsed_path.path == "/internal/wechat-contributions/ingest":
             if not self._authorize_wechat_contribution():
                 return

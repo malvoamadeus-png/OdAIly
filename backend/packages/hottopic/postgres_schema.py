@@ -418,9 +418,25 @@ def initialize_hottopic_schema(*, schema: str = "hottopic", settings: PostgresSe
             sha256(SOURCE_DISCOVERY_SQL.encode("utf-8")).hexdigest(),
             lambda conn: conn.execute(SOURCE_DISCOVERY_SQL),
         )
+        threshold_alert_sql = """
+        CREATE TABLE IF NOT EXISTS hottopic_threshold_alerts (
+          alert_id text PRIMARY KEY,topic_id text NOT NULL,title text NOT NULL,participant_count integer NOT NULL,
+          status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','sent','failed')),
+          session_id text,note text NOT NULL DEFAULT '',created_at timestamptz NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hottopic_threshold_alerts_due ON hottopic_threshold_alerts(status,created_at,alert_id);
+        CREATE TABLE IF NOT EXISTS hottopic_threshold_wechat_sessions (
+          session_id text PRIMARY KEY,started_at timestamptz NOT NULL,last_seen_at timestamptz NOT NULL
+        );
+        """
+        threshold_alert_migration = PostgresMigration(
+            6, "hottopic_threshold_wechat_alerts",
+            sha256(threshold_alert_sql.encode("utf-8")).hexdigest(),
+            lambda conn: conn.execute(threshold_alert_sql),
+        )
         versions = apply_schema_migrations(
             connection, schema=schema, component="hottopic",
-            migrations=(migration, lease_migration, retention_indexes_migration, account_audit_migration, source_discovery_migration),
+            migrations=(migration, lease_migration, retention_indexes_migration, account_audit_migration, source_discovery_migration, threshold_alert_migration),
             settings=settings,
         )
         return versions
