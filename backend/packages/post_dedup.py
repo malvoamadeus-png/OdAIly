@@ -78,26 +78,46 @@ CREATE TABLE IF NOT EXISTS post_dedup_llm_runs (
 );
 """
 
-# Use the same exact-ID and unique title/time fallback as newsflash metadata. Unclassified
-# and ambiguous records are excluded, including for candidate retrieval.
-ELIGIBLE = """
+SCHEMA_V2 = """
+ALTER TABLE post_dedup_state ADD COLUMN IF NOT EXISTS reverse_manual_enabled_at timestamptz;
+UPDATE post_dedup_state SET reverse_manual_enabled_at = now() WHERE reverse_manual_enabled_at IS NULL;
+"""
+
+# Reverse-exclusion eligibility: official backend operator data is not synced in real time,
+# so published articles are excluded when matched to a non-regular OdAIly outlet category
+# (exact ID or normalized-title/time fallback) or fixed non-regular editorial/ticker formats;
+# remaining published articles are treated as manual and enter post-dedup.
+ELIGIBLE = r"""
 SELECT r.source_item_id AS id, coalesce(r.title,'') AS title, r.content, r.published_at,
        CASE WHEN m.outlet_category IS NOT NULL THEN m.outlet_category
-            WHEN x.n=1 AND x.reference_count=1 THEN x.category
-            WHEN m.delivery_key IS NULL AND coalesce(x.n,0)=0 AND f.publisher_kind='human'
-                 AND NOT EXISTS (SELECT 1 FROM newsflash_production_metadata mm
-                                 WHERE mm.title=r.title AND mm.odaily_id IS NULL) THEN 'manual'
-       END AS category
+            WHEN x.n >= 1 AND x.distinct_categories = 1 THEN x.category
+            WHEN m.delivery_key IS NULL AND coalesce(x.n,0)=0 AND f.publisher_kind='human' THEN 'manual'
+            WHEN btrim(coalesce(r.title,'')) ~ '^星球(早|午|晚)讯$' THEN 'scheduled_brief'
+            WHEN btrim(coalesce(r.content,'')) ~ '^(Odaily星球日报讯\s*)?OKX\s*行情(数据)?显示' THEN 'market'
+            WHEN btrim(coalesce(r.title,'')) ~ '^[^，。！？；：]+24(小时|H)(上涨|下跌)[0-9.]+%%$' THEN 'market'
+            WHEN btrim(coalesce(r.title,'')) ~ '^(Meme速递|今日热门Meme)[：:]' THEN 'meme_digest'
+            ELSE 'manual'
+       END AS category,
+       CASE WHEN m.outlet_category IS NOT NULL
+                 OR (x.n >= 1 AND x.distinct_categories = 1)
+                 OR (m.delivery_key IS NULL AND coalesce(x.n,0)=0 AND f.publisher_kind='human')
+            THEN false
+            ELSE true
+       END AS inferred_manual
 FROM odaily_reference_items r
 LEFT JOIN newsflash_production_metadata m ON m.odaily_id=r.source_item_id
 LEFT JOIN newsflash_operation_facts f ON f.source_item_id=r.source_item_id
 LEFT JOIN LATERAL (
-    SELECT count(*) AS n, min(mm.outlet_category) AS category,
-        (SELECT count(*) FROM odaily_reference_items rr WHERE rr.title=r.title
-         AND rr.published_at BETWEEN r.published_at-interval '5 minutes' AND r.published_at+interval '5 minutes') AS reference_count
-    FROM newsflash_production_metadata mm WHERE mm.title=r.title AND mm.odaily_id IS NULL
-        AND mm.id_match_status='missing'
-        AND mm.pushed_at::timestamptz BETWEEN r.published_at-interval '5 minutes' AND r.published_at+interval '5 minutes'
+    SELECT count(*) AS n,
+           count(DISTINCT mm.outlet_category) AS distinct_categories,
+           min(mm.outlet_category) AS category
+    FROM newsflash_production_metadata mm
+    WHERE btrim(coalesce(r.title,'')) <> ''
+      AND lower(regexp_replace(translate(coalesce(mm.title,''), '「」『』“”‘’"', ''), '\s+', '', 'g'))
+        = lower(regexp_replace(translate(coalesce(r.title,''), '「」『』“”‘’"', ''), '\s+', '', 'g'))
+      AND mm.odaily_id IS NULL
+      AND mm.id_match_status='missing'
+      AND mm.pushed_at::timestamptz BETWEEN r.published_at-interval '5 minutes' AND r.published_at+interval '5 minutes'
 ) x ON m.delivery_key IS NULL
 WHERE r.published_at >= %s AND r.published_at <= %s
 """
@@ -237,17 +257,25 @@ class PostDedupRepository:
         with self.connect() as conn:
             apply_schema_migrations(conn, schema="main", component="post_dedup", migrations=(
                 PostgresMigration(1, "post_dedup", hashlib.sha256(SCHEMA.encode()).hexdigest(), lambda c: c.execute(SCHEMA)),
+                PostgresMigration(2, "post_dedup_reverse_manual", hashlib.sha256(SCHEMA_V2.encode()).hexdigest(), lambda c: c.execute(SCHEMA_V2)),
             ))
 
     def enqueue(self):
         with self.connect() as conn, conn.transaction():
             conn.execute("INSERT INTO post_dedup_state(singleton,enabled_at) VALUES(true,now()) ON CONFLICT DO NOTHING")
-            state = conn.execute("SELECT enabled_at-interval '5 minutes' AS earliest_publication,now() AS now FROM post_dedup_state").fetchone()
+            state = conn.execute(
+                "SELECT enabled_at-interval '5 minutes' AS earliest_publication, "
+                "coalesce(reverse_manual_enabled_at, enabled_at)-interval '5 minutes' AS earliest_inferred, "
+                "now() AS now FROM post_dedup_state"
+            ).fetchone()
+            earliest = min(state["earliest_publication"], state["earliest_inferred"])
             conn.execute(f"""INSERT INTO post_dedup_jobs(source_id,title,content,published_at,category)
                 SELECT id,title,content,published_at,category FROM ({ELIGIBLE}) e
                 WHERE category IN ('manual','ai_regular') AND published_at <= now()-interval '5 minutes'
+                AND ((NOT inferred_manual AND published_at >= %s) OR (inferred_manual AND published_at >= %s))
                 AND NOT EXISTS(SELECT 1 FROM post_dedup_jobs j WHERE j.source_id=e.id)
-                ORDER BY published_at LIMIT 100 ON CONFLICT DO NOTHING""", (state["earliest_publication"], state["now"]))
+                ORDER BY published_at LIMIT 100 ON CONFLICT DO NOTHING""",
+                (earliest, state["now"], state["earliest_publication"], state["earliest_inferred"]))
             conn.execute("""UPDATE post_dedup_alerts a SET wechat_state='skipped',wechat_note='无可领取的在线会话或提醒已更新处理'
                 WHERE a.wechat_state='pending' AND (a.superseded_by IS NOT NULL OR a.handling<>'pending' OR
                 (a.created_at<now()-interval '90 seconds' AND NOT EXISTS (SELECT 1 FROM post_dedup_wechat_sessions s

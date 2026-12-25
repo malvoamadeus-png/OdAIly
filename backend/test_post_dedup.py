@@ -9,7 +9,13 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from packages.post_dedup import PostDedupRepository, keyword_matches, review_batch, validate_comparisons, validate_keywords
+from packages.post_dedup import ELIGIBLE, PostDedupRepository, keyword_matches, review_batch, validate_comparisons, validate_keywords
+
+
+def test_eligible_sql_placeholders_are_properly_escaped():
+    # Ensure literal '%' in regexes is escaped as '%%' so psycopg accepts the two time-bound placeholders.
+    rendered = ELIGIBLE % ("'2026-12-25T00:00:00Z'", "'2026-12-25T01:00:00Z'")
+    assert "[0-9.]+%$'" in rendered
 
 
 def comparison(candidate_id: str, decision: str = "duplicate") -> dict:
@@ -110,19 +116,43 @@ def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatc
             # The two reports were published just before activation and became due after it.
             conn.execute("INSERT INTO post_dedup_state(enabled_at) VALUES(%s)", (now-timedelta(minutes=7),))
 
-        def insert(id: str, seconds: int, category: str | None, subject: str = "示例协议"):
+        def insert(
+            id: str,
+            seconds: int,
+            category: str | None,
+            subject: str = "示例协议",
+            *,
+            title: str | None = None,
+            content: str = "同一次攻击",
+            meta_title: str | None = None,
+            meta_matched: bool = True,
+        ):
             published = now-timedelta(minutes=8)+timedelta(seconds=seconds)
+            actual_title = title if title is not None else f"{subject}被盗标题{id}"
             with repo.connect() as conn:
                 conn.execute("INSERT INTO odaily_reference_items(source_item_id,title,content,published_at) VALUES(%s,%s,%s,%s)",
-                             (id,f"{subject}被盗标题{id}","同一次攻击",published))
+                             (id,actual_title,content,published))
                 if category:
                     conn.execute("""INSERT INTO newsflash_production_metadata(delivery_key,origin_key,outlet_category,odaily_id,title,pushed_at,id_match_status)
-                        VALUES(%s,'x',%s,%s,%s,%s,'matched')""", (f"delivery-{id}",category,id,f"{subject}被盗标题{id}",published))
+                        VALUES(%s,'x',%s,%s,%s,%s,%s)""",
+                        (f"delivery-{id}",category,id if meta_matched else None,meta_title or actual_title,published,"matched" if meta_matched else "missing"))
+
+        # Old unclassified item published before reverse-manual activation: should not backfill a job,
+        # yet must still be recalled as a 72h candidate for newer jobs.
+        with repo.connect() as conn:
+            conn.execute("UPDATE post_dedup_state SET reverse_manual_enabled_at=%s", (now-timedelta(minutes=7),))
+            conn.execute("INSERT INTO odaily_reference_items(source_item_id,title,content,published_at) VALUES(%s,%s,%s,%s)",
+                         ("0","示例协议被盗标题0","同一次攻击",now-timedelta(hours=2)))
 
         insert("1",0,"manual")
         insert("2",3,"ai_regular")
         insert("4",4,None)
         insert("5",5,"market")
+        insert("5b",5,"business",title="Gate事件市场“示例协议”被盗活动",meta_title="Gate 事件市场「示例协议」被盗活动",meta_matched=False)
+        insert("5c",5,None,title="星球晚讯",content="1.示例协议被盗标题1；2.其他消息")
+        insert("5d",5,None,title="ETH突破1600 USDT，24H涨幅2.02%",content="OKX 行情显示，ETH 突破 1600 USDT，示例协议被盗")
+        insert("5e",5,None,title="Meme速递：示例协议被盗",content="示例协议被盗")
+        insert("5f",5,None,title="CYPH 24小时上涨10.2%",content="示例协议被盗")
         session = uuid4().hex
         assert repo.wechat_poll({"session_id":session,"ready":True}) == {"items":[]}
         repo.enqueue()
@@ -130,13 +160,13 @@ def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatc
         assert job["source_id"] == "1"
         groups = [["示例协议","被盗"]]
         candidates = repo.candidates(job,groups)
-        assert [row["id"] for row in candidates] == ["2"]
+        assert [row["id"] for row in candidates] == ["0","2","4"]
         # Positive legacy decisions are not trusted until the identity confirmation runs.
         from psycopg.types.json import Jsonb
         with repo.connect() as conn:
             conn.execute("INSERT INTO post_dedup_pairs(left_id,right_id,decision,comparison) VALUES('1','2','duplicate',%s)", (Jsonb(comparison("2")),))
         assert repo.cached(job["source_id"],candidates)=={}
-        repo.complete(job,groups,candidates,{"2":confirmed_comparison("2")})
+        repo.complete(job,groups,candidates,{"0":comparison("0","unrelated"),"2":confirmed_comparison("2"),"4":comparison("4","unrelated")})
         repo.publish_feed(feed)
         alerts = repo.console("post_dedup_list",{},"editor")
         assert alerts["total"] == 1
@@ -147,17 +177,22 @@ def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatc
         assert repo.wechat_ack({"session_id":session,"id":first["id"],"ok":True})["acknowledged"]
         assert repo.wechat_poll({"session_id":uuid4().hex,"ready":True}) == {"items":[]}
         job = repo.claim()
+        assert job["source_id"] == "2"
         candidates = repo.candidates(job,groups)
         assert set(repo.cached(job["source_id"],candidates)) == {"1"}
-        repo.complete(job,groups,candidates,repo.cached(job["source_id"],candidates))
+        repo.complete(job,groups,candidates,{**repo.cached(job["source_id"],candidates),"0":comparison("0","unrelated"),"4":comparison("4","unrelated")})
+        # Reverse-excluded manual item "4" is actively enqueued and checked as manual.
+        manual_job = repo.claim()
+        assert manual_job["source_id"] == "4" and manual_job["category"] == "manual"
+        repo.complete(manual_job,groups,[],{})
         assert repo.console("post_dedup_list",{},"editor")["total"] == 1
 
         insert("3",10,"ai_regular")
         repo.enqueue()
         third = repo.claim()
         candidates = repo.candidates(third,groups)
-        assert {row["id"] for row in candidates} == {"1","2"}
-        repo.complete(third,groups,candidates,{row["id"]:confirmed_comparison(row["id"]) for row in candidates})
+        assert {row["id"] for row in candidates} == {"0","1","2","4"}
+        repo.complete(third,groups,candidates,{"0":comparison("0","unrelated"),"1":confirmed_comparison("1"),"2":confirmed_comparison("2"),"4":comparison("4","unrelated")})
         repo.publish_feed(feed)
         repo.publish_feed(feed)
         alerts = repo.console("post_dedup_list",{},"editor")["items"]
