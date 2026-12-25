@@ -95,6 +95,9 @@ HANKYUNG_TIMEZONE = timezone(timedelta(hours=9))
 BUSINESS_INSIDER_BASE_URL = "https://www.businessinsider.com"
 BUSINESS_INSIDER_LATEST_URL = "https://www.businessinsider.com/latest"
 BUSINESS_INSIDER_NEWS_SITEMAP_URL = "https://www.businessinsider.com/sitemap/google-news.xml"
+BUSINESS_INSIDER_LATEST_FALLBACK_INTERVAL_SECONDS = 120.0
+_bi_latest_last_fetched_at: float | None = None
+_bi_latest_lock = threading.Lock()
 PRNEWSWIRE_GLOBAL_ALLOWED_LANGUAGES = ("en",)
 PRNEWSWIRE_APAC_ALLOWED_LANGUAGES = ("en", "zh")
 PRNEWSWIRE_APAC_BASE_URL = "https://www.prnewswire.com/apac/news-releases/news-releases-list/"
@@ -300,6 +303,7 @@ SITE_REGISTRY: dict[str, SiteDefinition] = {
         capture_method="html_request",
         pipeline_mode="write_flow",
         source_group=SOURCE_GROUP_MIXED_SOURCE,
+        interval_seconds=10,
     ),
     "prnewswire_apac": SiteDefinition(
         site_key="prnewswire_apac",
@@ -1769,9 +1773,20 @@ def fetch_businessinsider_discovered_pages(
     max_attempts: int = 3,
     backoff_seconds: float = 1.0,
 ) -> list[DiscoveredPage]:
-    """Fetch Business Insider's uncached google-news sitemap alongside /latest fallback."""
+    """Fetch Business Insider's uncached google-news sitemap with low-frequency /latest fallback."""
+    global _bi_latest_last_fetched_at
     groups: list[list[DiscoveredPage]] = []
     errors: list[str] = []
+    sitemap_pages: list[DiscoveredPage] = []
+
+    now_mono = time.monotonic()
+    with _bi_latest_lock:
+        fetch_latest_now = (
+            _bi_latest_last_fetched_at is None
+            or now_mono - _bi_latest_last_fetched_at >= BUSINESS_INSIDER_LATEST_FALLBACK_INTERVAL_SECONDS
+        )
+        if fetch_latest_now:
+            _bi_latest_last_fetched_at = now_mono
 
     def _fetch_sitemap() -> list[DiscoveredPage]:
         xml = fetch_html(
@@ -1791,14 +1806,32 @@ def fetch_businessinsider_discovered_pages(
         )
         return discover_businessinsider_pages(html, base_url=site.homepage_url)
 
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="bi-discover") as pool:
-        sitemap_future = pool.submit(_fetch_sitemap)
-        latest_future = pool.submit(_fetch_latest)
-        for future in (sitemap_future, latest_future):
+    if fetch_latest_now:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="bi-discover") as pool:
+            sitemap_future = pool.submit(_fetch_sitemap)
+            latest_future = pool.submit(_fetch_latest)
+            for future in (sitemap_future, latest_future):
+                try:
+                    pages = future.result()
+                    if pages:
+                        groups.append(pages)
+                except Exception as exc:
+                    errors.append(str(exc))
+    else:
+        try:
+            sitemap_pages = _fetch_sitemap()
+            if sitemap_pages:
+                groups.append(sitemap_pages)
+        except Exception as exc:
+            errors.append(str(exc))
+        if not sitemap_pages:
+            # Sitemap failed or returned empty: fall back to /latest immediately.
+            with _bi_latest_lock:
+                _bi_latest_last_fetched_at = time.monotonic()
             try:
-                pages = future.result()
-                if pages:
-                    groups.append(pages)
+                latest_pages = _fetch_latest()
+                if latest_pages:
+                    groups.append(latest_pages)
             except Exception as exc:
                 errors.append(str(exc))
     if not groups:

@@ -357,24 +357,38 @@ def test_businessinsider_merges_uncached_sitemap_with_latest_fallback(monkeypatc
     <news:publication_date>2026-12-22T22:20:14.636Z</news:publication_date></news:news></url>
     </urlset>'''
     latest_html = f'''<a href="{sm_url}">Fallback anchor text</a><a href="{latest_only_url}">Latest only</a>'''
+    calls: list[str] = []
 
     def fake_fetch(url, **kwargs):
+        calls.append(url)
         if url == fetcher.BUSINESS_INSIDER_NEWS_SITEMAP_URL:
             return sitemap
         return latest_html
 
+    monkeypatch.setattr(fetcher, "_bi_latest_last_fetched_at", None)
     monkeypatch.setattr(fetcher, "fetch_html", fake_fetch)
     site = fetcher.get_site_registry()["businessinsider_latest"]
+    assert site.interval_seconds == 10
     pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
     by_url = {p.detail_url: p for p in pages}
     assert set(by_url) == {sm_url, latest_only_url}
+    assert set(calls) == {fetcher.BUSINESS_INSIDER_NEWS_SITEMAP_URL, site.list_url}
     # Sitemap entry must win so title and exact publication timestamp are preserved.
     assert by_url[sm_url].title == "Chip stocks tumble"
     assert by_url[sm_url].published_at is not None
     assert by_url[sm_url].published_at_raw == "2026-12-22T22:20:14.636Z"
 
-    # Single-source error isolation: if sitemap fails, /latest still returns pages.
+    # Within the fallback interval, a healthy sitemap poll must skip cached /latest.
+    calls.clear()
+    sitemap_only_pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
+    assert {p.detail_url for p in sitemap_only_pages} == {sm_url}
+    assert calls == [fetcher.BUSINESS_INSIDER_NEWS_SITEMAP_URL]
+
+    # Single-source error isolation: if sitemap fails, /latest still runs immediately.
+    calls.clear()
+
     def sitemap_fails(url, **kwargs):
+        calls.append(url)
         if url == fetcher.BUSINESS_INSIDER_NEWS_SITEMAP_URL:
             raise RuntimeError("sitemap timeout")
         return latest_html
@@ -382,6 +396,7 @@ def test_businessinsider_merges_uncached_sitemap_with_latest_fallback(monkeypatc
     monkeypatch.setattr(fetcher, "fetch_html", sitemap_fails)
     fallback_pages = fetcher.fetch_discovered_pages(site, timeout_seconds=1)
     assert {p.detail_url for p in fallback_pages} == {sm_url, latest_only_url}
+    assert calls == [fetcher.BUSINESS_INSIDER_NEWS_SITEMAP_URL, site.list_url]
 
 
 def test_tradingview_wire_ast_and_story_parsing():
