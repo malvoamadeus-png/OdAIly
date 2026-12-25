@@ -241,7 +241,7 @@ class PostgresBusinessNewsRepository:
     def request_context(self, item):
         with self._connect() as c:
             rows = c.execute(
-                """SELECT message_id,sender_id,message_date,raw_text,writer2_title,classification,status
+                """SELECT message_id,sender_id,message_date,raw_text,writer2_title,source_url,classification,status
                    FROM business_message_inbox WHERE chat_id=%s AND message_id<%s
                    AND (raw_text IS NOT NULL OR writer2_title IS NOT NULL OR message_id=%s)
                    ORDER BY CASE WHEN message_id=%s THEN 0 ELSE 1 END,message_id DESC LIMIT 30""",

@@ -46,13 +46,14 @@ BUSINESS_NEWS_JSON_SCHEMA = {
                 "enum": ["newsflash", "activity", "article", "long_content", "other", "uncertain"],
             },
             "request_type": {"type": ["string", "null"], "enum": ["publish_request", "follow_up", None]},
+            "refers_to_previous": {"type": "boolean"},
             "reason": {"type": "string"},
             "related_message_index": {"type": ["integer", "null"]},
             "writing_style": {"type": "string", "enum": ["plain", "promotional", "none"]},
             "title": {"type": "string"},
             "content": {"type": "string"},
         },
-        "required": ["classification", "request_type", "reason", "related_message_index", "writing_style", "title", "content"],
+        "required": ["classification", "request_type", "refers_to_previous", "reason", "related_message_index", "writing_style", "title", "content"],
     },
 }
 
@@ -66,22 +67,27 @@ BUSINESS_FOLLOWUP_JSON_SCHEMA = {
         "properties": {
             "classification": {"type": "string", "enum": ["newsflash", "activity", "article", "long_content", "other", "uncertain"]},
             "request_type": {"type": ["string", "null"], "enum": ["publish_request", "follow_up", None]},
+            "refers_to_previous": {"type": "boolean"},
             "reason": {"type": "string"},
             "related_message_index": {"type": ["integer", "null"]},
         },
-        "required": ["classification", "request_type", "reason", "related_message_index"],
+        "required": ["classification", "request_type", "refers_to_previous", "reason", "related_message_index"],
     },
 }
 
 REQUEST_CLASSIFICATION_RULES = (
     "request_type 表示消息动作：publish_request 是客户第一次提出发布、审核或安排需求；follow_up 是客户等待处理后再次催促同一事项或明确追问此前需求的处理进度；无请求动作时为 null。"
-    "classification 始终表示内容/目标本身的类型，不得用 publish_request 或 follow_up 代替内容类型。请求针对历史素材时，结合对应素材上下文返回该素材的内容类型。"
-    "根据上下文找到本次请求实际指向的素材，不能仅凭“麻烦”“辛苦”“也”断定催单。"
+    "refers_to_previous 表示本条消息是否没有携带独立的新内容/新链接，只是针对此前（或上下文隐含的）消息提出发布请求或催单/追问进度："
+    "若本条消息自带新的文章/通稿链接、文档或可独立处理的新正文，即使同时说了“麻烦发一下”“也麻烦啦”“辛苦审核”等礼貌请求，refers_to_previous 也必须为 false，并按本条内容本身的类型分类（不得因为带礼貌请求就吞掉新内容或强行关联旧消息）；"
+    "若本条消息只是催促/请求处理此前已发消息，或明确是在给此前某条消息补充/替换配文链接，refers_to_previous 为 true。"
+    "classification 始终表示内容/目标本身的类型，不得用 publish_request 或 follow_up 代替内容类型。refers_to_previous 为 true 且针对历史素材时，结合对应素材上下文返回该素材的内容类型。"
+    "根据上下文和各自链接核对本条是否真的指向历史素材，不能仅凭“麻烦”“辛苦”“也”断定催单或关联无关旧消息。"
     "距对应素材发出不足10分钟的普通请求默认 publish_request；10至30分钟结合是否再次催促和追问进度判断；"
     "超过30分钟且针对同一旧事项再次要求处理，可判 follow_up。"
-    "明确追问旧任务进度（如“上午那条怎么还没发”“昨天的快讯发了吗”）可直接判 follow_up，即使无法查到素材。"
+    "明确追问旧任务进度（如“上午那条怎么还没发”“昨天的快讯发了吗”）可直接判 follow_up 且 refers_to_previous 为 true，即使无法查到素材。"
     "没有足够上下文证明是再次催促时，普通发布请求判 publish_request。"
-    "对 publish_request 或 follow_up，related_message_index 返回确实对应的素材序号（从1开始），无法确定则为 null；"
+    "仅当 refers_to_previous 为 true 且 request_type 为 publish_request 或 follow_up 时，related_message_index 返回确实对应的素材序号（从1开始），无法确定则为 null；"
+    "refers_to_previous 为 false 时 related_message_index 必须为 null。"
     "上下文按时间从近到远排列（显式引用优先）。刚发素材后的普通请求优先关联时间吻合、同一发送者的素材。"
     "核对该序号与判定理由中的时间差一致，不得随意关联其他话题。其他分类返回 null。"
 )
@@ -430,6 +436,7 @@ class BusinessNewsProcessor:
                 "同一发送者": row.get("sender_id") == item.get("sender_id"),
                 "距本条秒数": round(delay) if delay is not None and delay >= 0 else None,
                 "消息摘要": str(row.get("raw_text") or row.get("writer2_title") or "")[:200],
+                "链接": row.get("source_url"),
                 "分类": row.get("classification"),
                 "处理状态": row.get("status"),
             })
@@ -460,11 +467,12 @@ class BusinessNewsProcessor:
 
     def _process(self, item: dict[str, Any]) -> None:
         raw_text = str(item.get("raw_text") or "")
-        source_urls = extract_urls(raw_text)
-        if not source_urls and item.get("source_url"):
-            source_urls = [str(item["source_url"])]
+        own_source_urls = extract_urls(raw_text)
+        if not own_source_urls and item.get("source_url"):
+            own_source_urls = [str(item["source_url"])]
+        own_source_url = own_source_urls[0] if own_source_urls else None
         previous_urls, next_urls = self.repository.adjacent_urls(item)
-        source_url = (source_urls or previous_urls or next_urls or [None])[0]
+        source_url = (own_source_urls or previous_urls or next_urls or [None])[0]
         self.repository.update_message(int(item["id"]), source_url=source_url)
 
         has_document = bool(str(item.get("document_file_id") or "").strip())
@@ -486,11 +494,12 @@ class BusinessNewsProcessor:
 
         request_context, candidate_ids = self._request_context(item, reply_excerpt)
 
-        # Short text that bypassed the 10-char gate because of follow-up cues -> lightweight AI check.
-        if not has_document and compact_len < MIN_TEXT_LENGTH:
+        # Short text WITHOUT its own URL that bypassed the 10-char gate because of follow-up cues -> lightweight AI check.
+        # Messages carrying their own URL (e.g. a short line introducing a Google Doc or article link) go to the full classifier.
+        if not has_document and compact_len < MIN_TEXT_LENGTH and not own_source_url:
             followup = self._classify_followup(raw_text, reply_excerpt, request_context)
             cls = followup["classification"]
-            if followup["request_type"] in {"follow_up", "publish_request"}:
+            if followup["refers_to_previous"] and followup["request_type"] in {"follow_up", "publish_request"}:
                 self._record_request(item, followup, candidate_ids)
                 return
             self.repository.update_message(
@@ -508,7 +517,7 @@ class BusinessNewsProcessor:
 
         ai_result = self._classify_and_write(
             raw_text,
-            source_url,
+            own_source_url,
             document_name=document_name,
             reply_excerpt=reply_excerpt,
             request_context=request_context,
@@ -518,9 +527,11 @@ class BusinessNewsProcessor:
             int(item["id"]),
             classification=classification,
             classification_reason=ai_result["reason"],
-            writing_style=ai_result["writing_style"] if classification == "newsflash" else None,
+            writing_style=ai_result["writing_style"] if classification == "newsflash" and not (
+                ai_result["refers_to_previous"] and ai_result["request_type"] in {"follow_up", "publish_request"}
+            ) else None,
         )
-        if ai_result["request_type"] in {"follow_up", "publish_request"}:
+        if ai_result["refers_to_previous"] and ai_result["request_type"] in {"follow_up", "publish_request"}:
             self._record_request(item, ai_result, candidate_ids)
             return
         if classification == "article":
@@ -628,12 +639,24 @@ class BusinessNewsProcessor:
         result = json.loads(generation_result.raw_output)
         classification = result.get("classification")
         request_type = result.get("request_type")
+        refers_to_previous = result.get("refers_to_previous")
         reason = str(result.get("reason") or "").strip()[:120]
-        if classification not in {"newsflash", "activity", "article", "long_content", "other", "uncertain"} or request_type not in {"publish_request", "follow_up", None} or not reason:
+        if (
+            classification not in {"newsflash", "activity", "article", "long_content", "other", "uncertain"}
+            or request_type not in {"publish_request", "follow_up", None}
+            or not isinstance(refers_to_previous, bool)
+            or not reason
+        ):
             raise ValueError("Follow-up classifier returned invalid output")
         if request_type is None and classification != "other":
             raise ValueError("Short-message classifier returned a content type without a request action")
-        return {"classification": classification, "request_type": request_type, "reason": reason, "related_message_index": result.get("related_message_index")}
+        return {
+            "classification": classification,
+            "request_type": request_type,
+            "refers_to_previous": refers_to_previous,
+            "reason": reason,
+            "related_message_index": result.get("related_message_index"),
+        }
 
     def _classify_and_write(
         self,
@@ -667,17 +690,17 @@ class BusinessNewsProcessor:
             "plain 正文保留原文全部事实、数字、归属、限定和观点，只修正必要的错字、语病、标点和格式；不得删减、总结或扩写。"
             "promotional 才脱水夸张宣传语。夸张词按语境去掉或弱化‘领先、首个、首发’，"
             "若直接删除不通顺则改成‘推出/上线’；‘瓜分’改为‘分配’。不得改变主体、数字、时间、条件、事实关系，不能扩写。"
-            "article、activity 以及带请求动作的消息均不做脱水，且 title/content 留空。其他非 newsflash 分类 title/content 留空。"
+            "article、activity 以及 refers_to_previous=true 的纯请求/催单消息均不做脱水，且 title/content 留空。其他非 newsflash 分类 title/content 留空。"
             "理由不超过 60 个汉字。\n\n"
             "案例口径：Gate Ritual 上线同时有 CandyDrop 属快讯；ZEC ETF 净流入、Launchpool APR、已发奖励人数、研究报告核心结论属朴素快讯；"
             "黄金 CFD 周末交易含‘全网首发’属宣传快讯；WCTC 交易赛、直播打卡抽奖、积分兑换、CFD 王者冠军赛属活动；"
-            "客户发消息说明团队出了投教文章、专栏或通稿并请编辑审核投稿属稿件；"
-            "客户发完素材后说“这个帮更新一下”属首次发布请求；“麻烦看下昨天那条发没发”属催单。"
+            "客户发消息说明团队出了投教文章、专栏或通稿并请编辑审核投稿，或发新的 Google Docs / 文章链接配一句“这篇通稿也麻烦啦”“辛苦这个稿件发一下”，属 article 且 refers_to_previous=false；"
+            "客户发完素材后另发一条无新内容/无新链接的“这个帮更新一下”属 refers_to_previous=true、request_type=publish_request，classification 沿用目标素材类型；“麻烦看下昨天那条发没发”属 refers_to_previous=true、request_type=follow_up。"
             "Gate 研究院发布时间切片市场研究、Bitget 联合发布报告并计划产品也属快讯。\n\n"
             f"附件文档：{document_name or '无'}\n"
             f"被引用消息摘要：{reply_excerpt or '无'}\n"
             f"此前群消息（只用于关联和判断请求，不能作为新快讯写作素材）：{request_context}\n"
-            f"原文链接（仅供上下文，禁止输出进标题或正文）：{source_url or '无'}\n"
+            f"本条消息自带链接（仅供分类与判断是否为新提交，禁止输出进标题或正文）：{source_url or '无'}\n"
             f"客户原文：\n<material>\n{material}\n</material>"
         )
         generation_result = generate_text_with_fallback(
@@ -693,13 +716,20 @@ class BusinessNewsProcessor:
         result = json.loads(raw)
         classification = result.get("classification")
         request_type = result.get("request_type")
+        refers_to_previous = result.get("refers_to_previous")
         reason = str(result.get("reason") or "").strip()[:200]
         style = str(result.get("writing_style") or "none")
         title = str(result.get("title") or "").strip()
         content = str(result.get("content") or "").strip()
-        if classification not in {"newsflash", "activity", "article", "long_content", "other", "uncertain"} or request_type not in {"publish_request", "follow_up", None} or not reason:
+        if (
+            classification not in {"newsflash", "activity", "article", "long_content", "other", "uncertain"}
+            or request_type not in {"publish_request", "follow_up", None}
+            or not isinstance(refers_to_previous, bool)
+            or not reason
+        ):
             raise ValueError("Writer4 returned invalid classification")
-        if classification == "newsflash" and request_type is None:
+        is_request_only = request_type in {"publish_request", "follow_up"} and refers_to_previous
+        if classification == "newsflash" and not is_request_only:
             content = _strip_orphan_url_label_lines(content)
             if style not in {"plain", "promotional"} or not title or not content:
                 raise ValueError("Writer4 returned incomplete newsflash copy")
@@ -712,6 +742,7 @@ class BusinessNewsProcessor:
         return {
             "classification": classification,
             "request_type": request_type,
+            "refers_to_previous": refers_to_previous,
             "reason": reason,
             "related_message_index": result.get("related_message_index"),
             "writing_style": style,

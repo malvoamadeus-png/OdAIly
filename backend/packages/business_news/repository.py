@@ -459,7 +459,7 @@ class BusinessNewsRepository:
     def request_context(self, item: dict[str, Any]) -> list[dict[str, Any]]:
         with connect_sqlite(self.database_path) as conn:
             rows = conn.execute(
-                """SELECT message_id,sender_id,message_date,raw_text,writer2_title,classification,status
+                """SELECT message_id,sender_id,message_date,raw_text,writer2_title,source_url,classification,status
                    FROM business_message_inbox WHERE chat_id=? AND message_id<?
                    AND (raw_text IS NOT NULL OR writer2_title IS NOT NULL OR message_id=?)
                    ORDER BY CASE WHEN message_id=? THEN 0 ELSE 1 END,message_id DESC LIMIT 30""",

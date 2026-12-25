@@ -153,7 +153,7 @@ def test_short_followup_uses_reply_context_and_lightweight_classifier(tmp_path: 
     assert item["reply_to_message_id"] == 1
     assert item["reply_to_excerpt"] == "Gate 上线新币快讯"
 
-    ai = _FakeAI({"classification": "newsflash", "request_type": "follow_up", "reason": "引用快讯催促更新"})
+    ai = _FakeAI({"classification": "newsflash", "request_type": "follow_up", "refers_to_previous": True, "reason": "引用快讯催促更新"})
     push = _FakePush()
     feed = _FakeFeed()
     processor = BusinessNewsProcessor(
@@ -183,7 +183,7 @@ def test_initial_publish_request_uses_unquoted_recent_material_and_does_not_repu
     update = _message_update(3, 3, text="@editor 老师 这个也麻烦啦")
     update["message"]["date"] += 9
     repository.ingest_update(update, source_urls=[], own_bot_id="999")
-    ai = _FakeAI({"classification": "newsflash", "request_type": "publish_request", "reason": "9秒前发送新素材", "related_message_index": 1})
+    ai = _FakeAI({"classification": "newsflash", "request_type": "publish_request", "refers_to_previous": True, "reason": "9秒前发送新素材", "related_message_index": 1})
     push, feed = _FakePush(), _FakeFeed()
     processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
     processor.process(repository.claim_pending(1)[0])
@@ -205,7 +205,7 @@ def test_long_publish_request_keeps_target_content_category_separate(tmp_path: P
     update["message"]["date"] += 2880
     repository.ingest_update(update, source_urls=[], own_bot_id="999")
     ai = _FakeAI({
-        "classification": "newsflash", "request_type": "publish_request",
+        "classification": "newsflash", "request_type": "publish_request", "refers_to_previous": True,
         "reason": "请求发布此前发送的快讯", "related_message_index": 1,
         "writing_style": "none", "title": "", "content": "",
     })
@@ -228,7 +228,7 @@ def test_explicit_old_reply_uses_telegram_time_and_checks_publication(tmp_path: 
     }
     repository.ingest_update(update, source_urls=[], own_bot_id="999")
     ai = _FakeAI({
-        "classification": "newsflash", "request_type": "follow_up", "reason": "追问两小时前的快讯", "related_message_index": 1,
+        "classification": "newsflash", "request_type": "follow_up", "refers_to_previous": True, "reason": "追问两小时前的快讯", "related_message_index": 1,
         "writing_style": "none", "title": "", "content": "",
     })
     monkeypatch.setattr(repository, "related_publication", lambda chat_id, message_id: "尚未查到正式发布记录")
@@ -325,7 +325,10 @@ class _FakeAI:
     def generate_text(self, **kwargs) -> str:
         self.calls += 1
         self.prompts.append(str(kwargs.get("prompt") or ""))
-        return json.dumps(self.payload, ensure_ascii=False)
+        payload = dict(self.payload)
+        payload.setdefault("request_type", None)
+        payload.setdefault("refers_to_previous", False)
+        return json.dumps(payload, ensure_ascii=False)
 
 
 class _FakePush:
@@ -620,3 +623,94 @@ def test_plain_newsflash_drops_trailing_detail_link_label_end_to_end(tmp_path: P
     assert "详情链接" not in row["writer2_content"]
     assert "详情链接" not in push.calls[0]["content"]
     assert push.calls[0]["source_url"] == "https://www.gate.com/announcements/article/103490"
+
+
+def test_short_article_submission_with_own_url_routes_to_article_forward(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+    doc_url = "https://docs.google.com/document/d/1c8iMAOfMPT_o-vfmQO1I1kpeNFVT7VLBYMv9uzgE1V8/edit?tab=t.0"
+    raw_text = f"这篇通稿也麻烦啦\n{doc_url}"
+    repository.ingest_update(_message_update(2, 2, text=raw_text), source_urls=[doc_url], own_bot_id="999")
+    ai = _FakeAI({
+        "classification": "article",
+        "request_type": "publish_request",
+        "refers_to_previous": False,
+        "reason": "新发通稿文档链接并请求安排发布",
+        "related_message_index": None,
+        "writing_style": "none",
+        "title": "",
+        "content": "",
+    })
+    push, feed = _FakePush(), _FakeFeed()
+    processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
+    processor.process(repository.claim_pending(1)[0])
+    row = repository.list_dashboard({})["items"][0]
+    assert row["classification"] == "article"
+    assert row["status"] == "article_pending_forward"
+    assert row["source_url"] == doc_url
+    assert row["raw_text"] == raw_text
+    assert f"本条消息自带链接（仅供分类与判断是否为新提交，禁止输出进标题或正文）：{doc_url}" in ai.prompts[0]
+    assert push.calls == feed.notices == []
+
+
+def test_new_article_link_with_polite_request_sees_previous_url_and_is_not_swallowed(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+    repository.ingest_update(
+        _message_update(2, 2, text="RootData 股票现货交易所榜单：Bitget 位列前三"),
+        source_urls=["https://cn.rootdata.com/exchanges/stock/spot"],
+        own_bot_id="999",
+    )
+    prev = repository.claim_pending(1)[0]
+    repository.update_message(prev["id"], classification="newsflash", status="backgrounded")
+    article_url = "https://www.chaincatcher.com/article/2315192"
+    update = _message_update(3, 3, text=f"{article_url}\n辛苦这个稿件老师发一下呀")
+    update["message"]["date"] += 2880
+    repository.ingest_update(update, source_urls=[article_url], own_bot_id="999")
+    ai = _FakeAI({
+        "classification": "article",
+        "request_type": "publish_request",
+        "refers_to_previous": False,
+        "reason": "新发外部文章链接请求发布",
+        "related_message_index": None,
+        "writing_style": "none",
+        "title": "",
+        "content": "",
+    })
+    push, feed = _FakePush(), _FakeFeed()
+    processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
+    processor.process(repository.claim_pending(1)[0])
+    row = repository.list_dashboard({"classification": "article"})["items"][0]
+    assert row["status"] == "article_pending_forward"
+    assert row["related_message_id"] is None
+    assert "https://cn.rootdata.com/exchanges/stock/spot" in ai.prompts[0]
+    assert f"本条消息自带链接（仅供分类与判断是否为新提交，禁止输出进标题或正文）：{article_url}" in ai.prompts[0]
+    assert push.calls == feed.notices == []
+
+
+def test_new_newsflash_with_polite_request_is_still_written_and_backgrounded(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+    repository.ingest_update(
+        _message_update(2, 2, text="@editor 麻烦发下\n\nGate 上线新币现货交易\n\nGate 将于今日上线新币现货交易。"),
+        source_urls=[],
+        own_bot_id="999",
+    )
+    ai = _FakeAI({
+        "classification": "newsflash",
+        "request_type": "publish_request",
+        "refers_to_previous": False,
+        "reason": "自带新快讯正文并礼貌请求发布",
+        "related_message_index": None,
+        "writing_style": "plain",
+        "title": "Gate 上线新币现货交易",
+        "content": "Gate 将于今日上线新币现货交易。",
+    })
+    push, feed = _FakePush(), _FakeFeed()
+    processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
+    processor.process(repository.claim_pending(1)[0])
+    row = repository.list_dashboard({})["items"][0]
+    assert row["classification"] == "newsflash"
+    assert row["status"] == "backgrounded"
+    assert len(push.calls) == 1
+    assert len(feed.notices) == 1
