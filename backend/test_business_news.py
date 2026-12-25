@@ -7,6 +7,8 @@ from packages.business_news.repository import BusinessNewsRepository
 from packages.business_news.worker import (
     BusinessNewsProcessor,
     _extract_explicit_headline,
+    _strip_material_urls,
+    _strip_orphan_url_label_lines,
     business_telegram_bot_token,
     count_non_whitespace_without_urls,
     extract_urls,
@@ -151,7 +153,7 @@ def test_short_followup_uses_reply_context_and_lightweight_classifier(tmp_path: 
     assert item["reply_to_message_id"] == 1
     assert item["reply_to_excerpt"] == "Gate 上线新币快讯"
 
-    ai = _FakeAI({"classification": "follow_up", "reason": "引用快讯催促更新"})
+    ai = _FakeAI({"classification": "newsflash", "request_type": "follow_up", "reason": "引用快讯催促更新"})
     push = _FakePush()
     feed = _FakeFeed()
     processor = BusinessNewsProcessor(
@@ -164,7 +166,7 @@ def test_short_followup_uses_reply_context_and_lightweight_classifier(tmp_path: 
     processor.process(item)
 
     row = repository.list_dashboard({})["items"][0]
-    assert row["classification"] == "follow_up"
+    assert row["classification"] == "newsflash"
     assert row["status"] == "follow_up_detected"
     assert row["raw_text"] == "老师这个辛苦更新一下呀"
     assert "Gate 上线新币快讯" in ai.prompts[0]
@@ -181,15 +183,39 @@ def test_initial_publish_request_uses_unquoted_recent_material_and_does_not_repu
     update = _message_update(3, 3, text="@editor 老师 这个也麻烦啦")
     update["message"]["date"] += 9
     repository.ingest_update(update, source_urls=[], own_bot_id="999")
-    ai = _FakeAI({"classification": "publish_request", "reason": "9秒前发送新素材", "related_message_index": 1})
+    ai = _FakeAI({"classification": "newsflash", "request_type": "publish_request", "reason": "9秒前发送新素材", "related_message_index": 1})
     push, feed = _FakePush(), _FakeFeed()
     processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
     processor.process(repository.claim_pending(1)[0])
-    row = repository.list_dashboard({"classification": "publish_request"})["items"][0]
+    row = repository.list_dashboard({"classification": "newsflash"})["items"][0]
     assert row["status"] == "publish_request_detected"
     assert row["related_message_id"] == 2
     assert row["raw_text"] == update["message"]["text"]
     assert '"距本条秒数": 9' in ai.prompts[0]
+    assert push.calls == feed.notices == []
+
+
+def test_long_publish_request_keeps_target_content_category_separate(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1))
+    repository.ingest_update(_message_update(2, 2, text="Bitget 公布产品与交易数据"), source_urls=[], own_bot_id="999")
+    material = repository.claim_pending(1)[0]
+    repository.update_message(material["id"], classification="newsflash", status="backgrounded")
+    update = _message_update(3, 3, text="请求发布此前约48分钟前发送的稿件，未明确催问进度")
+    update["message"]["date"] += 2880
+    repository.ingest_update(update, source_urls=[], own_bot_id="999")
+    ai = _FakeAI({
+        "classification": "newsflash", "request_type": "publish_request",
+        "reason": "请求发布此前发送的快讯", "related_message_index": 1,
+        "writing_style": "none", "title": "", "content": "",
+    })
+    push, feed = _FakePush(), _FakeFeed()
+    processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
+    processor.process(repository.claim_pending(1)[0])
+    row = repository.list_dashboard({"classification": "newsflash"})["items"][0]
+    assert row["status"] == "publish_request_detected"
+    assert row["related_message_id"] == 2
+    assert row["classification"] == "newsflash"
     assert push.calls == feed.notices == []
 
 
@@ -202,14 +228,14 @@ def test_explicit_old_reply_uses_telegram_time_and_checks_publication(tmp_path: 
     }
     repository.ingest_update(update, source_urls=[], own_bot_id="999")
     ai = _FakeAI({
-        "classification": "follow_up", "reason": "追问两小时前的快讯", "related_message_index": 1,
+        "classification": "newsflash", "request_type": "follow_up", "reason": "追问两小时前的快讯", "related_message_index": 1,
         "writing_style": "none", "title": "", "content": "",
     })
     monkeypatch.setattr(repository, "related_publication", lambda chat_id, message_id: "尚未查到正式发布记录")
     push, feed = _FakePush(), _FakeFeed()
     processor = BusinessNewsProcessor(repository=repository, ai_client=ai, model="test", push_client=push, feed_writer=feed)
     processor.process(repository.claim_pending(1)[0])
-    row = repository.list_dashboard({"classification": "follow_up"})["items"][0]
+    row = repository.list_dashboard({"classification": "newsflash"})["items"][0]
     assert row["related_message_id"] == 1
     assert "尚未查到正式发布记录" in row["status_reason"]
     assert '"距本条秒数": 7200' in ai.prompts[0]
@@ -512,3 +538,85 @@ def test_plain_newsflash_skips_leading_at_mention_line_for_headline(tmp_path: Pa
     assert row["writer2_title"] == "GPT-6.3 Astra 正式登陆 B.AI，API 与 Chat 双端同步开放"
     assert row["source_url"] == "https://x.com/BAI_AGI/status/2131631911965728875"
     assert "以 @XXX 开头的点名或提醒行" in ai.prompts[0]
+    material_block = ai.prompts[0].split("<material>", 1)[1].split("</material>", 1)[0]
+    assert "链接：" not in material_block
+
+
+def test_strip_material_urls_removes_url_label_lines_and_keeps_real_text() -> None:
+    raw = (
+        "Gate 发布最新储备金报告：整体覆盖率达 114%\n\n"
+        "认购分为两轮：\n"
+        "第一轮面向现有用户。\n"
+        "更多详情可查阅官方公告。\n\n"
+        "详情链接： https://www.gate.com/announcements/article/103490\n"
+        "信息源：[DefiLlama](https://defillama.com/cexs)\n"
+        "数据来源：https://example.com/data\n"
+        "原文链接：https://example.com/origin\n"
+        "公告链接：https://example.com/notice\n"
+        "**详情链接：** https://example.com/bold\n"
+        "链接：https://example.com/plain\n"
+        "详情链接：\n"
+        "https://example.com/next-line\n"
+        "Source: https://example.com/en"
+    )
+    cleaned = _strip_material_urls(raw)
+    assert cleaned == (
+        "Gate 发布最新储备金报告：整体覆盖率达 114%\n\n"
+        "认购分为两轮：\n"
+        "第一轮面向现有用户。\n"
+        "更多详情可查阅官方公告。"
+    )
+    assert _strip_material_urls(
+        "平台提升透明度。详情链接： https://www.gate.com/announcements/article/103490"
+    ) == "平台提升透明度。"
+    assert _strip_orphan_url_label_lines(
+        "平台提升透明度。\n\n详情链接：\n信息源：\n数据来源：\n原文链接："
+    ) == "平台提升透明度。"
+
+
+def test_plain_newsflash_drops_trailing_detail_link_label_end_to_end(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+    raw_text = (
+        "Gate 发布最新储备金报告：整体覆盖率达 114%，BTC 用户资产较上期增长超 20%\n\n"
+        "据官方公告，Gate 公布最新一期储备金报告。截至 2026 年 12 月 22 日，整体覆盖率达 114%。\n\n"
+        "详情链接： https://www.gate.com/announcements/article/103490"
+    )
+    repository.ingest_update(
+        _message_update(2, 2, text=raw_text),
+        source_urls=["https://www.gate.com/announcements/article/103490"],
+        own_bot_id="999",
+    )
+    item = repository.claim_pending(1)[0]
+    ai = _FakeAI(
+        {
+            "classification": "newsflash",
+            "request_type": None,
+            "reason": "Gate 公布储备金报告属于可独立报道的快讯。",
+            "related_message_index": None,
+            "writing_style": "plain",
+            "title": "Gate 发布最新储备金报告：整体覆盖率达 114%，BTC 用户资产较上期增长超 20%",
+            "content": "据官方公告，Gate 公布最新一期储备金报告。截至 2026 年 12 月 22 日，整体覆盖率达 114%。\n\n详情链接：",
+        }
+    )
+    push = _FakePush()
+    feed = _FakeFeed()
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=ai,
+        model="odaily-gpt-writer",
+        push_client=push,  # type: ignore[arg-type]
+        feed_writer=feed,  # type: ignore[arg-type]
+    )
+
+    processor.process(item)
+
+    row = repository.list_dashboard({})["items"][0]
+    assert row["status"] == "backgrounded"
+    assert row["source_url"] == "https://www.gate.com/announcements/article/103490"
+    material_block = ai.prompts[0].split("<material>", 1)[1].split("</material>", 1)[0]
+    assert "详情链接" not in material_block
+    assert "详情链接" not in row["writer4_content"]
+    assert "详情链接" not in row["writer2_content"]
+    assert "详情链接" not in push.calls[0]["content"]
+    assert push.calls[0]["source_url"] == "https://www.gate.com/announcements/article/103490"
