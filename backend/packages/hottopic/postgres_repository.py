@@ -920,7 +920,7 @@ class HotTopicPostgresRepository:
                     "UPDATE topics SET visibility='visible',retention_tier='permanent',brief_status='ready',brief_error=NULL,brief_error_at=NULL,"
                     "brief_retry_count=0,brief_retry_after=NULL WHERE topic_id=%s", (topic_id,),
                 )
-                if locked["visibility"] != "visible" and int(locked["participant_count_24h"] or 0) >= 10:
+                if locked["visibility"] != "visible" and int(locked["participant_count_24h"] or 0) >= 8:
                     HotTopicAggregationUnitOfWork(connection).enqueue_hot_topic_threshold_alert(
                         topic_id=topic_id,participant_count=int(locked["participant_count_24h"]),at=generated_at,
                     )

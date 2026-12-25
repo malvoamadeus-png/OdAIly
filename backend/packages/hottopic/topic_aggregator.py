@@ -3799,8 +3799,8 @@ class TopicAggregator:
                         velocity = counts[0] / 1.0
                         hotness = round(counts[0] + counts[1]*0.5 + counts[2]*0.25 + velocity*0.1, 4)
                         became_hotspot = counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies
-                        if status == "active" and visibility == "visible" and counts[2] >= 10 and (
-                            old_status != "active" or old_visibility != "visible" or int(row["participant_count_24h"] or 0) < 10
+                        if status == "active" and visibility == "visible" and counts[2] >= 8 and (
+                            old_status != "active" or old_visibility != "visible" or int(row["participant_count_24h"] or 0) < 8
                         ):
                             unit.enqueue_hot_topic_threshold_alert(topic_id=topic_id,participant_count=counts[2],at=current)
                         archived_at = at if status == "archived" and old_status != "archived" else row["archived_at"]
@@ -3855,8 +3855,8 @@ class TopicAggregator:
             velocity = counts[0] / 1.0
             hotness = round(counts[0] * 1.0 + counts[1] * 0.5 + counts[2] * 0.25 + velocity * 0.1, 4)
             became_hotspot = counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies
-            if status == "active" and visibility == "visible" and counts[2] >= 10 and (
-                old_status != "active" or old_visibility != "visible" or int(row["participant_count_24h"] or 0) < 10
+            if status == "active" and visibility == "visible" and counts[2] >= 8 and (
+                old_status != "active" or old_visibility != "visible" or int(row["participant_count_24h"] or 0) < 8
             ):
                 self._enqueue_hot_topic_threshold_alert(topic_id,counts[2],at)
             archived_at = at if status == "archived" and old_status != "archived" else row["archived_at"]
@@ -4382,7 +4382,7 @@ class TopicAggregator:
         topic = self.connection.execute(
             "SELECT participant_count_24h FROM topics WHERE topic_id=?", (topic_id,),
         ).fetchone()
-        if prior_visibility and prior_visibility["visibility"] != "visible" and topic and int(topic["participant_count_24h"] or 0) >= 10:
+        if prior_visibility and prior_visibility["visibility"] != "visible" and topic and int(topic["participant_count_24h"] or 0) >= 8:
             self._enqueue_hot_topic_threshold_alert(topic_id,int(topic["participant_count_24h"]),at)
         return {"brief_status": "ready", "visibility": "visible", "title": title, "brief": text}
 

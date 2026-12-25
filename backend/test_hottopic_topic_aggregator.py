@@ -32,11 +32,11 @@ def test_hot_topic_threshold_alert_is_once_per_merged_identity_and_claimable(tmp
 
         assert aggregator.wechat_threshold_poll({"session_id": session_id, "ready": False}) == {"items": []}
         alert_at = datetime.now(UTC).isoformat()
-        assert aggregator._enqueue_hot_topic_threshold_alert("topic:source",10,alert_at)
+        assert aggregator._enqueue_hot_topic_threshold_alert("topic:source",8,alert_at)
         assert not aggregator._enqueue_hot_topic_threshold_alert("topic:target",15,alert_at)
         result = aggregator.wechat_threshold_poll({"session_id": session_id, "ready": True})
         assert len(result["items"]) == 1
-        assert result["items"][0]["message"] == "X突然热点：“Merged source title”（讨论人数10）"
+        assert result["items"][0]["message"] == "X突然热点：“Merged source title”（讨论人数8）"
         assert aggregator.wechat_threshold_ack({
             "id": result["items"][0]["id"], "session_id": session_id, "ok": True,
         }) == {"acknowledged": True}
@@ -49,7 +49,7 @@ def test_hot_topic_threshold_alert_fires_on_first_visible_24h_crossing_only(tmp_
     aggregator = TopicAggregator(tmp_path / "threshold-crossing.sqlite")
     now = datetime.now(UTC)
     topic_id = "topic:threshold"
-    accounts = {f"account:{index}" for index in range(10)}
+    accounts = {f"account:{index}" for index in range(8)}
     monkeypatch.setattr(
         aggregator,"_assess_topic",
         lambda _topic_id, _current: TopicAssessment(frozenset(accounts),1.0,"test",True),
@@ -61,9 +61,9 @@ def test_hot_topic_threshold_alert_fires_on_first_visible_24h_crossing_only(tmp_
                 "seed_expires_at,last_participation_at,matching_status,visibility,participant_count_24h) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (topic_id,"Threshold title","Threshold title","[]","event",now.isoformat(),now.isoformat(),
-                 (now+timedelta(days=1)).isoformat(),now.isoformat(),"active","visible",9),
+                 (now+timedelta(days=1)).isoformat(),now.isoformat(),"active","visible",7),
             )
-            for account in sorted(accounts)[:9]:
+            for account in sorted(accounts)[:7]:
                 aggregator.connection.execute(
                     "INSERT INTO topic_participations(topic_id,activity_account,last_participation_at,last_content_item_id) VALUES(?,?,?,?)",
                     (topic_id,account,now.isoformat(),"item:"+account),
@@ -71,7 +71,7 @@ def test_hot_topic_threshold_alert_fires_on_first_visible_24h_crossing_only(tmp_
         aggregator._refresh_all_topics(now.isoformat(),topic_ids={topic_id})
         assert aggregator.connection.execute("SELECT COUNT(*) FROM hottopic_threshold_alerts").fetchone()[0] == 0
         with aggregator.connection:
-            account = sorted(accounts)[9]
+            account = sorted(accounts)[7]
             aggregator.connection.execute(
                 "INSERT INTO topic_participations(topic_id,activity_account,last_participation_at,last_content_item_id) VALUES(?,?,?,?)",
                 (topic_id,account,now.isoformat(),"item:"+account),
