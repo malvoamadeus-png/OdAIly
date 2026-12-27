@@ -645,7 +645,7 @@ def _publisher_article_url(source: str, source_item_id: str, source_url: str) ->
     if host and any(host == domain or host.endswith(f".{domain}") for domain in publisher_domains):
         return source_url
     if source.casefold() == "panews" and source_item_id:
-        return f"https://www.panewslab.com/zh/articledetails/{source_item_id}.html"
+        return f"https://www.panewslab.com/zh/articles/{source_item_id}"
     if source.casefold() == "jinse" and source_item_id.isdigit():
         return f"https://www.jinse.cn/lives/{source_item_id}.html"
     if source.casefold() == "blockbeats" and source_item_id.isdigit():

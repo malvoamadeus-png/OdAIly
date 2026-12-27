@@ -2,10 +2,20 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from packages.common.urls import is_external_url
 from packages.writer3.backfill import extract_list, fetch_odaily_page, has_more, parse_odaily_item
 
 from .models import ODAILY_REFERENCE_SOURCE
 from .searcher import SearchDocument
+
+
+def _external_odaily_source_url(raw_payload: dict | None, fallback: str | None) -> str | None:
+    if isinstance(raw_payload, dict):
+        for key in ("sourceUrl", "source_url"):
+            value = str(raw_payload.get(key) or "").strip()
+            if is_external_url(value, blocked_host_markers=("odaily.news",)):
+                return value
+    return fallback
 
 
 def fetch_odaily_reference_documents_from_api(
@@ -37,7 +47,7 @@ def fetch_odaily_reference_documents_from_api(
                     title=item.title,
                     content=item.content,
                     source=ODAILY_REFERENCE_SOURCE,
-                    source_url=item.source_url,
+                    source_url=_external_odaily_source_url(item.raw_payload, item.source_url),
                     published_at=item.published_at,
                     status="published",
                     metadata={**item.metadata, "reference_source": "odaily_api"},

@@ -59,10 +59,28 @@ class SQLiteCompetitorMonitorRepository:
                     conn.execute("INSERT INTO odaily_reference_items(source_item_id,source_url,title,content,published_at,raw_payload,metadata) VALUES (?,?,?,?,?,?,?) ON CONFLICT(source_item_id) DO UPDATE SET source_url=excluded.source_url,title=excluded.title,content=excluded.content,published_at=excluded.published_at,raw_payload=excluded.raw_payload,metadata=excluded.metadata,updated_at=CURRENT_TIMESTAMP",(item.source_item_id,item.source_url,item.title,item.content,published_text,_json(item.raw_payload),_json(item.metadata)))
                     if previous is None:refs+=1
                     continue
-                conn.execute("INSERT INTO tasks(source,source_item_id,source_url,title,content,published_at,raw_payload,metadata,status) VALUES (?,?,?,?,?,?,?,?, 'pending') ON CONFLICT(source,source_item_id) DO UPDATE SET source_url=CASE WHEN excluded.source='jinse' THEN excluded.source_url ELSE COALESCE(excluded.source_url,tasks.source_url) END,raw_payload=excluded.raw_payload,updated_at=tasks.updated_at",(item.source,item.source_item_id,item.source_url,item.title,item.content,published_text,_json(item.raw_payload),_json({**item.metadata,"source_kind":"competitor"})))
+                if item.source in {"x", "non_mainstream_media", "ai_source"}:
+                    cursor=conn.execute("INSERT OR IGNORE INTO tasks(source,source_item_id,source_url,title,content,published_at,raw_payload,metadata,status) VALUES (?,?,?,?,?,?,?,?, 'pending')",(item.source,item.source_item_id,item.source_url,item.title,item.content,published_text,_json(item.raw_payload),_json({"source_kind":item.source,**item.metadata})))
+                    if cursor.rowcount:
+                        row=conn.execute("SELECT id FROM tasks WHERE source=? AND source_item_id=?",(item.source,item.source_item_id)).fetchone()
+                        if row is not None:tasks.append((item,int(row["id"])))
+                    continue
+                conn.execute("INSERT INTO tasks(source,source_item_id,source_url,title,content,published_at,raw_payload,metadata,status) VALUES (?,?,?,?,?,?,?,?, 'pending') ON CONFLICT(source,source_item_id) DO UPDATE SET source_url=CASE WHEN excluded.source IN ('jinse','panews') THEN excluded.source_url ELSE COALESCE(excluded.source_url,tasks.source_url) END,raw_payload=excluded.raw_payload,updated_at=tasks.updated_at",(item.source,item.source_item_id,item.source_url,item.title,item.content,published_text,_json(item.raw_payload),_json({**item.metadata,"source_kind":"competitor"})))
                 row=conn.execute("SELECT id FROM tasks WHERE source=? AND source_item_id=?",(item.source,item.source_item_id)).fetchone();tasks.append((item,int(row["id"])))
             conn.commit()
         return tasks,refs
+    def list_existing_task_keys(self,keys:list[tuple[str,str]])->set[tuple[str,str]]:
+        unique_keys=[(str(s),str(i)) for s,i in dict.fromkeys(keys) if s and i]
+        if not unique_keys:return set()
+        found:set[tuple[str,str]]=set()
+        with connect_sqlite(self.path) as conn:
+            for start in range(0,len(unique_keys),200):
+                chunk=unique_keys[start:start+200]
+                clauses=" OR ".join("(source=? AND source_item_id=?)" for _ in chunk)
+                params=[v for pair in chunk for v in pair]
+                for row in conn.execute(f"SELECT source,source_item_id FROM tasks WHERE {clauses}",params).fetchall():
+                    found.add((str(row["source"]),str(row["source_item_id"])))
+        return found
     @staticmethod
     def _item(r)->NewsflashItemRecord:
         return NewsflashItemRecord(id=int(r["id"]),source=r["source"],source_item_id=r["source_item_id"],source_url=r["source_url"],title=r["title"],content=r["content"],published_at=_dt(r["published_at"]),first_seen_at=_dt(r["first_seen_at"]),metadata=json.loads(r["metadata"] or "{}"))

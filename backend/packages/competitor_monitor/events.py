@@ -4,10 +4,14 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from packages.common.config import CompetitorMonitorSettings
 from packages.common.paths import get_paths
+from packages.common.urls import (
+    canonicalize_event_identity_url,
+    canonicalize_source_url,
+    same_source_url,
+)
 from packages.x_processing.ai_client import OpenAIResponsesClient, TextGenerationClient
 from packages.x_processing.searcher import (
     DashScopeEmbeddingClient,
@@ -477,56 +481,6 @@ def build_event_review_prompt(*, left: NewsflashItemRecord, right: NewsflashItem
 
 def newsflash_cache_key(record: NewsflashItemRecord) -> str:
     return f"newsflash:{record.source}:{record.source_item_id}"
-
-
-def canonicalize_source_url(value: str | None) -> str | None:
-    if not value:
-        return None
-    parsed = urlsplit(str(value).strip())
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        return None
-    host = parsed.hostname.lower() if parsed.hostname else ""
-    if not host:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    netloc = host
-    if ":" in host:
-        netloc = f"[{host}]"
-    if port and not ((parsed.scheme.lower() == "http" and port == 80) or (parsed.scheme.lower() == "https" and port == 443)):
-        netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    query = [
-        (key, item)
-        for key, item in parse_qsl(parsed.query, keep_blank_values=True)
-        if not key.lower().startswith("utm_") and key.lower() not in {"fbclid", "gclid", "mc_cid", "mc_eid"}
-    ]
-    return urlunsplit(
-        (
-            parsed.scheme.lower(),
-            netloc,
-            parsed.path.rstrip("/") or "/",
-            urlencode(sorted(query)),
-            "",
-        )
-    )
-
-
-def canonicalize_event_identity_url(value: str | None) -> str | None:
-    """Exclude mutable Hyperbot account pages from exact event identity."""
-    if not value:
-        return None
-    host = (urlsplit(str(value).strip()).hostname or "").casefold()
-    if host == "hyperbot.network" or host.endswith(".hyperbot.network"):
-        return None
-    return canonicalize_source_url(value)
-
-
-def same_source_url(left: str | None, right: str | None) -> bool:
-    left_url = canonicalize_event_identity_url(left)
-    right_url = canonicalize_event_identity_url(right)
-    return bool(left_url and right_url and left_url == right_url)
 
 
 def generate_event_id() -> str:

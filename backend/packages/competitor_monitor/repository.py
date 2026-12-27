@@ -38,6 +38,7 @@ class CompetitorMonitorRepository(Protocol):
         until: datetime | None = None,
         source: str | None = None,
     ) -> dict[str, int]: ...
+    def list_existing_task_keys(self, keys: list[tuple[str, str]]) -> set[tuple[str, str]]: ...
     def record_worker_heartbeat(
         self,
         *,
@@ -138,35 +139,75 @@ class PostgresCompetitorMonitorRepository:
                     if previous is None:
                         reference_count += 1
                     continue
-                row = conn.execute(
-                    """
-                    INSERT INTO tasks (
-                        source, source_item_id, source_url, title, content, published_at, raw_payload, metadata, status
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending')
-                    ON CONFLICT (source, source_item_id) DO UPDATE SET
-                        source_url = CASE
-                            WHEN EXCLUDED.source = 'jinse' THEN EXCLUDED.source_url
-                            ELSE COALESCE(EXCLUDED.source_url, tasks.source_url)
-                        END,
-                        raw_payload = EXCLUDED.raw_payload,
-                        updated_at = tasks.updated_at
-                    RETURNING id
-                    """,
-                    (
-                        item.source,
-                        item.source_item_id,
-                        item.source_url,
-                        item.title,
-                        item.content,
-                        published_at,
-                        self._Jsonb(item.raw_payload),
-                        self._Jsonb({**item.metadata, "source_kind": "competitor"}),
-                    ),
-                ).fetchone()
+                if item.source in {"x", "non_mainstream_media", "ai_source"}:
+                    row = conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            source, source_item_id, source_url, title, content, published_at, raw_payload, metadata, status
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+                        ON CONFLICT (source, source_item_id) DO NOTHING
+                        RETURNING id
+                        """,
+                        (
+                            item.source,
+                            item.source_item_id,
+                            item.source_url,
+                            item.title,
+                            item.content,
+                            published_at,
+                            self._Jsonb(item.raw_payload),
+                            self._Jsonb({"source_kind": item.source, **item.metadata}),
+                        ),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            source, source_item_id, source_url, title, content, published_at, raw_payload, metadata, status
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+                        ON CONFLICT (source, source_item_id) DO UPDATE SET
+                            source_url = CASE
+                                WHEN EXCLUDED.source IN ('jinse', 'panews') THEN EXCLUDED.source_url
+                                ELSE COALESCE(EXCLUDED.source_url, tasks.source_url)
+                            END,
+                            raw_payload = EXCLUDED.raw_payload,
+                            updated_at = tasks.updated_at
+                        RETURNING id
+                        """,
+                        (
+                            item.source,
+                            item.source_item_id,
+                            item.source_url,
+                            item.title,
+                            item.content,
+                            published_at,
+                            self._Jsonb(item.raw_payload),
+                            self._Jsonb({**item.metadata, "source_kind": "competitor"}),
+                        ),
+                    ).fetchone()
                 if row:
                     task_records.append((item, int(row["id"])))
         return task_records, reference_count
+
+    def list_existing_task_keys(self, keys: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        unique_keys = [(str(source), str(item_id)) for source, item_id in dict.fromkeys(keys) if source and item_id]
+        if not unique_keys:
+            return set()
+        sources = [source for source, _item_id in unique_keys]
+        item_ids = [item_id for _source, item_id in unique_keys]
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.source, t.source_item_id
+                FROM tasks t
+                JOIN unnest(%s::text[], %s::text[]) AS q(source, source_item_id)
+                  ON t.source = q.source AND t.source_item_id = q.source_item_id
+                """,
+                (sources, item_ids),
+            ).fetchall()
+        return {(str(row["source"]), str(row["source_item_id"])) for row in rows}
 
     def _legacy_save_items(self, items: list[NewsflashItem]) -> tuple[int, int]:
         task_count = 0

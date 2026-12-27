@@ -16,6 +16,7 @@ from typing import Any, Protocol, Sequence
 import requests
 
 from packages.common.time_utils import utc_iso
+from packages.common.urls import canonicalize_event_identity_url, canonicalize_source_url
 
 from .models import ACTIVE_CANDIDATE_TTL
 
@@ -224,11 +225,35 @@ class SearchCacheMaintenanceResult:
 
 
 def normalize_compare_url(value: str | None) -> str:
-    if not value:
-        return ""
-    text = unicodedata.normalize("NFKC", value).strip().lower()
-    text = COMPARE_URL_SUFFIX_PATTERN.sub("", text)
-    return text.rstrip("/")
+    return canonicalize_source_url(value) or ""
+
+
+def exact_url_duplicate_decision(
+    *,
+    query: SearchDocument,
+    documents_by_type: dict[str, list[SearchDocument]],
+    priority_order: Sequence[str] = ("inflight_candidate", "recent_processed", "odaily_published"),
+) -> SearchDecision | None:
+    """Hard-block duplicate items that share an eligible canonical original source URL."""
+    query_url = canonicalize_event_identity_url(query.source_url)
+    if not query_url:
+        return None
+    for target_type in priority_order:
+        for document in documents_by_type.get(target_type, ()):
+            if query.task_id is not None and document.task_id is not None and document.task_id == query.task_id:
+                continue
+            if canonicalize_event_identity_url(document.source_url) != query_url:
+                continue
+            return SearchDecision(
+                is_duplicate=True,
+                duplicate_target_type=target_type,
+                duplicate_target_id=document.doc_id,
+                reason="same_source_url",
+                similarity=1.0,
+                candidate_id=document.candidate_id if target_type in {"inflight_candidate", "recent_processed"} else None,
+                decision="duplicate",
+            )
+    return None
 
 
 def normalize_title_key(value: str | None) -> str:

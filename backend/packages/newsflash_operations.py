@@ -734,8 +734,8 @@ class NewsflashOperationsRepository:
             return f"https://www.odaily.news/zh-CN/newsflash/{source_id}"
         if source_key == "blockbeats" and source_id.isdigit():
             return f"https://www.theblockbeats.info/flash/{source_id}"
-        if source_key == "panews" and source_id.isdigit():
-            return f"https://www.panewslab.com/zh/articledetails/{source_id}.html"
+        if source_key == "panews" and source_id:
+            return f"https://www.panewslab.com/zh/articles/{source_id}"
         if source_key == "jinse" and source_id.isdigit():
             return f"https://www.jinse.cn/lives/{source_id}.html"
         return None

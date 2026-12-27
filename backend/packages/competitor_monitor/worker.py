@@ -29,11 +29,13 @@ from .blockbeats_registration import register_blockbeats_key
 from .fetchers import BlockbeatsQuotaError, NewsflashItem
 from .fetchers import fetch_blockbeats, fetch_jinse, fetch_odaily, fetch_panews
 from .events import NewsflashEventAggregator
+from .original_source import CompetitorOriginalSourceResolver, classify_original_source_url
 from .repository import CompetitorMonitorRepository, parse_datetime, parse_newsflash_published_at
 
 
 NEWSFLASH_SOURCES = ("blockbeats", "panews", "jinse", "odaily")
 NON_ALERTING_HEARTBEAT_FAILED_SOURCES = {"blockbeats"}
+MAX_IN_MEMORY_CACHE_ENTRIES = 1000
 
 
 class EventAssignmentTimeout(RuntimeError):
@@ -63,11 +65,19 @@ class CompetitorMonitorWorker:
         settings: CompetitorMonitorSettings,
         pipeline_client: LocalPipelineClient | None = None,
         exclusion_matcher: SourceExclusionMatcher | None = None,
+        original_source_resolver: CompetitorOriginalSourceResolver | None = None,
     ) -> None:
         self.repository = repository
         self.settings = settings
         self.pipeline_client = pipeline_client
         self.exclusion_matcher = exclusion_matcher
+        self.original_source_resolver = original_source_resolver or CompetitorOriginalSourceResolver(
+            timeout_seconds=settings.request_timeout_seconds,
+            freshness_window_seconds=settings.processing_freshness_window_seconds,
+            exclusion_matcher=exclusion_matcher,
+        )
+        self._panews_detail_cache: dict[str, dict] = {}
+        self._origin_resolution_cache: dict[tuple[str, str], str] = {}
         self.worker_id = f"competitor_monitor-{os.getpid()}"
         self._event_aggregator: NewsflashEventAggregator | None = None
         self._search_cache = SearchCache(_search_cache_path_for_repository(self.repository))
@@ -92,7 +102,7 @@ class CompetitorMonitorWorker:
         try:
             fetchers = {
                 "blockbeats": self._fetch_blockbeats_items,
-                "panews": lambda: fetch_panews(timeout_seconds=self.settings.request_timeout_seconds),
+                "panews": self._fetch_panews_items,
                 "jinse": lambda: fetch_jinse(timeout_seconds=self.settings.request_timeout_seconds),
                 "odaily": lambda: fetch_odaily(timeout_seconds=self.settings.request_timeout_seconds),
             }
@@ -122,7 +132,9 @@ class CompetitorMonitorWorker:
                 print(f"[odaily] competitor event aggregation failed error={exc}")
             finally:
                 event_elapsed_seconds = time.monotonic() - event_started
-            task_items, expired_for_tasks, expired_for_tasks_by_source = self._filter_items_for_tasks(pipeline_items)
+            task_items, expired_for_tasks, expired_for_tasks_by_source, pending_resolution_updates = (
+                self._resolve_pipeline_items(pipeline_items)
+            )
             if self.pipeline_client is None:
                 task_count, reference_count = self.repository.save_items(task_items)
             else:
@@ -135,6 +147,13 @@ class CompetitorMonitorWorker:
                         source_item_id=item.source_item_id,
                     )
                 task_count = len(task_records)
+            if pending_resolution_updates:
+                resolution_cache = getattr(self, "_origin_resolution_cache", None)
+                if resolution_cache is None:
+                    resolution_cache = {}
+                    self._origin_resolution_cache = resolution_cache
+                resolution_cache.update(pending_resolution_updates)
+                self._trim_cache(resolution_cache)
             self._mirror_odaily_references(task_items)
             result = CompetitorRunResult(
                 fetched=len(items),
@@ -311,6 +330,155 @@ class CompetitorMonitorWorker:
             return True
         return elapsed >= self.settings.blockbeats_auto_register_cooldown_seconds
 
+    def _fetch_panews_items(self) -> list[NewsflashItem]:
+        cache = getattr(self, "_panews_detail_cache", None)
+        if cache is None:
+            cache = {}
+            self._panews_detail_cache = cache
+        items = fetch_panews(
+            timeout_seconds=self.settings.request_timeout_seconds,
+            detail_cache=cache,
+        )
+        self._trim_cache(cache)
+        return items
+
+    @staticmethod
+    def _trim_cache(cache: dict, max_entries: int = MAX_IN_MEMORY_CACHE_ENTRIES) -> None:
+        while len(cache) > max_entries:
+            oldest_key = next(iter(cache))
+            cache.pop(oldest_key, None)
+
+    def _resolve_pipeline_items(
+        self,
+        items: list[NewsflashItem],
+    ) -> tuple[list[NewsflashItem], int, dict[str, int], dict[tuple[str, str], str]]:
+        resolver = getattr(self, "original_source_resolver", None)
+        if resolver is None:
+            kept, expired_count, expired_by_source = self._filter_items_for_tasks(items)
+            return kept, expired_count, expired_by_source, {}
+
+        resolution_cache = getattr(self, "_origin_resolution_cache", None)
+        if resolution_cache is None:
+            resolution_cache = {}
+            self._origin_resolution_cache = resolution_cache
+
+        existing_lookup = getattr(self.repository, "list_existing_task_keys", None)
+        lookup_keys: list[tuple[str, str]] = []
+        for item in items:
+            if item.source == "odaily":
+                continue
+            lookup_keys.append((item.source, item.source_item_id))
+            target = classify_original_source_url(item.source_url)
+            if target is not None and target.expected_task_key is not None:
+                lookup_keys.append(target.expected_task_key)
+        existing_task_keys: set[tuple[str, str]] = (
+            existing_lookup(lookup_keys) if callable(existing_lookup) and lookup_keys else set()
+        )
+
+        kept: list[NewsflashItem] = []
+        pending_updates: dict[tuple[str, str], str] = {}
+        expired_by_source = {source: 0 for source in NEWSFLASH_SOURCES}
+        expired_count = 0
+        reference_time = None
+        seen_target_keys: set[tuple[str, str]] = set()
+        expired_target_keys: set[tuple[str, str]] = set()
+
+        for item in items:
+            if item.source == "odaily":
+                kept.append(item)
+                continue
+
+            item_key = (item.source, item.source_item_id)
+            if item_key in resolution_cache:
+                continue
+
+            competitor_published_at = parse_newsflash_published_at(item.source, item.published_at)
+            competitor_check = evaluate_source_freshness(
+                competitor_published_at,
+                reference_time=reference_time,
+                window_seconds=self.settings.processing_freshness_window_seconds,
+            )
+            reference_time = competitor_check.reference_time
+
+            target = classify_original_source_url(item.source_url)
+            if target is None:
+                if competitor_check.is_fresh:
+                    kept.append(item)
+                    if item_key in existing_task_keys:
+                        pending_updates[item_key] = "fallback_existing"
+                    continue
+                expired_count += 1
+                expired_by_source[item.source] = expired_by_source.get(item.source, 0) + 1
+                self._log_freshness_skip(item, competitor_check)
+                continue
+
+            # If this competitor fallback row already exists, do not re-fetch its original link.
+            if item_key in existing_task_keys:
+                pending_updates[item_key] = "fallback_existing"
+                continue
+
+            target_key = target.expected_task_key
+            if target_key is not None and target_key in existing_task_keys:
+                pending_updates[item_key] = "already_exists"
+                continue
+            if target_key is not None and target_key in seen_target_keys:
+                pending_updates[item_key] = "deduped_in_round"
+                continue
+            if target_key is not None and target_key in expired_target_keys:
+                expired_count += 1
+                expired_by_source[item.source] = expired_by_source.get(item.source, 0) + 1
+                pending_updates[item_key] = "expired"
+                continue
+
+            # Skip calling FXTwitter / external sites for obviously stale competitor flashes.
+            if not competitor_check.is_fresh:
+                expired_count += 1
+                expired_by_source[item.source] = expired_by_source.get(item.source, 0) + 1
+                self._log_freshness_skip(item, competitor_check)
+                continue
+
+            resolution = resolver.resolve(item, reference_time=reference_time)
+            if resolution.status == "upgraded" and resolution.item is not None:
+                upgraded = resolution.item
+                upgraded_key = (upgraded.source, upgraded.source_item_id)
+                if upgraded_key in existing_task_keys or upgraded_key in seen_target_keys:
+                    pending_updates[item_key] = "already_exists"
+                    continue
+                seen_target_keys.add(upgraded_key)
+                if target_key is not None:
+                    seen_target_keys.add(target_key)
+                pending_updates[item_key] = "upgraded"
+                kept.append(upgraded)
+                continue
+            if resolution.status == "expired":
+                expired_count += 1
+                expired_by_source[item.source] = expired_by_source.get(item.source, 0) + 1
+                if target_key is not None:
+                    expired_target_keys.add(target_key)
+                resolution_cache[item_key] = "expired"
+                continue
+            if resolution.status == "excluded":
+                resolution_cache[item_key] = "excluded"
+                continue
+
+            # Fallback to competitor rewrite path (preserving external source_url).
+            pending_updates[item_key] = "fallback"
+            kept.append(item)
+
+        self._trim_cache(resolution_cache)
+        return kept, expired_count, expired_by_source, pending_updates
+
+    @staticmethod
+    def _log_freshness_skip(item: NewsflashItem, check) -> None:
+        delay = int(check.delay_seconds) if check.delay_seconds is not None else "-"
+        published = check.published_at.isoformat() if check.published_at else "-"
+        print(
+            "[odaily] competitor monitor freshness skipped task "
+            f"source={item.source} source_item_id={item.source_item_id} "
+            f"published_at={published} delay_seconds={delay} "
+            f"window_seconds={check.window_seconds} action=skip_tasks_keep_newsflash"
+        )
+
     def _filter_items_for_tasks(self, items: list[NewsflashItem]) -> tuple[list[NewsflashItem], int, dict[str, int]]:
         kept: list[NewsflashItem] = []
         expired_by_source = {source: 0 for source in NEWSFLASH_SOURCES}
@@ -332,14 +500,7 @@ class CompetitorMonitorWorker:
                 continue
             expired_count += 1
             expired_by_source[item.source] = expired_by_source.get(item.source, 0) + 1
-            delay = int(check.delay_seconds) if check.delay_seconds is not None else "-"
-            published = check.published_at.isoformat() if check.published_at else "-"
-            print(
-                "[odaily] competitor monitor freshness skipped task "
-                f"source={item.source} source_item_id={item.source_item_id} "
-                f"published_at={published} delay_seconds={delay} "
-                f"window_seconds={check.window_seconds} action=skip_tasks_keep_newsflash"
-            )
+            self._log_freshness_skip(item, check)
         return kept, expired_count, expired_by_source
 
     def _record_heartbeat(self, result: CompetitorRunResult) -> None:

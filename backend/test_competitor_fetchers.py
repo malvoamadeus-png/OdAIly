@@ -3,6 +3,7 @@ from packages.competitor_monitor.fetchers import (
     clean_text,
     fetch_blockbeats,
     fetch_odaily,
+    fetch_panews,
     strip_ui_junk_lines,
 )
 
@@ -93,3 +94,99 @@ def test_fetch_blockbeats_scrubs_brands_without_deleting_collectible_words(monke
     assert len(items) == 1
     assert items[0].title == "：实体收藏品平台上线"
     assert items[0].content == "该平台主打区块链收藏品与点赞互动功能。"
+
+
+def test_fetch_panews_enriches_external_original_link_and_full_content_with_cache(monkeypatch) -> None:
+    calls: list[str] = []
+
+    class _Response:
+        def __init__(self, payload, status_code: int = 200) -> None:
+            self._payload = payload
+            self.status_code = status_code
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                import requests
+
+                err = requests.HTTPError(f"HTTP {self.status_code}")
+                err.response = self
+                raise err
+
+        def json(self):
+            return self._payload
+
+    list_payload = [
+        {
+            "id": "01a2b628-9de4-7610-83d7-4823f4b79841",
+            "title": "PlatON：约90.08亿枚LAT遭未经授权增发",
+            "desc": "PANews 12月27日消息，截断摘要。",
+            "publishedAt": "2026-12-27T06:20:44.892Z",
+        },
+        {
+            "id": "01a2b628-internal",
+            "title": "站内链接不应透出",
+            "desc": "PANews 12月27日消息，站内。",
+            "publishedAt": "2026-12-27T06:19:00.000Z",
+        },
+        {
+            "id": "01a2b628-404",
+            "title": "详情返回404应降级并缓存",
+            "desc": "PANews 12月27日消息，列表摘要。",
+            "publishedAt": "2026-12-27T06:18:00.000Z",
+        },
+    ]
+
+    def fake_get(url, *args, **kwargs):
+        calls.append(url)
+        if url.endswith("/articles"):
+            return _Response(list_payload)
+        if url.endswith("/01a2b628-9de4-7610-83d7-4823f4b79841"):
+            return _Response(
+                {
+                    "id": "01a2b628-9de4-7610-83d7-4823f4b79841",
+                    "originalLink": "https://x.com/PlatON_Network/status/2137060131942875578",
+                    "content": "<p>PANews 12月27日消息，第一段完整内容。</p><p>第二段完整内容。</p>",
+                }
+            )
+        if url.endswith("/01a2b628-internal"):
+            return _Response(
+                {
+                    "id": "01a2b628-internal",
+                    "originalLink": "https://www.panewslab.com/zh/articles/01a2ad99",
+                    "content": "<p>PANews 12月27日消息，站内正文。</p>",
+                }
+            )
+        return _Response({}, status_code=404)
+
+    class _Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, url, *args, **kwargs):
+            return fake_get(url, *args, **kwargs)
+
+    monkeypatch.setattr("packages.competitor_monitor.fetchers.requests.get", fake_get)
+    monkeypatch.setattr("packages.competitor_monitor.fetchers.requests.Session", _Session)
+
+    detail_cache: dict[str, dict] = {}
+    items = fetch_panews(timeout_seconds=1.0, detail_cache=detail_cache)
+    assert len(items) == 3
+    assert items[0].source_url == "https://x.com/PlatON_Network/status/2137060131942875578"
+    assert items[0].content == "第一段完整内容。\n第二段完整内容。"
+    assert items[0].raw_payload["originalLink"] == "https://x.com/PlatON_Network/status/2137060131942875578"
+    assert items[0].metadata["panews_detail_fetched"] is True
+    assert items[1].source_url is None
+    assert items[1].content == "站内正文。"
+    assert items[2].source_url is None
+    assert items[2].content == "列表摘要。"
+    assert items[2].metadata["panews_detail_fetched"] is False
+    assert len(calls) == 4
+
+    # Second round hits detail_cache (including cached 404) -> only list endpoint requested.
+    calls.clear()
+    fetch_panews(timeout_seconds=1.0, detail_cache=detail_cache)
+    assert len(calls) == 1
+    assert calls[0].endswith("/articles")

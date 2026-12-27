@@ -1011,6 +1011,20 @@ class CompetitorEventSummaryTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
+    def test_source_media_url_supports_panews_uuid(self) -> None:
+        from packages.newsflash_operations import NewsflashOperationsRepository
+
+        uuid_id = "01a2b628-9de4-7610-83d7-4823f4b79841"
+        self.assertEqual(
+            NewsflashOperationsRepository._source_media_url(
+                "panews",
+                uuid_id,
+                source_url="https://x.com/PlatON_Network/status/2137060131942875578",
+                raw_payload={},
+            ),
+            f"https://www.panewslab.com/zh/articles/{uuid_id}",
+        )
+
     def test_missing_publish_time_does_not_win_and_exact_second_ties(self) -> None:
         items = [
             NewsflashItem(source="odaily", source_item_id="o1", title="Odaily", content="a", published_at="2026-07-20T10:00:00.100000+08:00", source_url=None, raw_payload={}, metadata={}),

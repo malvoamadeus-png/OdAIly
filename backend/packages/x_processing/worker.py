@@ -99,6 +99,7 @@ from .searcher import (
     SearchMatch,
     build_ai_batch_review_prompt,
     cosine_similarity,
+    exact_url_duplicate_decision,
     parse_ai_review_output,
     top_matches,
 )
@@ -1036,7 +1037,15 @@ class XProcessingWorker:
         active_candidate_documents = self._load_active_candidate_documents(exclude_task_id=task.id)
         recent_processed_documents = self._load_recent_processed_documents(exclude_task_id=task.id)
         candidate_documents = active_candidate_documents + recent_processed_documents
-        decision = None
+        documents_by_type = {
+            "inflight_candidate": active_candidate_documents,
+            "recent_processed": recent_processed_documents,
+            "odaily_published": odaily_documents,
+        }
+        decision = exact_url_duplicate_decision(
+            query=query,
+            documents_by_type=documents_by_type,
+        )
         query_vector: list[float] | None = None
         odaily_matches: list[SearchMatch] = []
         candidate_matches: list[SearchMatch] = []
@@ -1082,13 +1091,10 @@ class XProcessingWorker:
         if decision and decision.is_duplicate:
             result = {
                 **decision.to_result(),
+                **({"match_method": "source_url_exact", "exact_url_matched": True} if decision.reason == "same_source_url" else {}),
                 "duplicate_target": self._duplicate_target_snapshot(
                     decision=decision,
-                    documents_by_type={
-                        "odaily_published": odaily_documents,
-                        "inflight_candidate": active_candidate_documents,
-                        "recent_processed": recent_processed_documents,
-                    },
+                    documents_by_type=documents_by_type,
                 ),
                 **self._search_diagnostics(
                     started_at=started_at,
@@ -2223,7 +2229,12 @@ def is_jin10_task(task: TaskRecord) -> bool:
 
 
 def should_omit_publish_source_url(task: TaskRecord) -> bool:
-    return is_jin10_task(task) or task.source == "panews" or is_blockbeats_site_url(task.source_url)
+    return (
+        is_jin10_task(task)
+        or is_blockbeats_site_url(task.source_url)
+        or is_panews_site_url(task.source_url)
+        or is_jinse_site_url(task.source_url)
+    )
 
 
 def is_blockbeats_site_url(source_url: str | None) -> bool:
@@ -2232,6 +2243,22 @@ def is_blockbeats_site_url(source_url: str | None) -> bool:
     parsed = urlparse(source_url.strip())
     host = (parsed.netloc or "").lower()
     return "theblockbeats.info" in host or "blockbeats.info" in host
+
+
+def is_panews_site_url(source_url: str | None) -> bool:
+    if not source_url:
+        return False
+    parsed = urlparse(source_url.strip())
+    host = (parsed.netloc or "").lower()
+    return "panewslab.com" in host
+
+
+def is_jinse_site_url(source_url: str | None) -> bool:
+    if not source_url:
+        return False
+    parsed = urlparse(source_url.strip())
+    host = (parsed.netloc or "").lower()
+    return "jinse.cn" in host or "jinse.com" in host
 
 
 def publisher_manual_review_reason(reason_code: str, *, task: TaskRecord) -> str:

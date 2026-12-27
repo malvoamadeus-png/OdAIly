@@ -9,6 +9,7 @@ from typing import Any
 
 import requests
 from packages.common.text import normalize_inline_text, normalize_multiline_text
+from packages.common.urls import is_external_url
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
@@ -37,6 +38,8 @@ UI_JUNK_TOKENS = frozenset(
     }
 )
 BLOCKBEATS_HOST_MARKERS = ("theblockbeats.info", "blockbeats.info")
+PANEWS_HOST_MARKERS = ("panewslab.com",)
+PANEWS_ORIGINAL_LINK_KEYS = ("originalLink", "original_link", "sourceUrl", "source_url")
 BLOCKBEATS_ORIGINAL_LINK_KEYS = (
     "source_url",
     "sourceUrl",
@@ -209,13 +212,32 @@ def extract_blockbeats_original_link(news: dict[str, Any]) -> str | None:
 
 
 def is_external_original_link(value: str | None, *, blocked_host_markers: tuple[str, ...]) -> bool:
-    if not value:
-        return False
-    parsed = urlparse(value.strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return False
-    host = parsed.netloc.lower()
-    return not any(marker in host for marker in blocked_host_markers)
+    return is_external_url(value, blocked_host_markers=blocked_host_markers)
+
+
+def extract_panews_original_link(news: dict[str, Any]) -> str | None:
+    for key in PANEWS_ORIGINAL_LINK_KEYS:
+        value = str(news.get(key) or "").strip()
+        if is_external_original_link(value, blocked_host_markers=PANEWS_HOST_MARKERS):
+            return value
+    return None
+
+
+def fetch_panews_article_detail(
+    article_id: str,
+    *,
+    session: requests.Session | None = None,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    getter = session.get if session is not None else requests.get
+    response = getter(
+        f"https://universal-api.panewslab.com/articles/{article_id}",
+        headers=HEADERS,
+        timeout=timeout_seconds,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    return payload if isinstance(payload, dict) else {}
 
 
 def _parse_response_payload(response: requests.Response) -> Any:
@@ -262,29 +284,83 @@ def _blockbeats_error_message(payload: Any, *, fallback: str) -> str:
     return text or fallback
 
 
-def fetch_panews(*, timeout_seconds: float) -> list[NewsflashItem]:
-    response = requests.get(
-        "https://universal-api.panewslab.com/articles",
-        params={"type": "NEWS", "isShowInList": "true", "take": 50, "skip": 0},
-        headers=HEADERS,
-        timeout=timeout_seconds,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    news_list = payload if isinstance(payload, list) else payload.get("data", [])
-    items: list[NewsflashItem] = []
-    for news in news_list:
-        if not isinstance(news, dict):
-            continue
-        raw_title = str(news.get("title") or "").strip()
-        if not raw_title:
-            continue
-        source_id = str(news.get("articleId") or news.get("id") or stable_id("panews", raw_title))
-        raw_content = str(news.get("content") or news.get("desc") or news.get("summary") or raw_title)
-        content = normalize_item_content(raw_title, raw_content)
-        source_url = f"https://www.panewslab.com/zh/articledetails/{source_id}.html"
-        items.append(NewsflashItem("panews", source_id, scrub_competitor_brands(raw_title), content, source_url, str(news.get("publishedAt") or ""), news, exclusion_title=raw_title, exclusion_content=raw_content))
-    return items
+def fetch_panews(
+    *,
+    timeout_seconds: float,
+    detail_cache: dict[str, dict[str, Any]] | None = None,
+    fetch_details: bool = True,
+) -> list[NewsflashItem]:
+    with requests.Session() as session:
+        response = requests.get(
+            "https://universal-api.panewslab.com/articles",
+            params={"type": "NEWS", "isShowInList": "true", "take": 50, "skip": 0},
+            headers=HEADERS,
+            timeout=timeout_seconds,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        news_list = payload if isinstance(payload, list) else payload.get("data", [])
+        items: list[NewsflashItem] = []
+        for news in news_list:
+            if not isinstance(news, dict):
+                continue
+            raw_title = str(news.get("title") or "").strip()
+            if not raw_title:
+                continue
+            source_id = str(news.get("articleId") or news.get("id") or stable_id("panews", raw_title))
+            detail: dict[str, Any] | None = detail_cache.get(source_id) if detail_cache is not None else None
+            detail_error: str | None = None
+            detail_fetched = detail is not None
+            if detail is None and fetch_details and (news.get("articleId") or news.get("id")):
+                try:
+                    detail = fetch_panews_article_detail(
+                        source_id,
+                        session=session,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    detail_fetched = True
+                    if detail_cache is not None:
+                        detail_cache[source_id] = detail
+                except requests.HTTPError as exc:
+                    status_code = exc.response.status_code if exc.response is not None else None
+                    detail_error = str(exc)
+                    if detail_cache is not None and status_code in {404, 410}:
+                        detail_cache[source_id] = {}
+                    print(f"[odaily] panews detail fetch failed id={source_id} error={exc}")
+                except Exception as exc:
+                    detail_error = str(exc)
+                    print(f"[odaily] panews detail fetch failed id={source_id} error={exc}")
+            merged_payload = dict(news)
+            if isinstance(detail, dict) and detail:
+                for key in ("originalLink", "content", "desc", "tags", "series", "aiSummaries"):
+                    if key in detail and detail[key] is not None:
+                        merged_payload[key] = detail[key]
+            raw_content = str(
+                merged_payload.get("content")
+                or merged_payload.get("desc")
+                or merged_payload.get("summary")
+                or raw_title
+            )
+            content = normalize_item_content(raw_title, raw_content, preserve_paragraph_breaks=True)
+            source_url = extract_panews_original_link(merged_payload)
+            metadata: dict[str, Any] = {"panews_detail_fetched": detail_fetched}
+            if detail_error:
+                metadata["panews_detail_error"] = detail_error[:300]
+            items.append(
+                NewsflashItem(
+                    "panews",
+                    source_id,
+                    scrub_competitor_brands(raw_title),
+                    content,
+                    source_url,
+                    str(news.get("publishedAt") or ""),
+                    merged_payload,
+                    metadata=metadata,
+                    exclusion_title=raw_title,
+                    exclusion_content=raw_content,
+                )
+            )
+        return items
 
 
 def fetch_jinse(*, timeout_seconds: float) -> list[NewsflashItem]:
