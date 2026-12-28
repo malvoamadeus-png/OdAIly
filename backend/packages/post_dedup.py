@@ -7,8 +7,11 @@ import logging
 import os
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, wait
+from html.parser import HTMLParser
 from uuid import uuid4
 
+import requests
 from psycopg.types.json import Jsonb
 
 from packages.common.config import load_x_processing_settings
@@ -82,6 +85,91 @@ SCHEMA_V2 = """
 ALTER TABLE post_dedup_state ADD COLUMN IF NOT EXISTS reverse_manual_enabled_at timestamptz;
 UPDATE post_dedup_state SET reverse_manual_enabled_at = now() WHERE reverse_manual_enabled_at IS NULL;
 """
+
+SCHEMA_V3 = """
+ALTER TABLE post_dedup_alerts ADD COLUMN IF NOT EXISTS withdrawn_at timestamptz;
+ALTER TABLE post_dedup_alerts ADD COLUMN IF NOT EXISTS withdrawal_reason text;
+"""
+
+
+class _PageTitleParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_title = False
+        self.title = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title":
+            self.in_title = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+
+
+def article_online(article_id: str) -> bool | None:
+    """Return None for an inconclusive response, including network failures."""
+    if not str(article_id).isascii() or not str(article_id).isdigit():
+        return None
+    try:
+        response = requests.get(
+            f"https://www.odaily.news/zh-CN/newsflash/{article_id}",
+            headers={"Cache-Control": "no-cache", "User-Agent": "OdAIly-post-dedup/1.0"},
+            timeout=(4, 10), allow_redirects=False,
+        )
+        if response.status_code in (404, 410):
+            return False
+        if response.status_code != 200:
+            return None
+        parser = _PageTitleParser()
+        parser.feed(response.text)
+        title = parser.title.strip()
+        if not title.casefold().endswith(" - odaily") or "404" in title:
+            return None
+        return True
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def check_articles(ids, *, timeout: float | None = None) -> dict[str, bool | None]:
+    unique = list(dict.fromkeys(str(item) for item in ids))
+    if not unique:
+        return {}
+    if timeout is None:
+        with ThreadPoolExecutor(max_workers=min(6, len(unique))) as executor:
+            return dict(zip(unique, executor.map(article_online, unique)))
+    executor = ThreadPoolExecutor(max_workers=min(6, len(unique)))
+    try:
+        futures = {key: executor.submit(article_online, key) for key in unique}
+        done, _ = wait(futures.values(), timeout=timeout)
+        return {key: future.result() if future in done else None for key, future in futures.items()}
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def require_article_checks(ids) -> dict[str, bool]:
+    results = check_articles(ids)
+    if any(value is None for value in results.values()):
+        raise RuntimeError("无法确认快讯在线状态，稍后重试")
+    return results
+
+
+class SourceOffline(Exception):
+    pass
+
+
+def require_source_online(source_id: str):
+    if not require_article_checks([source_id])[str(source_id)]:
+        raise SourceOffline(source_id)
+
+
+def online_candidates(candidates: list[dict]) -> list[dict]:
+    checks = require_article_checks(row["id"] for row in candidates)
+    return [row for row in candidates if checks.get(str(row["id"])) is True]
 
 # Reverse-exclusion eligibility: official backend operator data is not synced in real time,
 # so published articles are excluded when matched to a non-regular OdAIly outlet category
@@ -258,6 +346,7 @@ class PostDedupRepository:
             apply_schema_migrations(conn, schema="main", component="post_dedup", migrations=(
                 PostgresMigration(1, "post_dedup", hashlib.sha256(SCHEMA.encode()).hexdigest(), lambda c: c.execute(SCHEMA)),
                 PostgresMigration(2, "post_dedup_reverse_manual", hashlib.sha256(SCHEMA_V2.encode()).hexdigest(), lambda c: c.execute(SCHEMA_V2)),
+                PostgresMigration(3, "post_dedup_online_alerts", hashlib.sha256(SCHEMA_V3.encode()).hexdigest(), lambda c: c.execute(SCHEMA_V3)),
             ))
 
     def enqueue(self):
@@ -302,7 +391,7 @@ class PostDedupRepository:
             ids = [str(row["id"]) for row in matched]
             if ids:
                 related = conn.execute("""SELECT DISTINCT member->>'id' AS id FROM post_dedup_alerts a,
-                    jsonb_array_elements(a.members) member WHERE a.handling='pending' AND a.superseded_by IS NULL
+                    jsonb_array_elements(a.members) member WHERE a.handling='pending' AND a.superseded_by IS NULL AND a.withdrawn_at IS NULL
                     AND EXISTS (SELECT 1 FROM jsonb_array_elements(a.members) m WHERE m->>'id'=ANY(%s))""", (ids,)).fetchall()
                 ids = set(ids) | {row["id"] for row in related}
                 matched = [row for row in rows if row["id"] in ids]
@@ -330,6 +419,32 @@ class PostDedupRepository:
                 WHERE source_id=%s AND lease_token=%s RETURNING source_id""", (job["source_id"],job["lease_token"])).fetchone()
         if not row:
             raise RuntimeError("后查重任务领取已失效")
+
+    def skip_offline_job(self, job: dict):
+        with self.connect() as conn:
+            conn.execute("""UPDATE post_dedup_jobs SET status='skipped',completed_at=now(),
+                last_error='源快讯已下线',lease_token=NULL,locked_until=NULL
+                WHERE source_id=%s AND lease_token=%s""", (job["source_id"], job["lease_token"]))
+
+    def withdraw_alert(self, alert_id: int, offline_ids: list[str]):
+        with self.connect() as conn, conn.transaction():
+            conn.execute("""UPDATE post_dedup_alerts SET withdrawn_at=now(),withdrawal_reason=%s,
+                wechat_note=CASE WHEN wechat_state IN ('pending','claimed') THEN %s ELSE wechat_note END,
+                wechat_state=CASE WHEN wechat_state IN ('pending','claimed') THEN 'skipped' ELSE wechat_state END
+                WHERE id=%s AND withdrawn_at IS NULL""",
+                ("关联快讯已下线："+",".join(offline_ids), "关联快讯已下线", alert_id))
+            conn.execute("""DELETE FROM editor_plugin_local_feed_items
+                WHERE feed_item_id=%s AND feed_kind='post_dedup_alert'""", (f"post_dedup:{alert_id}",))
+
+    def recheck_visible_alerts(self):
+        with self.connect() as conn:
+            rows = conn.execute("""SELECT id,members FROM post_dedup_alerts WHERE withdrawn_at IS NULL
+                AND feed_sent_at IS NOT NULL AND created_at>=now()-interval '72 hours'""").fetchall()
+        results = check_articles(m["id"] for row in rows for m in row["members"])
+        for row in rows:
+            offline = [m["id"] for m in row["members"] if results[m["id"]] is False]
+            if offline:
+                self.withdraw_alert(row["id"], offline)
 
     def record_llm(self, source_id: str, stage: str, model: str, effort: str, usage: dict | None,
                    duration_ms: int, error: str | None):
@@ -369,14 +484,14 @@ class PostDedupRepository:
                 # Previously announced relationships are covered even when their individual pair
                 # is first evaluated by a later source job in the same group.
                 unseen = [item for item in related if not conn.execute("""SELECT 1 FROM post_dedup_alerts
-                    WHERE decision=%s AND members @> %s LIMIT 1""",
+                    WHERE decision=%s AND withdrawn_at IS NULL AND members @> %s LIMIT 1""",
                     (decision, Jsonb([{"id":source_id},{"id":item["id"]}]))).fetchone()]
                 if not unseen:
                     continue
                 alert = conn.execute("""INSERT INTO post_dedup_alerts(decision,members,message,source_id)
                     VALUES(%s,%s,%s,%s) RETURNING id""", (decision,Jsonb(members),alert_message(decision,members),source_id)).fetchone()
                 conn.execute("""UPDATE post_dedup_alerts old SET superseded_by=%s WHERE old.id<>%s AND old.decision=%s
-                    AND old.handling='pending' AND old.superseded_by IS NULL AND NOT EXISTS (
+                    AND old.handling='pending' AND old.superseded_by IS NULL AND old.withdrawn_at IS NULL AND NOT EXISTS (
                     SELECT 1 FROM jsonb_array_elements(old.members) m WHERE NOT (%s::jsonb @> jsonb_build_array(jsonb_build_object('id',m->>'id'))))""",
                     (alert["id"],alert["id"],decision,Jsonb(members)))
             conn.execute("""UPDATE post_dedup_jobs SET status='done',keywords=%s,candidate_ids=%s,comparisons=%s,
@@ -400,14 +515,28 @@ class PostDedupRepository:
 
     def publish_feed(self, store):
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM post_dedup_alerts WHERE feed_sent_at IS NULL ORDER BY id LIMIT 100").fetchall()
+            rows = conn.execute("SELECT * FROM post_dedup_alerts WHERE feed_sent_at IS NULL AND withdrawn_at IS NULL ORDER BY id LIMIT 100").fetchall()
         for row in rows:
-            store.upsert_feed_items([{"feed_item_id":f"post_dedup:{row['id']}","feed_kind":"post_dedup_alert","lane":"high",
-                "priority":95,"title":row["message"],"summary":"","status_label":LABELS[row["decision"]],
-                "status_tone":"danger" if row["decision"]=="duplicate" else "warning","occurred_at":row["created_at"],
-                "action_schema":{"type":"read"},"meta_json":{"members":[{"id":m["id"],"title":m["title"]} for m in row["members"]]}}])
-            with self.connect() as conn:
-                conn.execute("UPDATE post_dedup_alerts SET feed_sent_at=now() WHERE id=%s", (row["id"],))
+            try:
+                checks = check_articles(m["id"] for m in row["members"])
+                offline = [key for key, online in checks.items() if online is False]
+                if offline:
+                    self.withdraw_alert(row["id"], offline)
+                    continue
+                if any(online is None for online in checks.values()):
+                    continue
+                store.upsert_feed_items([{"feed_item_id":f"post_dedup:{row['id']}","feed_kind":"post_dedup_alert","lane":"high",
+                    "priority":95,"title":row["message"],"summary":"","status_label":LABELS[row["decision"]],
+                    "status_tone":"danger" if row["decision"]=="duplicate" else "warning","occurred_at":row["created_at"],
+                    "action_schema":{"type":"read"},"meta_json":{"members":[{"id":m["id"],"title":m["title"]} for m in row["members"]]}}])
+                with self.connect() as conn, conn.transaction():
+                    active = conn.execute("""UPDATE post_dedup_alerts SET feed_sent_at=now()
+                        WHERE id=%s AND withdrawn_at IS NULL RETURNING id""", (row["id"],)).fetchone()
+                    if not active:
+                        conn.execute("""DELETE FROM editor_plugin_local_feed_items
+                            WHERE feed_item_id=%s AND feed_kind='post_dedup_alert'""", (f"post_dedup:{row['id']}",))
+            except Exception:
+                LOGGER.exception("后查重插件提醒投递失败 alert=%s", row["id"])
 
     def console(self, action: str, payload: dict, actor: str):
         self.initialize()
@@ -449,12 +578,27 @@ class PostDedupRepository:
                 THEN now() ELSE post_dedup_wechat_sessions.started_at END,last_seen_at=now() RETURNING started_at""", (session_id,)).fetchone()
             if payload.get("ready") is not True:
                 return {"items":[]}
-            row = conn.execute("""WITH claim AS (SELECT id FROM post_dedup_alerts WHERE wechat_state='pending'
+            row = conn.execute("""WITH claim AS (SELECT id FROM post_dedup_alerts WHERE wechat_state='pending' AND withdrawn_at IS NULL
                 AND created_at>= %s AND superseded_by IS NULL AND handling='pending'
                 ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
                 UPDATE post_dedup_alerts a SET wechat_state='claimed',wechat_session=%s FROM claim
-                WHERE a.id=claim.id RETURNING a.id,a.message""", (session["started_at"],session_id)).fetchone()
-            return {"items":[row] if row else []}
+                WHERE a.id=claim.id RETURNING a.id,a.message,a.members""", (session["started_at"],session_id)).fetchone()
+        if not row:
+            return {"items":[]}
+        checks = check_articles((m["id"] for m in row["members"]), timeout=7)
+        offline = [key for key, online in checks.items() if online is False]
+        if offline:
+            self.withdraw_alert(row["id"], offline)
+            return {"items":[]}
+        if any(online is None for online in checks.values()):
+            with self.connect() as conn:
+                conn.execute("""UPDATE post_dedup_alerts SET wechat_state='pending',wechat_session=NULL
+                    WHERE id=%s AND wechat_session=%s AND wechat_state='claimed' AND withdrawn_at IS NULL""", (row["id"],session_id))
+            return {"items":[]}
+        with self.connect() as conn:
+            active = conn.execute("""SELECT id,message FROM post_dedup_alerts WHERE id=%s AND wechat_session=%s
+                AND wechat_state='claimed' AND withdrawn_at IS NULL AND superseded_by IS NULL AND handling='pending'""", (row["id"],session_id)).fetchone()
+        return {"items":[active] if active else []}
 
     def wechat_ack(self, payload: dict):
         self.initialize()
@@ -505,29 +649,43 @@ def run_worker(once: bool = False) -> int:
         finally:
             repo.record_llm(job["source_id"],stage,model,reasoning_effort,usage,round((time.monotonic()-started)*1000),error)
 
+    last_recheck = 0.0
     while True:
         try:
             repo.enqueue()
             repo.publish_feed(feed)
+            if time.monotonic() - last_recheck >= 300:
+                repo.recheck_visible_alerts()
+                last_recheck = time.monotonic()
             job = repo.claim()
             if job:
                 try:
+                    require_source_online(job["source_id"])
                     source = article_snapshot(job)
                     groups = job["keywords"]
                     if not groups:
                         raw = generate(job,"keywords",keyword_model,"none",KEYWORD_FORMAT,KEYWORD_PROMPT+"\n"+json.dumps(source,ensure_ascii=False))
                         groups = validate_keywords(parse_object(raw))
                         repo.save_keywords(job, groups)
-                    candidates = repo.candidates(job, groups)
+                    candidates = online_candidates(repo.candidates(job, groups))
                     comparisons = repo.cached(job["source_id"], candidates)
                     remaining = [row for row in candidates if row["id"] not in comparisons]
                     for offset in range(0,len(remaining),8):
                         batch = remaining[offset:offset+8]
                         comparisons.update(review_batch(source,[article_snapshot(row) for row in batch],
                             lambda stage,fmt,prompt: generate(job,stage,review_model,effort,fmt,prompt)))
+                    # A report may disappear while the model is reviewing it.
+                    require_source_online(job["source_id"])
+                    positive_ids = [key for key, value in comparisons.items() if value["decision"] in LABELS]
+                    current = require_article_checks(positive_ids)
+                    candidates = [row for row in candidates if current.get(row["id"], True)]
+                    comparisons = {key: value for key, value in comparisons.items() if current.get(key, True)}
                     repo.complete(job,groups,candidates,comparisons)
                     repo.publish_feed(feed)
                     LOGGER.info("后查重完成 source=%s candidates=%d",job["source_id"],len(candidates))
+                except SourceOffline:
+                    repo.skip_offline_job(job)
+                    LOGGER.info("后查重跳过已下线源快讯 source=%s",job["source_id"])
                 except Exception as exc:
                     repo.fail(job,exc)
                     raise

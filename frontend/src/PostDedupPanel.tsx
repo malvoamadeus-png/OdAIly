@@ -11,12 +11,13 @@ type Comparison = {
     identity_confirmation?: { confirmed: boolean; evidence_kind: string; source_quote?: string; candidate_quote?: string; decision: string; reason: string } };
 };
 type Alert = { id: number; decision: string; message: string; members: Article[]; created_at: string; superseded_by: number | null;
+  withdrawn_at: string | null; withdrawal_reason: string | null;
   accuracy: string; handling: string; note: string; reviewed_by: string | null; reviewed_at: string | null;
   wechat_state: string; comparisons: Comparison[] };
 type Job = { source_id: string; title: string; content: string; published_at: string; category: string; status: string; attempts: number;
   keywords: string[][] | null; candidate_ids: string[]; comparisons: Comparison[]; completed_at: string | null; last_error: string | null };
 
-const labels: Record<string, string> = { duplicate: '高度重复', merge: '有实质新增', independent_progress: '独立报道', unrelated: '不同事件', uncertain: '依据不足', pending: '等待', running: '检查中', done: '已完成', failed: '失败' };
+const labels: Record<string, string> = { duplicate: '高度重复', merge: '有实质新增', independent_progress: '独立报道', unrelated: '不同事件', uncertain: '依据不足', pending: '等待', running: '检查中', done: '已完成', failed: '失败', skipped: '已跳过' };
 const wechatLabels: Record<string, string> = { pending: '等待在线助手', claimed: '已领取', sent: '已发送', failed: '发送失败', skipped: '已跳过' };
 const stamp = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
 const articleUrl = (id: string) => `https://www.odaily.news/zh-CN/newsflash/${encodeURIComponent(id)}`;
@@ -60,6 +61,7 @@ function AlertCard({ alert, onSaved, onError }: { alert: Alert; onSaved: () => v
   }
   return <section className="post-dedup-card" style={{ border: '1px solid var(--border-color, #8884)', borderRadius: 8, padding: 14, marginBottom: 12 }}>
     <header><strong>{labels[alert.decision]} · {alert.message}</strong><p>{stamp(alert.created_at)} · 记录 #{alert.id} · 微信 {wechatLabels[alert.wechat_state] || alert.wechat_state}{alert.superseded_by ? ` · 已由 #${alert.superseded_by} 更新` : ''}</p></header>
+    {alert.withdrawn_at && <p>提醒已撤回 · {alert.withdrawal_reason}</p>}
     <ul>{alert.members.map(member => <li key={member.id}><a href={articleUrl(member.id)} target="_blank" rel="noreferrer">{member.title}</a> · {stamp(member.published_at)}<details><summary>正文</summary><p style={{ whiteSpace: 'pre-wrap' }}>{member.content}</p></details></li>)}</ul>
     <ComparisonDetails items={alert.comparisons.filter(item => alert.members.some(member => member.id === item.related_id))} />
     <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>

@@ -9,7 +9,45 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from packages.post_dedup import ELIGIBLE, PostDedupRepository, keyword_matches, review_batch, validate_comparisons, validate_keywords
+from packages.post_dedup import (ELIGIBLE, PostDedupRepository, SourceOffline, article_online, check_articles, keyword_matches,
+                                 online_candidates, require_source_online, review_batch, validate_comparisons, validate_keywords)
+
+
+@pytest.mark.parametrize(("status", "html", "expected"), [
+    (200, "<title>快讯标题 - Odaily</title>", True),
+    (404, "", False), (410, "", False), (503, "", None), (302, "", None),
+    (200, "<title>Odaily</title>", None), (200, "<title>Just a moment</title>", None),
+])
+def test_article_online_distinguishes_offline_and_inconclusive(monkeypatch, status, html, expected):
+    from types import SimpleNamespace
+    monkeypatch.setattr("packages.post_dedup.requests.get", lambda *a, **kw: SimpleNamespace(status_code=status, text=html))
+    assert article_online("551603") is expected
+    assert article_online("../other") is None
+
+
+def test_online_gate_skips_offline_and_retries_unknown(monkeypatch):
+    import requests
+    def timeout(*args, **kwargs):
+        raise requests.Timeout()
+    monkeypatch.setattr("packages.post_dedup.requests.get", timeout)
+    assert article_online("1") is None
+    monkeypatch.setattr("packages.post_dedup.check_articles", lambda ids: {str(i): str(i) == "1" for i in ids})
+    assert online_candidates([{"id":"1"}, {"id":"2"}]) == [{"id":"1"}]
+    with pytest.raises(SourceOffline):
+        require_source_online("2")
+    monkeypatch.setattr("packages.post_dedup.check_articles", lambda ids: {str(i): None for i in ids})
+    with pytest.raises(RuntimeError, match="无法确认"):
+        require_source_online("1")
+
+
+def test_timed_checks_return_unknown_without_waiting(monkeypatch):
+    from threading import Event
+    release = Event()
+    monkeypatch.setattr("packages.post_dedup.article_online", lambda _: release.wait(2))
+    try:
+        assert check_articles(["1"], timeout=0.01) == {"1": None}
+    finally:
+        release.set()
 
 
 def test_eligible_sql_placeholders_are_properly_escaped():
@@ -96,6 +134,7 @@ def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatc
     admin_dsn = os.getenv("ODAILY_TEST_POSTGRES_DSN")
     if not admin_dsn:
         pytest.skip("ODAILY_TEST_POSTGRES_DSN must point to an isolated test database")
+    monkeypatch.setattr("packages.post_dedup.check_articles", lambda ids, **kwargs: {str(i): True for i in ids})
     database_name = f"odaily_post_dedup_{uuid4().hex[:12]}"
     with psycopg.connect(admin_dsn, autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database_name)))
@@ -219,6 +258,17 @@ def test_published_pair_reuse_group_revision_and_online_only_delivery(monkeypatc
         alerts = repo.console("post_dedup_list",{},"editor")["items"]
         assert len(alerts) == 3
         assert {member["id"] for member in alerts[0]["members"]} == {"6","7","8"}
+        repo.publish_feed(feed)
+        monkeypatch.setattr("packages.post_dedup.check_articles",
+                            lambda ids, **kwargs: {str(i): str(i) != "8" for i in ids})
+        repo.recheck_visible_alerts()
+        with repo.connect() as conn:
+            withdrawn = conn.execute("SELECT withdrawn_at,withdrawal_reason,wechat_state FROM post_dedup_alerts WHERE id=%s",
+                                     (alerts[0]["id"],)).fetchone()
+            assert withdrawn["withdrawn_at"] and "8" in withdrawn["withdrawal_reason"]
+            assert withdrawn["wechat_state"] == "skipped"
+            assert not conn.execute("SELECT 1 FROM editor_plugin_local_feed_items WHERE feed_item_id=%s",
+                                    (f"post_dedup:{alerts[0]['id']}",)).fetchone()
     finally:
         from packages.common.pg_runtime import close_postgres_pools
         close_postgres_pools()
