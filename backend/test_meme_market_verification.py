@@ -55,7 +55,7 @@ def test_gate_blocks_grok_narrative_and_publish(tmp_path, monkeypatch, status, e
 
 
 @pytest.mark.parametrize('trigger', ['daily_hot', 'market_cap_milestone', 'tg_burst'])
-def test_successful_gate_is_reused_during_grok_wait(tmp_path, monkeypatch, trigger):
+def test_successful_gate_is_reused_during_narrative_retry(tmp_path, monkeypatch, trigger):
     store = scanner.Store(tmp_path / 'meme.sqlite3')
     t = scanner.token_from_row({'address': 'CaseSensitiveMint', 'chain': 'solana', 'name': 'Test',
         'symbol': 'TEST', 'usd_market_cap': 1000000, 'volume_24h': 900000, 'launchpad_platform': 'pumpfun'})
@@ -65,14 +65,16 @@ def test_successful_gate_is_reused_during_grok_wait(tmp_path, monkeypatch, trigg
     monkeypatch.setattr(scanner, 'verify_market_cap', verification)
     monkeypatch.setattr(scanner, '_ensure_gmgn_kol_profile', lambda *a: {'kol_count': 1, 'checked_at': scanner.now_iso()})
     from packages.meme_scanner import grok_jobs
-    def wait(store, job, token):
-        store.conn.execute("UPDATE jobs SET status='retry_wait',reason='grok_pending',next_attempt_at='' WHERE id=?", (job['id'],))
-        store.conn.commit()
-        return False, {}
-    monkeypatch.setattr(grok_jobs, 'prepare', wait)
-    assert scanner.process_one(store, SimpleNamespace()) == 'grok_pending'
-    assert scanner.process_one(store, SimpleNamespace()) == 'grok_pending'
+    grok = Mock(side_effect=AssertionError('automatic Grok must remain disabled'))
+    monkeypatch.setattr(grok_jobs, 'prepare', grok)
+    monkeypatch.setattr(scanner, 'collect_narrative', Mock(return_value={'transient_error': 'test_retry'}))
+    args = SimpleNamespace(narrative_command=None, audit_dir=str(tmp_path), narrative_timeout=1, db=str(tmp_path / 'meme.sqlite3'))
+    assert scanner.process_one(store, args) == 'retry_wait'
+    store.conn.execute("UPDATE jobs SET next_attempt_at=''")
+    store.conn.commit()
+    assert scanner.process_one(store, args) == 'retry_wait'
     assert verification.call_count == 1
+    grok.assert_not_called()
     from packages.meme_dashboard import MemeDashboardStore
     dashboard = MemeDashboardStore(tmp_path / 'meme.sqlite3').dashboard()
     assert dashboard['items'][0]['market_verification']['status'] == 'passed'

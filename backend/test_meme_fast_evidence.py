@@ -4,7 +4,7 @@ import os
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
-from packages.meme_scanner import fast_evidence
+from packages.meme_scanner import fast_evidence, token_social
 
 
 ADDRESS = "0x" + "a" * 40
@@ -24,7 +24,7 @@ def source_result(source: str, *, status: str, evidence=None, contexts=None, cod
     }
 
 
-def test_local_adapter_preserves_versioned_bundle_and_partial_fomo_login():
+def test_local_adapter_uses_only_telegram_and_gmgn():
     telegram = source_result(
         "telegram",
         status="success",
@@ -40,21 +40,22 @@ def test_local_adapter_preserves_versioned_bundle_and_partial_fomo_login():
         ],
         contexts=[{"chat_title": "test", "context": []}],
     )
-    x_source = source_result("x", status="empty")
-    fomo = source_result("fomo_thesis", status="login_required", code="login_required")
     adapter = fast_evidence.LocalFastEvidenceAdapter()
 
     with patch.object(fast_evidence, "_collect_telegram", return_value=telegram), patch.object(
-        fast_evidence, "_collect_x", return_value=x_source
-    ), patch.object(fast_evidence, "_collect_fomo", return_value=fomo):
+        fast_evidence, "_collect_token_social", return_value=source_result("token_social", status="empty")
+    ), patch.object(fast_evidence, "_collect_gmgn_narrative", return_value=source_result("gmgn", status="empty")), patch.object(
+        fast_evidence, "_collect_x"
+    ) as x, patch.object(fast_evidence, "_collect_fomo") as fomo:
         bundle = adapter.collect(chain="bsc", contract=ADDRESS, symbol="TEST", request_id="test")
 
     assert bundle["version"] == "2026-09-01"
-    assert bundle["status"] == "partial"
+    assert bundle["status"] == "success"
     assert bundle["evidence"][0]["source"] == "telegram"
     assert bundle["telegramContexts"] == telegram["contexts"]
-    assert bundle["sourceDiagnostics"]["fomo_thesis"]["code"] == "login_required"
-    assert bundle["diagnostics"]["errors"]["fomo_thesis"]["status"] == "login_required"
+    assert set(bundle["sourceDiagnostics"]) == {"telegram", "token_social", "gmgn_narrative"}
+    x.assert_not_called()
+    fomo.assert_not_called()
 
 
 def test_missing_fomo_profile_requests_login_without_starting_browser(tmp_path):
@@ -128,13 +129,39 @@ def test_fomo_nested_comment_uses_only_comment_text():
 def test_local_adapter_never_exposes_source_exception_text():
     adapter = fast_evidence.LocalFastEvidenceAdapter()
     with patch.object(fast_evidence, "_collect_telegram", side_effect=RuntimeError("private-token-value")), patch.object(
-        fast_evidence, "_collect_x", return_value=source_result("x", status="empty")
-    ), patch.object(fast_evidence, "_collect_fomo", return_value=source_result("fomo_thesis", status="empty")):
+        fast_evidence, "_collect_token_social", return_value=source_result("token_social", status="empty")
+    ), patch.object(
+        fast_evidence, "_collect_gmgn_narrative", return_value=source_result("gmgn", status="empty")
+    ):
         bundle = adapter.collect(chain="bsc", contract=ADDRESS, symbol="TEST", request_id="test")
 
     assert bundle["status"] == "error"
     assert bundle["sourceDiagnostics"]["telegram"]["code"] == "collection_failed"
+    assert bundle["sourceDiagnostics"]["telegram"]["errorType"] == "RuntimeError"
     assert "private-token-value" not in repr(bundle)
+
+
+def test_gmgn_linked_page_does_not_request_fxtwitter():
+    with patch.object(token_social, "_collect_account") as account, patch.object(
+        token_social, "_collect_page", return_value=source_result("website", status="empty")
+    ):
+        result = token_social.collect({"twitter_username": "example", "website": "https://example.com"})
+    account.assert_not_called()
+    assert result["diagnostic"]["x_account"]["status"] == "disabled"
+
+
+def test_page_parser_accepts_meta_without_name():
+    parser = token_social._PageParser()
+    parser.feed('<html><head><meta charset="utf-8"><title>Title</title></head><body><p>Text</p></body></html>')
+    assert parser.title_parts == ["Title"]
+    assert parser.paragraphs == [(False, "Text")]
+
+
+def test_gmgn_narrative_is_collected_as_attributed_evidence():
+    with patch.object(fast_evidence.gmgn_narrative, "collect", return_value={"narrative": "代币关联某个活动"}):
+        result = fast_evidence._collect_gmgn_narrative("bsc", ADDRESS)
+    assert result["evidence"][0]["source"] == "gmgn_narrative"
+    assert result["evidence"][0]["metadata"]["source_name"] == "GMGN"
 
 
 def test_cleanup_stale_browser_metrics_removes_only_expired_pma_files(tmp_path):

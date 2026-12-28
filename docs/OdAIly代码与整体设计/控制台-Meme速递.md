@@ -12,9 +12,9 @@
 - 普通代币首次进入 OKX `MIGRATED` 列表、或 Telegram 社群热议候选通过链/市值/成交量门槛并生成热议任务时，均立即建立 3 天市值跟踪窗口；不要求热议代币出现在 OKX 列表。BSC、Robinhood、Solana Pump.fun 和 Stonkfun 分别按 50 万、100 万、100 万、100 万美元首档开始观察；Pump.fun 与 Stonkfun 后续共用同一档位及跟踪规则。每次市值上破新档都刷新 3 天期限；首次发现或单次行情跨越多个档位时只处理最高档。
 - 仍在最近一次 OKX 列表中的代币直接使用本轮 Dexscreener 市场数据。滚出列表但仍在 3 天窗口内的代币以 Dexscreener 单币查询继续观察；市值低于本链第一门槛每 4 小时一次，达到门槛每 15 分钟一次。固定 CA hash 相位和单线程调度用于错峰请求。
 - 控制台卡片的当前市值和 24 小时成交量在同一 `chain + CA` 有 active 跟踪记录时，读取该记录最新一次成功的 Dexscreener 观察值；任务 payload、触发档位、审计材料和已生成正文仍保持入队时的不可变快照。没有 active 跟踪记录时，卡片回退显示任务快照。
-- Solana 任务通过原有市值/成交量与 KOL 门槛后，在等待 Grok 或收集写作材料前按需校验市值；BSC、Base、Ethereum、Robinhood 沿用原流程。Dexscreener 仍是唯一主行情源，校验基准为本次稿件使用的入队市值快照。并行调用 GeckoTerminal 与 Jupiter：GeckoTerminal 仅使用精确匹配 Solana mint 的 base-token 池 FDV，优先同池、否则最高 USD 流动性池；Jupiter 价格乘同次 Solana RPC `getTokenSupply` 总供应量得到估算市值。Solana 地址大小写敏感，非正数、NaN、Infinity、错误和缺失市值都不算有效返回。
+- Solana 任务通过市值、成交量与 KOL 门槛后，在收集写作材料前按需校验市值。BSC、Base、Ethereum、Robinhood 沿用原流程。Dexscreener 仍是唯一主行情源，校验基准为本次稿件使用的入队市值快照。并行调用 GeckoTerminal 与 Jupiter，按精确 Solana mint 匹配池 FDV 或以 Jupiter 价格乘 Solana RPC 总供应量估算市值。非正数、NaN、Infinity、错误和缺失市值都不算有效返回。
 - 至少一个验证源返回有效市值才可判断；按 `abs(验证市值 - Dexscreener市值) / Dexscreener市值` 计算偏差，绝对偏差不超过 15%（含边界）通过；任一有效源偏差超过 15% 时以 `discarded / market_cap_suspect` 拒绝写作，两个栏目卡片均标识“市值存疑”。两个源都没有有效市值时以 `market_verification_unavailable` 沿用普通重试与一小时过期机制，不能无校验放行。
-- 每次校验只保存该任务的 `jobs.evidence_json.market_verification`，包含基准、各源市值、偏差、池关系、时间与结论。通过结果按同一任务的 CA 和基准市值复用；Grok 等待/写作重试不重复发起校验。失败和拒绝审计同时进入 `narrative_json`。没有候选、普通行情扫描和控制台浏览均不调用验证源。
+- 每次校验只保存该任务的 `jobs.evidence_json.market_verification`，包含基准、各源市值、偏差、池关系、时间与结论。通过结果按同一任务的 CA 和基准市值复用，写作重试不重复发起校验。失败和拒绝审计同时进入 `narrative_json`。没有候选、普通行情扫描和控制台浏览均不调用验证源。
 - 独立周期三源校验服务已停用，`meme quote-audit` 仅保留退役提示并立即退出，不访问网络或创建数据库。旧 `meme_quote_audit.sqlite3` 及其 WAL/SHM 可在停止服务后删除。控制台不再读取该库或展示历史三源抽查统计；卡片展示各任务本次写作前校验结果，历史未校验记录不补造结果。Meme API 支持 gzip 和 600 秒跨域预检缓存，列表按 `idx_jobs_dashboard(updated_at DESC,id DESC)` 索引读取最近任务，只读连接退出上下文即关闭。
 - 3 天期限从首次发现或最近一次上破新档的时间计算；连续 3 天没有上破新档后状态改为 `expired`，清理下一次调度时间，即使重新出现在 OKX 最新列表也不重新激活。scanner 启动时会按持久化窗口锚点收紧仍 active 的历史记录，并按当前市值策略重算其调度周期；迁移前的历史 `observations` 标记为 `legacy_untracked`，不会回填跟踪窗口；观察和里程碑按 `chain + address` 隔离。
 - 社群热议要求 20 分钟内至少 5 次命中、至少 3 个不同真人发送者；不限制代币的 launchpad/platform。`0x...` EVM CA 先查询 Robinhood Chain，再以 BNB Chain（30 万美元）兜底；Solana Base58 CA 查询 Solana（50 万美元），其他链暂不触发。门槛按代币查询返回的链判断，不按来源社群名判断；launchpad/platform 只作为结果字段记录，不作为发现、入队、任务消费或播报门槛，未知平台值也继续进入叙事流程。
@@ -22,7 +22,7 @@
 - `token_snapshots` 以 CA 为主键维度保存每次成功调度到的链、平台、symbol、市值、成交量、时间、来源（`completed`/`token_info`/`tg`）和原始 payload；`market_cap_milestones` 保存 CA+档位的首次观测时间、快照 ID 和任务状态。热议成功入队时立即写 active 跟踪状态及查询计划；后续 OKX `completed` 扫描复用该观察和里程碑账本，不重新启动窗口。
 - 两类任务均执行成交量门槛、GMGN KOL 数量筛选、叙事生成、重试和 OdAIly 挂后台写入逻辑。开始等待 Grok 或进入写作前，按任务 CA 和链查询 GMGN `token info`；`wallet_tags_stat.renowned_wallets` 为 0 时以 `kol_count_zero` 结束且不写作，字段缺失、响应地址不匹配或请求失败均作为暂时错误重试，不能按 0 处理。查询成功的 KOL 数量与 GMGN X/官网链接随任务审计保存，重试时复用同一任务的结果。成交量门槛按 `24小时成交量 / 市值` 动态计算：市值不高于 30 万美元要求至少 50%，市值达到 300 万美元及以上要求至少 20%，中间区间按市值线性插值。Dexscreener 的所选交易对、流动性、市值和成交量字段写入原始快照；Meme 链路不调用 OKX 签名详情接口，也不执行 OKX 风险字段拦截。
 - 挂后台接口成功后同步写入信息流插件本地 store，使用 `meme_digest` 类型进入高频区并显示“Meme挂后台”；信息流写入失败只记录日志，不回滚已经成功的挂后台结果。
-- 叙事生成保留版本化快速材料契约。通过 KOL 筛选后，Telegram、CA 搜索到的 FxTwitter 帖子、GMGN 链接账号最多 20 条近期原创帖、GMGN 提供的网站页面正文和 FOMO Thesis 均由 `odaily-official` 本地 collector 并行收集；账号帖子和网页材料分别审计来源 URL、账号/站点名及最终采用状态。两个栏目额外请求 Grok Bot Routine，非阻塞等待回调最多5分钟，自动回调登记同步有效5分钟；超时后仍用其他材料写稿。OdAIly 使用 `gpt-6-luna` 在同一次调用内判断 `pure_meme/celebrity_anchor/app_linked` 并完成写作；正文固定为两句：第一句说明代币关联的梗、人物、事件或项目，第二句以 `核心逻辑是` 开头并说明炒作逻辑。类型只作内部分类，不决定段落模板。采用 GMGN 链接账号或网站内容时，按“信源@账号表示”或“信源站点表示”归因，不把未经材料确认的账号身份写成项目方。Grok继续作为跨平台研究材料，优先合并 `what_it_is`、`primary_narrative`、`narratives` 和 `caveats`；`evidence` 数组逐项展开为带稳定 ID、来源、URL、时间和 claim 的材料，具名证据支持的事实直接归因原始来源。只有结构化字段缺失时才使用旧版 `summary`。正文按逻辑整合，不强制添加Grok独立段落，也不重复主叙事。FxTwitter 不启动浏览器。网页抓取仅允许公开 HTTP(S) 页面，限制响应大小、跳转次数和超时。FOMO 只在合格叙事任务中取得同一把浏览器锁、以独立运行时 profile 启动一次有头 Chromium、调用页面自有模块后立即关闭；它不能和 OKX 发现浏览器重叠。FOMO 当前只会在有头 Chromium 中初始化 Privy runtime，`odaily-meme-scanner.service` 已提供 Xvfb；不要把 `MEME_FOMO_HEADLESS` 设为 `true`，否则页面只渲染外壳且材料请求会失败。程序确定性将 `据Odaily Meme速递监测，` 放在正文最前面并添加固定免责声明。FOMO Thesis 采用时只能在正文写成“某信源表示”，不能泄露产品或作者身份。叙事审计复用 `jobs.narrative_json` 保存材料、调用诊断和最终判断；真正没有可用叙事时任务才标记为 `no_usable_narrative`，网络、模型、JSON 或校验异常记录具体阶段并进入 `retry_wait`。
+- 通过 KOL 筛选后，OdAIly 本地 collector 并行收集 Telegram 消息、GMGN 叙事和 GMGN 链接的网页正文。自动任务不请求 Grok、FxTwitter 或 FOMO，也不等待回调。GMGN 叙事按“信源GMGN表示”归因，网页按实际站点名归因。OdAIly 使用 `gpt-6-luna` 在同一次调用内判断类型并完成写作，允许类型为 `pure_meme/celebrity_anchor/app_linked`。正文固定为两句，第二句以“核心逻辑是”开头。审计保存材料、调用诊断和最终判断。某一路失败时仍可使用其他路的材料。
 
 ## 今日热门Meme
 
@@ -34,9 +34,9 @@
 
 `daily_hot_chains`保存初始化，`daily_hot_scans`保存最近7天扫描结果，`daily_hot_seen`永久保存入选身份。`jobs.trigger_kind=daily_hot`复用任务及挂后台链路，不写入Meme速递观察/里程碑账本。两个栏目独立去重。首次达标后没有可用叙事也不重新产生候选，普通暂时错误沿用队列重试。
 
-Grok请求用 `meme_grok_jobs` 按任务trigger_key保存，并持久化 webhook 回执中的 `runUuid`，与 OdAIly `request_id` 并列审计；相同 CA 的不同 trigger_key 保持独立请求。回调校验与接收复用API服务。等待期间任务为 `retry_wait/reason=grok_pending`，不消耗普通重试次数，不阻塞候选扫描或其他写作，最多等待5分钟，自动回调登记也有效5分钟。回调匹配 request ID、一次性 token 和 CA；EVM 地址大小写不敏感，其他地址大小写敏感。相同结果重复提交按幂等成功处理，其他拒收返回安全原因码，应用日志仅记录 request ID 与原因码，不记录 token、回调路径或结果正文。提交前先持久化请求，重启不重复投递不确定的请求。明确失败/超时后以其他材料降级，不补改已写稿。
+自动任务不发起 Grok 请求。历史 `meme_grok_jobs` 和回调记录保留供审计，人工调研入口见《Meme-Grok-Routine叙事调研》。
 
-运行配置：`GROK_ROUTINE_CREDENTIALS_FILE`默认 `data/config/grok.txt`，私有文件权限600；Webhook URL优先 `GROK_ROUTINE_WEBHOOK_URL`，其次凭证文件url；`GROK_CALLBACK_BASE_URL`默认既有公网回调入口；`MEME_HOT_GMGN_REQUEST_INTERVAL`默认35秒。GMGN沿用CLI私有认证。扫描线程与现有scanner同服务运行；`meme scan --once`也执行到期的热门扫描。上游失败记录扫描诊断，下一小时重试。
+GMGN 沿用 CLI 私有认证。扫描线程与现有 scanner 同服务运行；`meme scan --once` 也执行到期的热门扫描。上游失败记录扫描诊断，下一小时重试。
 
 ## 文本口径
 
@@ -102,10 +102,10 @@ python backend/src/main.py meme tg-watch
 - Telegram 白名单：`data/config/meme_whitelist.txt`，格式参考 `meme_whitelist.example.txt`。
 - 屏蔽发送者：`data/config/meme_blocked_senders.txt`，格式参考 `meme_blocked_senders.example.txt`。
 - CA 匹配：EVM 使用 `0x` 加 40 位十六进制；Solana 使用 32-44 位 Base58 公钥格式，并在候选中保存 `chain`。EVM 候选按 Robinhood、BSC 顺序以 Dexscreener 查询并采用首个市场指标完整的链结果；任务 payload、快照、观察、里程碑、叙事和标题沿用该链值，BSC/Robinhood 的发现来源仍是 OKX MemePump 网页。
-- 叙事 Telegram：本地 collector 使用 `MEME_NARRATIVE_TELEGRAM_CONFIG`、`MEME_NARRATIVE_TELEGRAM_SESSION` 和 `MEME_NARRATIVE_TELEGRAM_ALLOWED_CHATS`；它与 watcher 使用不同 session，但使用同一白名单。CA 搜索 FxTwitter 请求由 `MEME_NARRATIVE_X_TIMEOUT_SECONDS` 控制；GMGN 链接账号时间线与网站正文采集分别受 `MEME_TOKEN_SOCIAL_MAX_POSTS`（默认 20）和 `MEME_TOKEN_SOCIAL_TIMEOUT_SECONDS`（默认 12 秒）限制。
-- FOMO：`MEME_FOMO_PROFILE_DIR` 是服务器本地、权限 `0700` 的独立运行时 profile，绝不纳入 Git 或审计 JSON；其中浏览器自身保留的认证状态只供后续按需采集使用，应用不读取、导出、打印或写入 Cookie/JWT。`MEME_FOMO_ENABLED`、`MEME_FOMO_NAVIGATION_TIMEOUT_SECONDS`、`MEME_FOMO_REQUEST_TIMEOUT_SECONDS`、`MEME_FOMO_MAX_PAGES` 和 `MEME_FOMO_PAGE_SIZE` 约束单次按需采集。`MEME_FOMO_HEADLESS` 默认 `false`：FOMO 的 Privy runtime 目前只在有头 Chromium 中就绪，生产 scanner 已由 Xvfb 提供虚拟显示；每次采集仍在完成后立即关闭 Chromium，并在浏览器锁内清理 `BrowserMetrics/BrowserMetrics-*.pma` 中超过 1 小时的旧遥测文件（不触碰 `Default/` 登录态）。没有 profile、跳转登录页或认证响应时，collector 标记 `login_required`；scanner 使用 `MEME_FOMO_LOGIN_ALERT_CHAT_ID`（回退 `TELEGRAM_CHAT_ID`）、`MEME_FOMO_LOGIN_ALERT_THREAD_ID`（回退全局 topic）、`MEME_FOMO_LOGIN_ALERT_COOLDOWN_SECONDS` 和 `MEME_FOMO_LOGIN_ALERT_TIMEOUT_SECONDS` 向值班人提醒。`MEME_FOMO_LOGIN_RETRY_SECONDS` 默认 300 秒；`MEME_FOMO_LOGIN_TIMEOUT_SECONDS` 和 `MEME_FOMO_LOGIN_CDP_PORT` 控制一次性 `meme fomo-login` 与 `meme bloomberg-read` 维护窗口及其 loopback DevTools 端口。登录辅助只在选项唯一时自动点击，Google 验证挑战由操作者接管；不会启动常驻 FOMO 服务或公开远程调试端口。
-- 快速材料不再使用 `MEME_FAST_EVIDENCE_URL` 或 `MEME_FAST_EVIDENCE_INTERNAL_KEY`，不再请求 HideOnBush。GMGN `token info` 用于 KOL 数量筛选和取得链接元数据；所链接的公开 X 时间线和网页正文由本地 collector 获取。`MEME_LOCAL_EVIDENCE_TIMEOUT` 控制本地采集的总配置上限。
-- 最终写作：使用独立的 `MEME_FAST_WRITER_BASE_URL`、`MEME_FAST_WRITER_API_KEY` 和 `MEME_FAST_WRITER_MODEL`（默认 `gpt-6-luna`），请求默认使用 `MEME_FAST_WRITER_REASONING_EFFORT=none`，GPT 客户端默认超时为 `90` 秒；支持可选配置 `MEME_FAST_WRITER_FALLBACK_MODEL` / `MEME_FAST_WRITER_FALLBACK_BASE_URL` / `MEME_FAST_WRITER_FALLBACK_API_KEY` / `MEME_FAST_WRITER_FALLBACK_REASONING_EFFORT`（如 `odaily-deepseek-auditor` + `max`）在主接口异常时兜底。Grok补充来自Bot Routine回调；不调用Grok X Search、Grok实体补充或GMGN叙事。
+- 叙事 Telegram 使用 `MEME_NARRATIVE_TELEGRAM_CONFIG`、`MEME_NARRATIVE_TELEGRAM_SESSION` 和 `MEME_NARRATIVE_TELEGRAM_ALLOWED_CHATS`，与 watcher 使用不同 session、同一白名单。GMGN 网页正文采集使用 `MEME_TOKEN_SOCIAL_TIMEOUT_SECONDS`（默认 12 秒）。
+- FOMO 登录和 Bloomberg 单篇读取仍可通过人工命令使用，自动叙事不启动 FOMO 浏览器。GMGN 叙事浏览器与 OKX 共用浏览器锁，锁冲突时该路记录失败并继续使用其他材料。
+- 快速材料不使用 `MEME_FAST_EVIDENCE_URL` 或 `MEME_FAST_EVIDENCE_INTERNAL_KEY`。GMGN `token info` 用于 KOL 数量筛选和取得网页链接；`MEME_LOCAL_EVIDENCE_TIMEOUT` 控制本地采集总时限。
+- 最终写作使用 `MEME_FAST_WRITER_BASE_URL`、`MEME_FAST_WRITER_API_KEY` 和 `MEME_FAST_WRITER_MODEL`（默认 `gpt-6-luna`），请求默认使用 `MEME_FAST_WRITER_REASONING_EFFORT=none`，客户端默认超时 90 秒。支持配置 `MEME_FAST_WRITER_FALLBACK_MODEL`、`MEME_FAST_WRITER_FALLBACK_BASE_URL`、`MEME_FAST_WRITER_FALLBACK_API_KEY` 和 `MEME_FAST_WRITER_FALLBACK_REASONING_EFFORT` 在主接口异常时兜底。
 - 未单独设置快速 writer 地址或密钥时才回退 OdAIly 的 `ODAILY_LLM_BASE_URL`、`ODAILY_LLM_API_KEY`；生产应显式配置支持 Luna 的独立 relay。
 - 推送接口复用 `ODAILY_PUSH_ENDPOINT`，也可由 `MEME_ODAILY_PUSH_ENDPOINT` 单独覆盖。
 
@@ -117,7 +117,7 @@ python backend/src/main.py meme tg-watch
 - `volume_gate_failed`、`tg_market_cap_gate_failed`、`kol_count_zero`、`no_usable_narrative`、`queue_expired` 为明确不播报原因。GMGN 查询失败或没有可解析的 KOL 数量时任务进入 `retry_wait`；只有成功确认计数为 0 才跳过。
 - PostgreSQL 模式启动时及运行中每分钟检查过期租约：`processing` 转为 `retry_wait`，`publishing` 转为 `publish_uncertain` 等待核查，避免重复投递；未过期租约不会被其他 worker 抢占。超过入队一小时的任务恢复后按 `queue_expired` 终止。
 - OKX 网页发现成功后只更新最新发现窗口并释放 Chromium；网页页面失败会保留明确错误，不把空结果或浏览器异常当成“没有迁移代币”，也不会回退官方发现。Dexscreener 市场适配器成功后更新当前市值、24 小时成交量、最高水位和动态调度周期；发现阶段按链批量请求，列表外跟踪按单币请求。任一市场适配器失败只增加 `token_info_failures`、记录 `last_token_info_error` 并按原周期重试，不把失败当作零成交量或诈骗；调度积压写入 worker 日志。
-- FOMO 的 `login_required` 不阻断已有 Telegram、FxTwitter、GMGN 账号或网站材料；若其他来源均无正文且 FOMO 登录缺失，任务进入 `retry_wait`，每 `MEME_FOMO_LOGIN_RETRY_SECONDS`（默认 300 秒）再试一次，不受通常 3 次临时重试上限限制，但仍在入队 1 小时后按 `queue_expired` 结束；同时通知在冷却窗口内只发一次。FOMO 其他浏览器或页面错误保留安全错误码，不导出会话或上游原始响应。
+- 自动任务不调用 FOMO，不触发其登录告警或延长重试。任一材料源失败时保留来源诊断；全部无可用材料且发生采集错误时按普通临时错误重试。
 - `observations` 的跟踪字段包括代币 `chain`、`tracking_status`、首次开始时间、滑动窗口锚点与截止时间、永久成交量资格、最近 `completed` 时间、最近 `token_info` 时间、下一次调度时间、周期、来源、成交量和失败信息；服务重启后按持久化截止时间、资格和 `next_token_info_at` 恢复，并使用记录的 `chain` 选择对应的 Dexscreener 查询。旧库新增锚点时从原始开始时间回填，新增档位不会依据历史最高市值补发；原 `market_cap_milestones` 档位账本保持不变，避免旧档重触发。历史库的 `chain` 字段优先从该代币最新 `token_snapshots.chain` 回填，找不到时按 BSC 兼容默认值处理。
 - `observations` 是当前跟踪状态，不是完整历史；溯源和首次档位判断以 `token_snapshots`、`market_cap_milestones` 为准。
 - TG 消息按 `CA + chat_id + message_id` 和转发源双重去重，候选 6 小时冷却，原始提及默认保留 3 天。
@@ -142,7 +142,7 @@ python backend/src/main.py meme tg-watch
 
 ## 叙事契约
 
-内部审计保存 `status`、`failure_stage`、`failure_code`、`failure_message`、`material_counts`、`decision_code`、`decision_reason`、`gmgn_kol_screening`、`gmgn_token_profile`、`fast_evidence`、`telegram_messages`、`x_posts`、GMGN 链接账号/网站材料、`fomo_materials`、逐项 Grok 证据材料、最终分类材料、`core_logic_material_ids`、使用/丢弃材料、`reader_text` 和性能诊断。命中频次、群组数量、用户情绪、裸链接、机器人卡片和检索过程不能进入正文；写入的网页事实必须来自已采集正文并按站点归因。详细规则见 控制台-Meme速递叙事规范.md。
+内部审计保存 `status`、`failure_stage`、`failure_code`、`failure_message`、`material_counts`、`decision_code`、`decision_reason`、`gmgn_kol_screening`、`gmgn_token_profile`、`fast_evidence`、`telegram_messages`、GMGN 叙事及链接网页材料、最终分类材料、`core_logic_material_ids`、使用和丢弃材料、`reader_text` 和性能诊断。命中频次、群组数量、用户情绪、裸链接、机器人卡片和检索过程不能进入正文。网页事实必须来自已采集正文并按站点归因。详细规则见《控制台-Meme速递叙事规范》。
 
 ## 白名单外发现
 

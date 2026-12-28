@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 from packages.common.paths import get_paths
 
-from . import narrative_v2, token_social
+from . import gmgn_narrative, narrative_v2, token_social
 from .browser_lock import BrowserLockTimeout, exclusive_browser
 from .fast_narrative import INTERFACE_VERSION
 
@@ -210,7 +210,6 @@ def _collect_token_social(profile: dict[str, Any]) -> dict[str, Any]:
     result = token_social.collect(
         profile,
         timeout=_int_env("MEME_TOKEN_SOCIAL_TIMEOUT_SECONDS", 12, minimum=1, maximum=30),
-        max_posts=_int_env("MEME_TOKEN_SOCIAL_MAX_POSTS", 20, minimum=1, maximum=50),
     )
     diagnostic = result.get("diagnostic") if isinstance(result.get("diagnostic"), dict) else {}
     return {
@@ -222,6 +221,29 @@ def _collect_token_social(profile: dict[str, Any]) -> dict[str, Any]:
             "x_account": diagnostic.get("x_account") or {},
             "website": diagnostic.get("website") or {},
             "itemCount": int(diagnostic.get("itemCount") or 0),
+            "durationMs": round((time.perf_counter() - started) * 1000),
+        },
+    }
+
+
+def _collect_gmgn_narrative(chain: str, contract: str) -> dict[str, Any]:
+    started = time.perf_counter()
+    result = gmgn_narrative.collect(chain, contract, timeout=12)
+    statement = str(result.get("narrative") or "").strip()
+    evidence = [{
+        "id": "gmgn:narrative:1",
+        "source": "gmgn_narrative",
+        "statement": statement,
+        "url": f"https://gmgn.ai/{chain}/token/{contract}",
+        "metadata": {"source_name": "GMGN"},
+    }] if statement else []
+    return {
+        "evidence": evidence,
+        "contexts": [],
+        "diagnostic": {
+            "stage": "gmgn_narrative_collection",
+            "status": "success" if evidence else "empty",
+            "itemCount": len(evidence),
             "durationMs": round((time.perf_counter() - started) * 1000),
         },
     }
@@ -609,25 +631,22 @@ class LocalFastEvidenceAdapter:
         deadline = time.monotonic() + self.timeout_seconds
         workers = {
             "telegram": lambda: _collect_telegram(contract),
-            "x": lambda: _collect_x(contract),
             "token_social": lambda: _collect_token_social(self.token_profile),
+            "gmgn_narrative": lambda: _collect_gmgn_narrative(chain, contract),
         }
         results: dict[str, dict[str, Any]] = {}
         executor = ThreadPoolExecutor(max_workers=len(workers), thread_name_prefix="meme-fast-evidence")
         try:
             futures = {executor.submit(worker): source for source, worker in workers.items()}
-            try:
-                results["fomo_thesis"] = _collect_fomo(chain, contract, deadline=deadline)
-            except Exception:
-                results["fomo_thesis"] = _source_error("fomo_thesis", "collection_failed")
             completed, pending = wait(futures, timeout=max(0.0, deadline - time.monotonic()))
             for future in completed:
                 source = futures[future]
                 try:
                     result = future.result()
                     results[source] = result if isinstance(result, dict) else _source_error(source, "invalid_result")
-                except Exception:
+                except Exception as exc:
                     results[source] = _source_error(source, "collection_failed")
+                    results[source]["diagnostic"]["errorType"] = type(exc).__name__
             for future in pending:
                 results[futures[future]] = _source_error(futures[future], "collection_timeout")
                 future.cancel()
@@ -640,7 +659,7 @@ class LocalFastEvidenceAdapter:
         evidence: list[dict[str, Any]] = []
         contexts: list[dict[str, Any]] = []
         diagnostics: dict[str, Any] = {}
-        for source in ("telegram", "x", "token_social", "fomo_thesis"):
+        for source in ("telegram", "token_social", "gmgn_narrative"):
             result = results.get(source) or _source_error(source, "collection_failed")
             evidence.extend(item for item in result.get("evidence") or [] if isinstance(item, dict))
             if source == "telegram":

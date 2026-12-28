@@ -1824,7 +1824,6 @@ def process_one(store: Store, args: argparse.Namespace, *, address: str | None =
         )
         return "kol_count_zero"
     store.update_job_evidence(job["id"], json.dumps(job_evidence, ensure_ascii=False), now_iso(), claim_token)
-    from .grok_jobs import prepare as prepare_grok
     verification = job_evidence.get('market_verification')
     if token.chain == 'solana' and not (
         isinstance(verification, dict) and verification.get('status') == 'passed'
@@ -1844,9 +1843,8 @@ def process_one(store: Store, args: argparse.Namespace, *, address: str | None =
                 store.update_job(job['id'], 'discarded', reason=reason, narrative=audit, claim_token=claim_token)
                 return reason
             return store.retry_job(job, reason, narrative=audit)
-    grok_ready, grok_audit = prepare_grok(store, job, token)
-    if not grok_ready:
-        return "grok_pending"
+    # Automated drafts use only Telegram and GMGN-linked materials.
+    grok_audit = {"state": "disabled", "result": None}
     if job["reason"] == "grok_pending":
         store.update_job_reason(job["id"], None, claim_token)
     job_evidence["grok_routine"] = grok_audit

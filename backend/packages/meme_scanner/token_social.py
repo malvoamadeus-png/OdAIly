@@ -130,7 +130,7 @@ class _PageParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {key.casefold(): value or "" for key, value in attrs}
         if tag == "meta":
-            key = (values.get("property") or values.get("name")).casefold()
+            key = (values.get("property") or values.get("name") or "").casefold()
             if key == "og:site_name" and values.get("content"):
                 self.site_name = values["content"].strip()[:100]
             if key in {"og:type", "article:published_time", "article:author"}:
@@ -268,14 +268,10 @@ def _collect_page(value: Any, *, timeout: float, deadline: float) -> dict[str, A
     }
 
 
-def collect(profile: dict[str, Any], *, timeout: int = 12, max_posts: int = 20) -> dict[str, Any]:
-    """Collect bounded public materials from a token's GMGN-linked X and website URLs."""
+def collect(profile: dict[str, Any], *, timeout: int = 12) -> dict[str, Any]:
+    """Collect the public page linked by GMGN without querying FxTwitter."""
     deadline = time.monotonic() + max(1, timeout)
-    account = _collect_account(
-        profile.get("twitter_username"),
-        timeout=max(0, min(timeout, deadline - time.monotonic())),
-        limit=max_posts,
-    )
+    account = {"evidence": [], "diagnostic": {"status": "disabled", "code": "fxtwitter_disabled", "itemCount": 0}}
     remaining = max(0, min(timeout, deadline - time.monotonic()))
     page = _collect_page(profile.get("website"), timeout=remaining, deadline=deadline)
     evidence = account["evidence"] + page["evidence"]

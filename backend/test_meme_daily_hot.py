@@ -111,6 +111,8 @@ def test_dashboard_filters_before_limit_and_titles(tmp_path):
     store, token, job = make_job(tmp_path)
     for i in range(105):
         store.add_job(token, 'tg_burst', 'queued', trigger_key=f'tg_burst:{i}')
+    store.conn.execute("UPDATE jobs SET content='叙事'")
+    store.conn.commit()
     dashboard = MemeDashboardStore(tmp_path / 'scanner.sqlite3')
     assert len(dashboard.dashboard(column='daily_hot')['items']) == 1
     assert len(dashboard.dashboard(column='digest')['items']) == 100
