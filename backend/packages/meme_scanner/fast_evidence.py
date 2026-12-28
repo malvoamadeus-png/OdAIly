@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 from packages.common.paths import get_paths
 
-from . import gmgn_narrative, narrative_v2, token_social
+from . import narrative_v2, token_social
 from .browser_lock import BrowserLockTimeout, exclusive_browser
 from .fast_narrative import INTERFACE_VERSION
 
@@ -221,29 +221,6 @@ def _collect_token_social(profile: dict[str, Any]) -> dict[str, Any]:
             "x_account": diagnostic.get("x_account") or {},
             "website": diagnostic.get("website") or {},
             "itemCount": int(diagnostic.get("itemCount") or 0),
-            "durationMs": round((time.perf_counter() - started) * 1000),
-        },
-    }
-
-
-def _collect_gmgn_narrative(chain: str, contract: str) -> dict[str, Any]:
-    started = time.perf_counter()
-    result = gmgn_narrative.collect(chain, contract, timeout=12)
-    statement = str(result.get("narrative") or "").strip()
-    evidence = [{
-        "id": "gmgn:narrative:1",
-        "source": "gmgn_narrative",
-        "statement": statement,
-        "url": f"https://gmgn.ai/{chain}/token/{contract}",
-        "metadata": {"source_name": "GMGN"},
-    }] if statement else []
-    return {
-        "evidence": evidence,
-        "contexts": [],
-        "diagnostic": {
-            "stage": "gmgn_narrative_collection",
-            "status": "success" if evidence else "empty",
-            "itemCount": len(evidence),
             "durationMs": round((time.perf_counter() - started) * 1000),
         },
     }
@@ -632,7 +609,6 @@ class LocalFastEvidenceAdapter:
         workers = {
             "telegram": lambda: _collect_telegram(contract),
             "token_social": lambda: _collect_token_social(self.token_profile),
-            "gmgn_narrative": lambda: _collect_gmgn_narrative(chain, contract),
         }
         results: dict[str, dict[str, Any]] = {}
         executor = ThreadPoolExecutor(max_workers=len(workers), thread_name_prefix="meme-fast-evidence")
@@ -659,7 +635,7 @@ class LocalFastEvidenceAdapter:
         evidence: list[dict[str, Any]] = []
         contexts: list[dict[str, Any]] = []
         diagnostics: dict[str, Any] = {}
-        for source in ("telegram", "token_social", "gmgn_narrative"):
+        for source in ("telegram", "token_social"):
             result = results.get(source) or _source_error(source, "collection_failed")
             evidence.extend(item for item in result.get("evidence") or [] if isinstance(item, dict))
             if source == "telegram":

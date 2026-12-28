@@ -5,8 +5,6 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from .browser_lock import exclusive_browser
-
 
 BASE_URL = "https://gmgn.ai/api/v1/token_ai_narrative"
 DEFAULT_CLIENT_ID = "gmgn_web_20260814-3315-6889702"
@@ -115,8 +113,7 @@ def collect(chain: str, token_address: str, *, timeout: int = 20) -> dict[str, A
     api_url = f"{BASE_URL}/{chain}/{token_address}"
     started_at = datetime.now().astimezone().isoformat()
     settle_ms = int(os.getenv("MEME_GMGN_BROWSER_SETTLE_MS") or DEFAULT_BROWSER_SETTLE_MS)
-    with exclusive_browser(timeout_seconds=1):
-        result = _browser_fetch(page_url, api_url, params, timeout=timeout, settle_ms=settle_ms)
+    result = _browser_fetch(page_url, api_url, params, timeout=timeout, settle_ms=settle_ms)
     status = int(result.get("status") or 0)
     page_status = result.get("page_status")
     if status >= 400:

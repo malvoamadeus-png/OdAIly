@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
-
 from packages.meme_scanner import gmgn_narrative
 
 
@@ -30,7 +28,6 @@ def test_collect_reads_simplified_chinese_narrative(monkeypatch) -> None:
         }
 
     monkeypatch.setattr(gmgn_narrative, "_browser_fetch", fake_browser_fetch)
-    monkeypatch.setattr(gmgn_narrative, "exclusive_browser", lambda **kwargs: nullcontext())
 
     result = gmgn_narrative.collect("bsc", "0xabc", timeout=1)
 

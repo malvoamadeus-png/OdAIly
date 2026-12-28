@@ -22,7 +22,7 @@
 - `token_snapshots` 以 CA 为主键维度保存每次成功调度到的链、平台、symbol、市值、成交量、时间、来源（`completed`/`token_info`/`tg`）和原始 payload；`market_cap_milestones` 保存 CA+档位的首次观测时间、快照 ID 和任务状态。热议成功入队时立即写 active 跟踪状态及查询计划；后续 OKX `completed` 扫描复用该观察和里程碑账本，不重新启动窗口。
 - 两类任务均执行成交量门槛、GMGN KOL 数量筛选、叙事生成、重试和 OdAIly 挂后台写入逻辑。开始等待 Grok 或进入写作前，按任务 CA 和链查询 GMGN `token info`；`wallet_tags_stat.renowned_wallets` 为 0 时以 `kol_count_zero` 结束且不写作，字段缺失、响应地址不匹配或请求失败均作为暂时错误重试，不能按 0 处理。查询成功的 KOL 数量与 GMGN X/官网链接随任务审计保存，重试时复用同一任务的结果。成交量门槛按 `24小时成交量 / 市值` 动态计算：市值不高于 30 万美元要求至少 50%，市值达到 300 万美元及以上要求至少 20%，中间区间按市值线性插值。Dexscreener 的所选交易对、流动性、市值和成交量字段写入原始快照；Meme 链路不调用 OKX 签名详情接口，也不执行 OKX 风险字段拦截。
 - 挂后台接口成功后同步写入信息流插件本地 store，使用 `meme_digest` 类型进入高频区并显示“Meme挂后台”；信息流写入失败只记录日志，不回滚已经成功的挂后台结果。
-- 通过 KOL 筛选后，OdAIly 本地 collector 并行收集 Telegram 消息、GMGN 叙事和 GMGN 链接的网页正文。自动任务不请求 Grok、FxTwitter 或 FOMO，也不等待回调。GMGN 叙事按“信源GMGN表示”归因，网页按实际站点名归因。OdAIly 使用 `gpt-6-luna` 在同一次调用内判断类型并完成写作，允许类型为 `pure_meme/celebrity_anchor/app_linked`。正文固定为两句，第二句以“核心逻辑是”开头。审计保存材料、调用诊断和最终判断。某一路失败时仍可使用其他路的材料。
+- 通过 KOL 筛选后，OdAIly 本地 collector 并行收集 Telegram 消息和 GMGN 链接的网页正文。自动任务不请求 Grok、FxTwitter 或 FOMO，也不等待回调。网页按实际站点名归因。OdAIly 使用 `gpt-6-luna` 在同一次调用内判断类型并完成写作，允许类型为 `pure_meme/celebrity_anchor/app_linked`。正文固定为两句，第二句以“核心逻辑是”开头。审计保存材料、调用诊断和最终判断。某一路失败时仍可使用其他路的材料。
 
 ## 今日热门Meme
 
@@ -103,7 +103,7 @@ python backend/src/main.py meme tg-watch
 - 屏蔽发送者：`data/config/meme_blocked_senders.txt`，格式参考 `meme_blocked_senders.example.txt`。
 - CA 匹配：EVM 使用 `0x` 加 40 位十六进制；Solana 使用 32-44 位 Base58 公钥格式，并在候选中保存 `chain`。EVM 候选按 Robinhood、BSC 顺序以 Dexscreener 查询并采用首个市场指标完整的链结果；任务 payload、快照、观察、里程碑、叙事和标题沿用该链值，BSC/Robinhood 的发现来源仍是 OKX MemePump 网页。
 - 叙事 Telegram 使用 `MEME_NARRATIVE_TELEGRAM_CONFIG`、`MEME_NARRATIVE_TELEGRAM_SESSION` 和 `MEME_NARRATIVE_TELEGRAM_ALLOWED_CHATS`，与 watcher 使用不同 session、同一白名单。GMGN 网页正文采集使用 `MEME_TOKEN_SOCIAL_TIMEOUT_SECONDS`（默认 12 秒）。
-- FOMO 登录和 Bloomberg 单篇读取仍可通过人工命令使用，自动叙事不启动 FOMO 浏览器。GMGN 叙事浏览器与 OKX 共用浏览器锁，锁冲突时该路记录失败并继续使用其他材料。
+- FOMO 登录和 Bloomberg 单篇读取仍可通过人工命令使用，自动叙事不启动 FOMO 浏览器，也不调用 GMGN 叙事接口。
 - 快速材料不使用 `MEME_FAST_EVIDENCE_URL` 或 `MEME_FAST_EVIDENCE_INTERNAL_KEY`。GMGN `token info` 用于 KOL 数量筛选和取得网页链接；`MEME_LOCAL_EVIDENCE_TIMEOUT` 控制本地采集总时限。
 - 最终写作使用 `MEME_FAST_WRITER_BASE_URL`、`MEME_FAST_WRITER_API_KEY` 和 `MEME_FAST_WRITER_MODEL`（默认 `gpt-6-luna`），请求默认使用 `MEME_FAST_WRITER_REASONING_EFFORT=none`，客户端默认超时 90 秒。支持配置 `MEME_FAST_WRITER_FALLBACK_MODEL`、`MEME_FAST_WRITER_FALLBACK_BASE_URL`、`MEME_FAST_WRITER_FALLBACK_API_KEY` 和 `MEME_FAST_WRITER_FALLBACK_REASONING_EFFORT` 在主接口异常时兜底。
 - 未单独设置快速 writer 地址或密钥时才回退 OdAIly 的 `ODAILY_LLM_BASE_URL`、`ODAILY_LLM_API_KEY`；生产应显式配置支持 Luna 的独立 relay。

@@ -44,7 +44,7 @@ def test_local_adapter_uses_only_telegram_and_gmgn():
 
     with patch.object(fast_evidence, "_collect_telegram", return_value=telegram), patch.object(
         fast_evidence, "_collect_token_social", return_value=source_result("token_social", status="empty")
-    ), patch.object(fast_evidence, "_collect_gmgn_narrative", return_value=source_result("gmgn", status="empty")), patch.object(
+    ), patch.object(
         fast_evidence, "_collect_x"
     ) as x, patch.object(fast_evidence, "_collect_fomo") as fomo:
         bundle = adapter.collect(chain="bsc", contract=ADDRESS, symbol="TEST", request_id="test")
@@ -53,7 +53,7 @@ def test_local_adapter_uses_only_telegram_and_gmgn():
     assert bundle["status"] == "success"
     assert bundle["evidence"][0]["source"] == "telegram"
     assert bundle["telegramContexts"] == telegram["contexts"]
-    assert set(bundle["sourceDiagnostics"]) == {"telegram", "token_social", "gmgn_narrative"}
+    assert set(bundle["sourceDiagnostics"]) == {"telegram", "token_social"}
     x.assert_not_called()
     fomo.assert_not_called()
 
@@ -130,8 +130,6 @@ def test_local_adapter_never_exposes_source_exception_text():
     adapter = fast_evidence.LocalFastEvidenceAdapter()
     with patch.object(fast_evidence, "_collect_telegram", side_effect=RuntimeError("private-token-value")), patch.object(
         fast_evidence, "_collect_token_social", return_value=source_result("token_social", status="empty")
-    ), patch.object(
-        fast_evidence, "_collect_gmgn_narrative", return_value=source_result("gmgn", status="empty")
     ):
         bundle = adapter.collect(chain="bsc", contract=ADDRESS, symbol="TEST", request_id="test")
 
@@ -157,11 +155,6 @@ def test_page_parser_accepts_meta_without_name():
     assert parser.paragraphs == [(False, "Text")]
 
 
-def test_gmgn_narrative_is_collected_as_attributed_evidence():
-    with patch.object(fast_evidence.gmgn_narrative, "collect", return_value={"narrative": "代币关联某个活动"}):
-        result = fast_evidence._collect_gmgn_narrative("bsc", ADDRESS)
-    assert result["evidence"][0]["source"] == "gmgn_narrative"
-    assert result["evidence"][0]["metadata"]["source_name"] == "GMGN"
 
 
 def test_cleanup_stale_browser_metrics_removes_only_expired_pma_files(tmp_path):

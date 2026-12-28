@@ -28,13 +28,13 @@ Meme名称或起源可以用一个短分句交代，不展开无关背景。歌�
 
 内部审计区分 source_materials、angle_materials 和 supplemental_information。三组都可以为空，不能为了填满某一组而用频次、情绪或模型常识补写。材料按正文作用分类，不按工具或来源分类。`angle_materials` 可以为空，但非空正文仍须写出“核心逻辑是……”；若直接字眼或人物动作本身已构成理由，就在第二句明确写出这一关系。
 
-正文归属按来源区分。Telegram 使用“群聊 A 表示……”或“多个群聊表示……”，GMGN 叙事使用“信源GMGN表示……”，链接网页使用“信源站点名表示……”。社区说法不能写成未经归属的确定事实。
+正文归属按来源区分。Telegram 使用“群聊 A 表示……”或“多个群聊表示……”，链接网页使用“信源站点名表示……”。社区说法不能写成未经归属的确定事实。
 
 ## 运行顺序
 
 Telegram watcher 负责真人 CA 命中、去重、20 分钟候选触发和任务门槛；最终叙事材料不直接复用 watcher 的触发摘要。OdAIly 本地 collector 使用独立 Telegram session，按精确 CA 在白名单中检索上下文，只将精确 CA 命中的具体消息作为写作材料；上下文完整保留在审计中。
 
-OdAIly 本地快速材料模块并行采集 Telegram、GMGN 叙事及 GMGN 链接网页正文，保持 `2026-09-01` 版本化 `evidence` 契约。自动任务不调用 FxTwitter、FOMO 或 Grok。GMGN 浏览器与 OKX 共用锁，网页抓取限制公开 HTTP(S)、响应大小、跳转次数与超时。
+OdAIly 本地快速材料模块并行采集 Telegram 和 GMGN 链接网页正文，保持 `2026-09-01` 版本化 `evidence` 契约。自动任务不调用 FxTwitter、FOMO 或 Grok。GMGN 浏览器与 OKX 共用锁，网页抓取限制公开 HTTP(S)、响应大小、跳转次数与超时。
 
 各路独立记录状态和安全错误码。有可用材料时继续写作，全部无材料且存在采集错误时进入普通重试。采集失败保留 `fast_evidence` 诊断。
 

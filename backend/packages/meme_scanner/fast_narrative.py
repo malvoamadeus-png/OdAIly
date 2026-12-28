@@ -18,7 +18,7 @@ from . import narrative_v2
 
 
 INTERFACE_VERSION = "2026-09-01"
-FAST_SOURCES = frozenset({"telegram", "x", "fomo_thesis", "token_x", "token_website", "gmgn_narrative"})
+FAST_SOURCES = frozenset({"telegram", "x", "fomo_thesis", "token_x", "token_website"})
 GROK_GENERIC_ATTRIBUTION = re.compile(r"Grok\s*(?:调研|研究)\s*(?:显示|指出|认为)", re.IGNORECASE)
 
 
@@ -136,7 +136,6 @@ Keep source attribution where it matters:
 - X: one source is `X 上有人表示…`; multiple independent sources are `X 上多名用户表示…`. Do not expose ordinary handles unless the account identity itself is the concrete narrative.
 - token_x: these are recent posts from the X account linked in GMGN token information. Attribute a relevant claim directly as `信源@<handle>表示，…`; do not call the account official unless supplied material establishes that relationship.
 - token_website: this is text from the website or article linked in GMGN token information. Attribute a relevant claim as `信源<source_name>表示，…`, using the supplied source_name. Preserve whether the page is an article, product page, or project site when it matters.
-- gmgn_narrative: this is GMGN's token narrative. Attribute claims to `信源GMGN表示，…` and preserve uncertainty in the supplied text.
 - grok_routine: treat it as cross-platform research material, not as a separate author or paragraph. Each `grok:routine:evidence:*` material is one original source record with `source_name`, `url`, and `statement`. For claims supported by a named evidence record, make its supplied source name the sentence subject (e.g. `币安华语官方帖邀请用户…`, `DexScreener 页面显示…`) and select that evidence ID in `core_logic_material_ids`; do not attribute those claims to Grok. Use `Grok 调研显示` only for a synthesis that no named evidence record supports. Combine the research with other materials, preserve whether a claim is a completed action, stated intention, rumor, or speculation, and omit unsupported or redundant claims. Grok can be the sole usable source.
 - fomo_thesis: always attribute every used claim with the exact wording `某信源表示…`. Never write `FOMO`, `Fomo`, `Thesis`, the source product name, author name, or account name in reader_text.
 
@@ -301,7 +300,6 @@ def run(
         "fomo_materials": len(fomo_materials),
         "token_x_posts": sum(1 for item in materials if item["source"] == "token_x"),
         "token_website_pages": sum(1 for item in materials if item["source"] == "token_website"),
-        "gmgn_narratives": sum(1 for item in materials if item["source"] == "gmgn_narrative"),
         "total_materials": len(materials),
     }
     writer_metric: dict[str, Any] = {"stage": "final_writer", "duration_ms": 0, "status": "skipped"}
@@ -382,7 +380,7 @@ def run(
             used_fomo = {item["id"] for item in fomo_materials}.intersection(final["used_material_ids"])
             used_token_social = {
                 item["id"] for item in materials
-                if item["source"] in {"token_x", "token_website", "gmgn_narrative"}
+                if item["source"] in {"token_x", "token_website"}
             }.intersection(final["used_material_ids"])
             reader_text = str(final.get("reader_text") or "")
             if reader_text and not final.get("primary_type"):
@@ -418,9 +416,7 @@ def run(
         "grok_routine": grok_audit,
         "grok_diagnostics": [],
         "gmgn_supplement": [],
-        "gmgn_diagnostic": (bundle.get("sourceDiagnostics") or {}).get(
-            "gmgn_narrative", {"stage": "gmgn_narrative", "status": "disabled"}
-        ),
+        "gmgn_diagnostic": {"stage": "gmgn_narrative", "status": "disabled"},
         "performance": {
             "total_duration_ms": round((time.perf_counter() - started) * 1000),
             "calls": [collection_metric, writer_metric],
