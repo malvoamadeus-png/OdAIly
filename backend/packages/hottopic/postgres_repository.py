@@ -114,9 +114,9 @@ class HotTopicAggregationUnitOfWork:
     def enqueue_hot_topic_threshold_alert(self, *, topic_id: str, participant_count: int, at: datetime) -> bool:
         self.connection.execute("SELECT pg_advisory_xact_lock(hashtext('hottopic-threshold-alert-lineage'))")
         lineage = self.connection.execute(
-            "WITH RECURSIVE lineage(topic_id) AS (SELECT %s UNION "
-            "SELECT m.target_topic_id FROM topic_merges m JOIN lineage l ON m.source_topic_id=l.topic_id UNION "
-            "SELECT m.source_topic_id FROM topic_merges m JOIN lineage l ON m.target_topic_id=l.topic_id) "
+            "WITH RECURSIVE lineage(topic_id) AS (SELECT %s::text UNION "
+            "SELECT CASE WHEN m.source_topic_id=l.topic_id THEN m.target_topic_id ELSE m.source_topic_id END "
+            "FROM topic_merges m JOIN lineage l ON m.source_topic_id=l.topic_id OR m.target_topic_id=l.topic_id) "
             "SELECT topic_id FROM lineage ORDER BY topic_id", (topic_id,),
         ).fetchall()
         ids = [str(row["topic_id"]) for row in lineage]

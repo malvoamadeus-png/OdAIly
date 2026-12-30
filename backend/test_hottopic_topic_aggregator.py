@@ -84,6 +84,105 @@ def test_hot_topic_threshold_alert_fires_on_first_visible_24h_crossing_only(tmp_
         aggregator.close()
 
 
+def test_postgres_threshold_alert_sql_uses_single_recursive_union() -> None:
+    from packages.hottopic.postgres_repository import HotTopicAggregationUnitOfWork
+
+    captured: list[tuple[str, tuple[object, ...] | None]] = []
+
+    class FakeResult:
+        def __init__(self, rows: list[dict[str, object]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[dict[str, object]]:
+            return list(self._rows)
+
+        def fetchone(self) -> dict[str, object] | None:
+            return self._rows[0] if self._rows else None
+
+    class FakeConnection:
+        def execute(self, sql: str, params=None):
+            captured.append((sql, params))
+            if "WITH RECURSIVE lineage" in sql:
+                return FakeResult([{"topic_id": "topic:a"}, {"topic_id": "topic:b"}])
+            if "FROM hottopic_threshold_alerts" in sql:
+                return FakeResult([])
+            if "FROM topics t" in sql:
+                return FakeResult([{"working_title": "Working", "title": "Brief Title"}])
+            return FakeResult([])
+
+    uow = HotTopicAggregationUnitOfWork(FakeConnection())
+    assert uow.enqueue_hot_topic_threshold_alert(topic_id="topic:a", participant_count=6, at=datetime.now(UTC))
+    cte_sql = next(sql for sql, _ in captured if "WITH RECURSIVE lineage" in sql)
+    assert cte_sql.upper().count(" UNION ") == 1
+    assert "CASE WHEN m.source_topic_id=l.topic_id THEN m.target_topic_id ELSE m.source_topic_id END" in cte_sql
+
+
+def test_postgres_batch_rollback_reloads_retrieval_cache_unit(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    class FakeUnit:
+        def batch_result(self, batch_id: str):
+            return None
+
+        def count_topics_by_status(self, status: str) -> int:
+            return 0
+
+        def content_exists(self, tweet_id: str) -> bool:
+            return False
+
+        def insert_content_item(self, *, item, fingerprint: str) -> bool:
+            return True
+
+        def insert_claim(self, *, claim, created_at: str) -> None:
+            return None
+
+        def create_seed(self, *, topic_id: str, claim, item) -> None:
+            return None
+
+        def attach_claim(self, **_kwargs) -> None:
+            return None
+
+        def retrieval_source_rows(self, topic_id: str):
+            return [], {"topic_id": topic_id, "matching_status": "seed", "event_or_issue": "launch",
+                        "last_evidence_at": datetime.now(UTC), "started_at": datetime.now(UTC)}
+
+        def save_retrieval_state(self, **_kwargs) -> None:
+            return None
+
+    class FakeRepo:
+        def __init__(self) -> None:
+            self.load_calls = 0
+
+        def load_topic_retrieval_cache(self):
+            self.load_calls += 1
+            return []
+
+        @contextmanager
+        def aggregation_transaction(self):
+            yield FakeUnit()
+
+    repo = FakeRepo()
+    aggregator = TopicAggregator(tmp_path / "unused.sqlite", postgres_repository=repo)
+    now = datetime.now(UTC)
+    item = ContentItem(
+        content_item_id="tweet:1", tweet_id="1", activity_account="alice", author="alice",
+        activity_type="original", content_text="$ACME launched mainnet today.",
+        expanded_text="$ACME launched mainnet today.", created_at=now.isoformat(),
+        source_url="https://x.com/alice/status/1", metrics={}, references={}, raw_payload={},
+    )
+    monkeypatch.setattr(aggregator, "_refresh_all_topics", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
+    try:
+        try:
+            aggregator._process_batch_postgres([item], now.isoformat(), "batch:1", 0.0)
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError as exc:
+            assert str(exc) == "boom"
+        assert repo.load_calls == 2
+        assert aggregator._retrieval_cache == {}
+    finally:
+        aggregator.close()
+
+
 def profile(
     started_at: datetime,
     *,

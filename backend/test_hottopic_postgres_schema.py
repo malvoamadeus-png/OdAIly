@@ -1025,3 +1025,104 @@ def test_postgres_hot_service_poll_cleanup_and_project_detail_use_native_reposit
         service.close()
 
 
+def test_postgres_hot_topic_threshold_alert_lineage_write_brief_and_poll_ack(postgres_settings, hottopic_schema) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from packages.common.pg_native import connect_postgres
+    from packages.hottopic.postgres_repository import HotTopicPostgresRepository
+
+    repository = HotTopicPostgresRepository(schema=hottopic_schema, settings=postgres_settings)
+    repository.initialize()
+    now = datetime.now(UTC)
+    session_id = "b" * 32
+    with connect_postgres(schema=hottopic_schema, application_name="odaily-threshold-alert-test", settings=postgres_settings) as conn:
+        with conn.transaction():
+            for topic_id, title, visibility, count24 in (
+                ("topic:a", "Source A title", "visible", 6),
+                ("topic:b", "Mid B title", "visible", 7),
+                ("topic:c", "Sibling C title", "visible", 8),
+                ("topic:d", "Target D title", "visible", 9),
+                ("topic:fresh", "Working fresh title", "hidden", 6),
+            ):
+                conn.execute(
+                    "INSERT INTO topics(topic_id,working_title,canonical_subject,core_entities_json,event_or_issue,"
+                    "started_at,first_seen_at,seed_expires_at,matching_status,visibility,participant_count_24h) "
+                    "VALUES(%s,%s,%s,'[]','event',%s,%s,%s,'active',%s,%s)",
+                    (topic_id, title, title, now, now, now + timedelta(days=1), visibility, count24),
+                )
+            for merge_id, src, dst in (
+                ("merge:ab", "topic:a", "topic:b"),
+                ("merge:cb", "topic:c", "topic:b"),
+                ("merge:bd", "topic:b", "topic:d"),
+            ):
+                conn.execute(
+                    "INSERT INTO topic_merges(merge_id,source_topic_id,target_topic_id,reason,created_at) "
+                    "VALUES(%s,%s,%s,'same event',%s)",
+                    (merge_id, src, dst, now),
+                )
+
+    assert repository.wechat_threshold_poll({"session_id": session_id, "ready": False}) == {"items": []}
+    alert_at = datetime.now(UTC) + timedelta(seconds=1)
+    with repository.aggregation_transaction() as unit:
+        assert unit.enqueue_hot_topic_threshold_alert(topic_id="topic:a", participant_count=6, at=alert_at)
+        assert not unit.enqueue_hot_topic_threshold_alert(topic_id="topic:b", participant_count=7, at=alert_at)
+        assert not unit.enqueue_hot_topic_threshold_alert(topic_id="topic:c", participant_count=8, at=alert_at)
+        assert not unit.enqueue_hot_topic_threshold_alert(topic_id="topic:d", participant_count=9, at=alert_at)
+
+    assert repository.write_brief(
+        topic_id="topic:fresh", expected_revision=0, revision=1,
+        title="Visible Fresh Title", brief="Fresh brief body.",
+        source_claim_ids=[], source_bindings=[],
+        generated_at=alert_at + timedelta(seconds=1), generation_reason="became_visible",
+    )
+
+    first = repository.wechat_threshold_poll({"session_id": session_id, "ready": True})
+    assert len(first["items"]) == 1
+    assert first["items"][0]["message"] == "X突然热点：“Source A title”（讨论人数6）"
+    assert repository.wechat_threshold_ack({"id": first["items"][0]["id"], "session_id": session_id, "ok": True}) == {"acknowledged": True}
+
+    second = repository.wechat_threshold_poll({"session_id": session_id, "ready": True})
+    assert len(second["items"]) == 1
+    assert second["items"][0]["message"] == "X突然热点：“Visible Fresh Title”（讨论人数6）"
+    assert repository.wechat_threshold_ack({"id": second["items"][0]["id"], "session_id": session_id, "ok": True}) == {"acknowledged": True}
+    assert repository.wechat_threshold_poll({"session_id": session_id, "ready": True}) == {"items": []}
+
+
+def test_postgres_batch_rollback_reloads_retrieval_cache(postgres_settings, hottopic_schema, tmp_path, monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    from packages.hottopic.postgres_repository import HotTopicPostgresRepository
+    from packages.hottopic.topic_aggregator import ContentItem, TopicAggregator
+
+    repository = HotTopicPostgresRepository(schema=hottopic_schema, settings=postgres_settings)
+    repository.initialize()
+    aggregator = TopicAggregator(tmp_path / "unused.sqlite", postgres_repository=repository)
+    now = datetime.now(UTC)
+    item = ContentItem(
+        content_item_id="tweet:9001", tweet_id="9001", activity_account="alice", author="alice",
+        activity_type="original", content_text="$ACME announced mainnet launch today.",
+        expanded_text="$ACME announced mainnet launch today.", created_at=now.isoformat(),
+        source_url="https://x.com/alice/status/9001", metrics={}, references={}, raw_payload={},
+    )
+    original_refresh = aggregator._refresh_all_topics
+    failed_once = {"done": False}
+
+    def fail_once(*args, **kwargs):
+        if not failed_once["done"]:
+            failed_once["done"] = True
+            raise RuntimeError("simulated mid-transaction failure")
+        return original_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(aggregator, "_refresh_all_topics", fail_once)
+    try:
+        with pytest.raises(RuntimeError, match="simulated mid-transaction failure"):
+            aggregator.process_batch([item], now)
+        assert aggregator._retrieval_cache == {}
+        result = aggregator.process_batch([item], now)
+        assert result["metrics"]["create_seed_count"] == 1
+        assert len(aggregator._retrieval_cache) == 1
+    finally:
+        aggregator.close()
+
+
+

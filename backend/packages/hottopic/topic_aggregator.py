@@ -1484,130 +1484,139 @@ class TopicAggregator:
                     continue
                 for case_id, response in responses.items():
                     prepared_resolutions[case_id] = {"payload":next(case for case in cases if case["case_id"] == case_id),"response":response}
-        with self._state_lock, self.postgres_repository.aggregation_transaction() as unit:
-            self._aggregation_uow = unit
+        with self._state_lock:
             try:
-                existing = unit.batch_result(batch_id)
-                if existing:
-                    existing["idempotent_replay"] = True
-                    return existing
-                metrics["state_before"] = {status: unit.count_topics_by_status(status) for status in ("seed", "active", "archived")}
-                for item in normalized:
-                    if unit.content_exists(item.tweet_id):
-                        metrics["deduplicated_count"] += 1
-                        decisions.append({"tweet_id": item.tweet_id, "action": "duplicate", "topic_ids": []})
-                        continue
-                    fingerprint = hashlib.sha256((item.expanded_text + "\x1f" + item.activity_account).encode()).hexdigest()
-                    if not unit.insert_content_item(item=item, fingerprint=fingerprint):
-                        metrics["deduplicated_count"] += 1
-                        continue
-                    claims = prepared_claims.get(item.tweet_id)
-                    if claims is None:
-                        claims = list(self.extractor(item))
-                    metrics["claim_count"] += len(claims)
-                    if not claims:
-                        metrics["ignore_count"] += 1
-                        decisions.append({"tweet_id": item.tweet_id, "action": "ignore", "topic_ids": [], "reason": "no_claim"})
-                        continue
-                    item_topics: set[str] = set()
-                    pending_claims: list[tuple[Claim, list[Candidate]]] = []
-                    for claim in claims:
-                        self._insert_claim(claim, item.created_at)
-                        candidates = self._retrieve_candidates(claim, item, batch_iso)
-                        metrics["candidate_count"] += len(candidates)
-                        if self.resolver and self._needs_candidate_resolution(candidates):
-                            pending_claims.append((claim, candidates))
-                            continue
-                        action, topic_ids, reason, source = self._decide(claim, candidates)
-                        if action == "create_seed":
-                            topic_id = self._create_seed(claim, item, batch_iso)
-                            metrics["create_seed_count"] += 1
-                            topic_ids = {topic_id}
-                        elif action == "attach":
-                            metrics["attach_count"] += 1
-                        elif action == "defer":
-                            metrics["defer_count"] += 1
-                        else:
-                            metrics["ignore_count"] += 1
-                        if action in {"attach", "create_seed"}:
-                            for topic_id in topic_ids:
-                                self._attach_claim(claim, topic_id, candidates, reason, source, item, batch_iso)
-                                affected.add(topic_id)
-                                item_topics.add(topic_id)
-                        decisions.append({"tweet_id": item.tweet_id, "content_item_id": item.content_item_id, "claim_id": claim.claim_id,
-                                          "action": action, "topic_ids": sorted(topic_ids), "candidates": [candidate.as_dict() for candidate in candidates],
-                                          "reason": reason, "decision_source": source})
-                    if pending_claims:
-                        payload = self._candidate_resolution_case(item, claims, pending_claims, batch_iso)
-                        prepared = prepared_resolutions.get(str(payload["case_id"]))
-                        old_payload = prepared.get("payload") if prepared else None
-                        response = prepared.get("response") if prepared else None
-                        valid = bool(old_payload and old_payload["candidate_topic_ids_by_claim"] == payload["candidate_topic_ids_by_claim"] and old_payload["topics"] == payload["topics"])
-                        assignments = response.get("assignments", []) if isinstance(response, dict) else []
-                        by_claim = {str(row.get("claim_id")):row for row in assignments if isinstance(row,dict) and row.get("claim_id")} if isinstance(assignments,list) else {}
-                        expected = {claim.claim_id for claim,_ in pending_claims}
-                        valid = valid and len(by_claim)==len(expected) and set(by_claim)==expected
-                        for claim,_ in pending_claims:
-                            assignment=by_claim.get(claim.claim_id,{})
-                            action=str(assignment.get("action") or "")
-                            if action=="attach" and str(assignment.get("topic_id") or "") in payload["candidate_topic_ids_by_claim"].get(claim.claim_id,[]):
+                with self.postgres_repository.aggregation_transaction() as unit:
+                    self._aggregation_uow = unit
+                    try:
+                        existing = unit.batch_result(batch_id)
+                        if existing:
+                            existing["idempotent_replay"] = True
+                            return existing
+                        metrics["state_before"] = {status: unit.count_topics_by_status(status) for status in ("seed", "active", "archived")}
+                        for item in normalized:
+                            if unit.content_exists(item.tweet_id):
+                                metrics["deduplicated_count"] += 1
+                                decisions.append({"tweet_id": item.tweet_id, "action": "duplicate", "topic_ids": []})
                                 continue
-                            if action=="new_topic" and compact(assignment.get("new_topic_group")):
+                            fingerprint = hashlib.sha256((item.expanded_text + "\x1f" + item.activity_account).encode()).hexdigest()
+                            if not unit.insert_content_item(item=item, fingerprint=fingerprint):
+                                metrics["deduplicated_count"] += 1
                                 continue
-                            valid=False
-                        groups: dict[str,str] = {}
-                        if valid:
-                            for claim,candidates in pending_claims:
-                                assignment=by_claim[claim.claim_id]
-                                action=str(assignment["action"])
-                                group=compact(assignment.get("new_topic_group"))[:64] or None
-                                topic_ids={str(assignment.get("topic_id"))} if action=="attach" else set()
-                                if action=="new_topic":
-                                    topic_id=groups.get(group or "")
-                                    if not topic_id:
-                                        topic_id=self._create_seed(claim,item,batch_iso)
-                                        groups[group or ""]=topic_id
-                                    topic_ids={topic_id}
-                                    action="create_seed"
-                                if action=="attach": metrics["attach_count"]+=1
-                                else: metrics["create_seed_count"]+=1
-                                for topic_id in topic_ids:
-                                    self._attach_claim(claim,topic_id,candidates,compact(assignment.get("reason")) or "Luna 候选话题判断","candidate_resolver",item,batch_iso)
-                                    affected.add(topic_id); item_topics.add(topic_id)
-                                decisions.append({"tweet_id":item.tweet_id,"content_item_id":item.content_item_id,"claim_id":claim.claim_id,"action":action,"topic_ids":sorted(topic_ids),"candidates":[candidate.as_dict() for candidate in candidates],"reason":compact(assignment.get("reason")) or "Luna 候选话题判断","decision_source":"candidate_resolver"})
-                                metrics["candidate_resolver"]["resolved_claims"] += 1
-                                metrics["model_candidate_count"] = metrics.get("model_candidate_count",0)+1
-                        else:
-                            metrics["candidate_resolver"]["fallback_posts"] += 1
-                            for claim,candidates in pending_claims:
-                                action,topic_ids,reason,source=self._decide(claim,candidates)
-                                if action=="create_seed":
-                                    topic_ids={self._create_seed(claim,item,batch_iso)}; metrics["create_seed_count"]+=1
-                                elif action=="attach": metrics["attach_count"]+=1
-                                for topic_id in topic_ids:
-                                    self._attach_claim(claim,topic_id,candidates,f"候选模型不可用或候选快照已变化，沿用确定性结果：{reason}",source,item,batch_iso)
-                                    affected.add(topic_id); item_topics.add(topic_id)
-                                decisions.append({"tweet_id":item.tweet_id,"content_item_id":item.content_item_id,"claim_id":claim.claim_id,"action":action,"topic_ids":sorted(topic_ids),"candidates":[candidate.as_dict() for candidate in candidates],"reason":reason,"decision_source":source})
-                    if item_topics:
-                        metrics.setdefault("item_topic_ids", {})[item.tweet_id] = sorted(item_topics)
-                status_requests = self._refresh_all_topics(batch_iso, topic_ids=affected)
-                metrics["lifecycle_refresh_count"] = status_requests["refreshed_count"]
-                affected.update(status_requests["affected_topic_ids"])
-                metrics["affected_topic_ids"] = sorted(affected)
-                pending_briefs = unit.pending_brief_topic_ids()
-                metrics["brief_deferred_count"] = 0
-                metrics["brief_refresh_requests"] = []
-                if pending_briefs:
-                    metrics["brief_refresh_requests"] = [{"topic_id": topic_id, "brief_status": "deferred", "reason": "postgres_brief_writer_pending"} for topic_id in sorted(pending_briefs)]
-                for decision in decisions:
-                    unit.insert_audit(decision_id=stable_id("decision", batch_id, decision.get("claim_id"), decision.get("tweet_id"), decision.get("action")),
-                                      batch_id=batch_id, decision=decision, created_at=batch_iso)
-                result = {"metrics": metrics, "decisions": decisions, "idempotent_replay": False}
-                unit.insert_batch_result(batch_id=batch_id, batch_time=batch_iso, input_count=len(normalized), committed_at=iso(UTC_NOW()), result=result)
-                metrics["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
-                return result
-            finally:
-                self._aggregation_uow = None
+                            claims = prepared_claims.get(item.tweet_id)
+                            if claims is None:
+                                claims = list(self.extractor(item))
+                            metrics["claim_count"] += len(claims)
+                            if not claims:
+                                metrics["ignore_count"] += 1
+                                decisions.append({"tweet_id": item.tweet_id, "action": "ignore", "topic_ids": [], "reason": "no_claim"})
+                                continue
+                            item_topics: set[str] = set()
+                            pending_claims: list[tuple[Claim, list[Candidate]]] = []
+                            for claim in claims:
+                                self._insert_claim(claim, item.created_at)
+                                candidates = self._retrieve_candidates(claim, item, batch_iso)
+                                metrics["candidate_count"] += len(candidates)
+                                if self.resolver and self._needs_candidate_resolution(candidates):
+                                    pending_claims.append((claim, candidates))
+                                    continue
+                                action, topic_ids, reason, source = self._decide(claim, candidates)
+                                if action == "create_seed":
+                                    topic_id = self._create_seed(claim, item, batch_iso)
+                                    metrics["create_seed_count"] += 1
+                                    topic_ids = {topic_id}
+                                elif action == "attach":
+                                    metrics["attach_count"] += 1
+                                elif action == "defer":
+                                    metrics["defer_count"] += 1
+                                else:
+                                    metrics["ignore_count"] += 1
+                                if action in {"attach", "create_seed"}:
+                                    for topic_id in topic_ids:
+                                        self._attach_claim(claim, topic_id, candidates, reason, source, item, batch_iso)
+                                        affected.add(topic_id)
+                                        item_topics.add(topic_id)
+                                decisions.append({"tweet_id": item.tweet_id, "content_item_id": item.content_item_id, "claim_id": claim.claim_id,
+                                                  "action": action, "topic_ids": sorted(topic_ids), "candidates": [candidate.as_dict() for candidate in candidates],
+                                                  "reason": reason, "decision_source": source})
+                            if pending_claims:
+                                payload = self._candidate_resolution_case(item, claims, pending_claims, batch_iso)
+                                prepared = prepared_resolutions.get(str(payload["case_id"]))
+                                old_payload = prepared.get("payload") if prepared else None
+                                response = prepared.get("response") if prepared else None
+                                valid = bool(old_payload and old_payload["candidate_topic_ids_by_claim"] == payload["candidate_topic_ids_by_claim"] and old_payload["topics"] == payload["topics"])
+                                assignments = response.get("assignments", []) if isinstance(response, dict) else []
+                                by_claim = {str(row.get("claim_id")):row for row in assignments if isinstance(row,dict) and row.get("claim_id")} if isinstance(assignments,list) else {}
+                                expected = {claim.claim_id for claim,_ in pending_claims}
+                                valid = valid and len(by_claim)==len(expected) and set(by_claim)==expected
+                                for claim,_ in pending_claims:
+                                    assignment=by_claim.get(claim.claim_id,{})
+                                    action=str(assignment.get("action") or "")
+                                    if action=="attach" and str(assignment.get("topic_id") or "") in payload["candidate_topic_ids_by_claim"].get(claim.claim_id,[]):
+                                        continue
+                                    if action=="new_topic" and compact(assignment.get("new_topic_group")):
+                                        continue
+                                    valid=False
+                                groups: dict[str,str] = {}
+                                if valid:
+                                    for claim,candidates in pending_claims:
+                                        assignment=by_claim[claim.claim_id]
+                                        action=str(assignment["action"])
+                                        group=compact(assignment.get("new_topic_group"))[:64] or None
+                                        topic_ids={str(assignment.get("topic_id"))} if action=="attach" else set()
+                                        if action=="new_topic":
+                                            topic_id=groups.get(group or "")
+                                            if not topic_id:
+                                                topic_id=self._create_seed(claim,item,batch_iso)
+                                                groups[group or ""]=topic_id
+                                            topic_ids={topic_id}
+                                            action="create_seed"
+                                        if action=="attach": metrics["attach_count"]+=1
+                                        else: metrics["create_seed_count"]+=1
+                                        for topic_id in topic_ids:
+                                            self._attach_claim(claim,topic_id,candidates,compact(assignment.get("reason")) or "Luna 候选话题判断","candidate_resolver",item,batch_iso)
+                                            affected.add(topic_id); item_topics.add(topic_id)
+                                        decisions.append({"tweet_id":item.tweet_id,"content_item_id":item.content_item_id,"claim_id":claim.claim_id,"action":action,"topic_ids":sorted(topic_ids),"candidates":[candidate.as_dict() for candidate in candidates],"reason":compact(assignment.get("reason")) or "Luna 候选话题判断","decision_source":"candidate_resolver"})
+                                        metrics["candidate_resolver"]["resolved_claims"] += 1
+                                        metrics["model_candidate_count"] = metrics.get("model_candidate_count",0)+1
+                                else:
+                                    metrics["candidate_resolver"]["fallback_posts"] += 1
+                                    for claim,candidates in pending_claims:
+                                        action,topic_ids,reason,source=self._decide(claim,candidates)
+                                        if action=="create_seed":
+                                            topic_ids={self._create_seed(claim,item,batch_iso)}; metrics["create_seed_count"]+=1
+                                        elif action=="attach": metrics["attach_count"]+=1
+                                        for topic_id in topic_ids:
+                                            self._attach_claim(claim,topic_id,candidates,f"候选模型不可用或候选快照已变化，沿用确定性结果：{reason}",source,item,batch_iso)
+                                            affected.add(topic_id); item_topics.add(topic_id)
+                                        decisions.append({"tweet_id":item.tweet_id,"content_item_id":item.content_item_id,"claim_id":claim.claim_id,"action":action,"topic_ids":sorted(topic_ids),"candidates":[candidate.as_dict() for candidate in candidates],"reason":reason,"decision_source":source})
+                            if item_topics:
+                                metrics.setdefault("item_topic_ids", {})[item.tweet_id] = sorted(item_topics)
+                        status_requests = self._refresh_all_topics(batch_iso, topic_ids=affected)
+                        metrics["lifecycle_refresh_count"] = status_requests["refreshed_count"]
+                        affected.update(status_requests["affected_topic_ids"])
+                        metrics["affected_topic_ids"] = sorted(affected)
+                        pending_briefs = unit.pending_brief_topic_ids()
+                        metrics["brief_deferred_count"] = 0
+                        metrics["brief_refresh_requests"] = []
+                        if pending_briefs:
+                            metrics["brief_refresh_requests"] = [{"topic_id": topic_id, "brief_status": "deferred", "reason": "postgres_brief_writer_pending"} for topic_id in sorted(pending_briefs)]
+                        for decision in decisions:
+                            unit.insert_audit(decision_id=stable_id("decision", batch_id, decision.get("claim_id"), decision.get("tweet_id"), decision.get("action")),
+                                              batch_id=batch_id, decision=decision, created_at=batch_iso)
+                        result = {"metrics": metrics, "decisions": decisions, "idempotent_replay": False}
+                        unit.insert_batch_result(batch_id=batch_id, batch_time=batch_iso, input_count=len(normalized), committed_at=iso(UTC_NOW()), result=result)
+                        metrics["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
+                        return result
+                    finally:
+                        self._aggregation_uow = None
+            except Exception:
+                # Retrieval state is updated in memory while the transaction is open.
+                # A rollback removes those rows from PostgreSQL, so discard any cache
+                # entries created or mutated during the failed attempt before retrying.
+                if self._retrieval_cache_loaded:
+                    self._reload_retrieval_cache()
+                raise
 
     def _postprocess_batch_postgres(self, result: dict[str, Any], at: str) -> dict[str, Any]:
         """Run review/model work between short native transactions after durable batch writes."""
@@ -2725,15 +2734,20 @@ class TopicAggregator:
         """Recompute participants from support claims, excluding context-only links."""
         if self.postgres_repository is not None:
             with self._state_lock:
-                with self.postgres_repository.aggregation_transaction() as unit:
-                    unit.rebuild_topic_participations(topic_ids=topic_ids)
-                    previous_uow = self._aggregation_uow
-                    self._aggregation_uow = unit
-                    try:
-                        for topic_id in sorted(topic_ids):
-                            self._update_retrieval(topic_id, at)
-                    finally:
-                        self._aggregation_uow = previous_uow
+                try:
+                    with self.postgres_repository.aggregation_transaction() as unit:
+                        unit.rebuild_topic_participations(topic_ids=topic_ids)
+                        previous_uow = self._aggregation_uow
+                        self._aggregation_uow = unit
+                        try:
+                            for topic_id in sorted(topic_ids):
+                                self._update_retrieval(topic_id, at)
+                        finally:
+                            self._aggregation_uow = previous_uow
+                except Exception:
+                    if self._retrieval_cache_loaded:
+                        self._reload_retrieval_cache()
+                    raise
             return
         for topic_id in sorted(topic_ids):
             topic = self.connection.execute("SELECT topic_id FROM topics WHERE topic_id=?", (topic_id,)).fetchone()
@@ -3440,6 +3454,10 @@ class TopicAggregator:
                     requests.append(request)
                     self.postgres_repository.refresh_topic_identity(topic_id=target["topic_id"], at=at)
                     self._update_retrieval(target["topic_id"], at)
+                    with self._state_lock:
+                        cached = self._retrieval_cache.get(source["topic_id"])
+                        if cached:
+                            cached["matching_status"] = "archived"
         return requests
 
     @staticmethod
@@ -3725,10 +3743,11 @@ class TopicAggregator:
             })
 
     def _reload_retrieval_cache(self) -> None:
-        self._retrieval_cache.clear()
-        self._feature_index.clear()
-        self._retrieval_cache_loaded = False
-        self._load_retrieval_cache()
+        with self._state_lock:
+            self._retrieval_cache.clear()
+            self._feature_index.clear()
+            self._retrieval_cache_loaded = False
+            self._load_retrieval_cache()
 
     def _cache_topic(self, topic_id: str, value: dict[str, Any]) -> None:
         with self._state_lock:
@@ -3776,49 +3795,55 @@ class TopicAggregator:
             transitions: dict[str, dict[str, str]] = {}
             affected: set[str] = set()
             with self._state_lock:
-                transaction = nullcontext(self._aggregation_uow) if self._aggregation_uow is not None else self.postgres_repository.aggregation_transaction()
-                with transaction as unit:
-                    rows = unit.topic_state_rows(selected)
-                    for row in rows:
-                        old_status, old_visibility = row["matching_status"], row["visibility"]
-                        topic_id = row["topic_id"]
-                        events = unit.topic_participation_rows(topic_id)
-                        assessment_rows = unit.lifecycle_assessment_rows(topic_id=topic_id, cutoff=current-timedelta(hours=24))
-                        assessment = self._assess_topic_from_rows(assessment_rows)
-                        count_events = [event for event in events if event["activity_account"] in assessment.qualified_accounts] if assessment.qualified_accounts else events
-                        counts = [sum(1 for event in count_events if dt(iso(event["last_participation_at"])) >= current-timedelta(hours=hours)) for hours in (1,6,24)]
-                        latest = max((event["last_participation_at"] for event in events), default=None)
-                        status, visibility = old_status, old_visibility
-                        if old_status == "seed":
-                            if counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies:
-                                status, visibility = "active", "hidden"
-                            elif current >= dt(iso(row["seed_expires_at"])):
+                standalone = self._aggregation_uow is None
+                transaction = self.postgres_repository.aggregation_transaction() if standalone else nullcontext(self._aggregation_uow)
+                try:
+                    with transaction as unit:
+                        rows = unit.topic_state_rows(selected)
+                        for row in rows:
+                            old_status, old_visibility = row["matching_status"], row["visibility"]
+                            topic_id = row["topic_id"]
+                            events = unit.topic_participation_rows(topic_id)
+                            assessment_rows = unit.lifecycle_assessment_rows(topic_id=topic_id, cutoff=current-timedelta(hours=24))
+                            assessment = self._assess_topic_from_rows(assessment_rows)
+                            count_events = [event for event in events if event["activity_account"] in assessment.qualified_accounts] if assessment.qualified_accounts else events
+                            counts = [sum(1 for event in count_events if dt(iso(event["last_participation_at"])) >= current-timedelta(hours=hours)) for hours in (1,6,24)]
+                            latest = max((event["last_participation_at"] for event in events), default=None)
+                            status, visibility = old_status, old_visibility
+                            if old_status == "seed":
+                                if counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies:
+                                    status, visibility = "active", "hidden"
+                                elif current >= dt(iso(row["seed_expires_at"])):
+                                    status, visibility = "archived", "hidden"
+                            elif old_status == "active" and counts[2] < MIN_VISIBLE_PARTICIPANTS:
                                 status, visibility = "archived", "hidden"
-                        elif old_status == "active" and counts[2] < MIN_VISIBLE_PARTICIPANTS:
-                            status, visibility = "archived", "hidden"
-                        velocity = counts[0] / 1.0
-                        hotness = round(counts[0] + counts[1]*0.5 + counts[2]*0.25 + velocity*0.1, 4)
-                        became_hotspot = counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies
-                        if status == "active" and visibility == "visible" and counts[2] >= 6 and (
-                            old_status != "active" or old_visibility != "visible" or int(row["participant_count_24h"] or 0) < 6
-                        ):
-                            unit.enqueue_hot_topic_threshold_alert(topic_id=topic_id,participant_count=counts[2],at=current)
-                        archived_at = at if status == "archived" and old_status != "archived" else row["archived_at"]
-                        edges = [dt(iso(event["last_participation_at"]))+timedelta(hours=hours,microseconds=1) for event in events for hours in (1,6,24)]
-                        edges = [edge for edge in edges if edge > current]
-                        if status == "seed" and dt(iso(row["seed_expires_at"])) > current:
-                            edges.append(dt(iso(row["seed_expires_at"])))
-                        next_refresh = min(edges).isoformat() if status in {"seed","active"} and edges else None
-                        unit.update_topic_lifecycle(topic_id=topic_id,matching_status=status,visibility=visibility,archived_at=archived_at,
-                                                    retention_tier="permanent" if became_hotspot else row["retention_tier"],
-                                                    lifecycle_refresh_at=next_refresh,refreshed_at=at)
-                        unit.update_topic_metrics(topic_id=topic_id,last_participation_at=latest,counts=counts,velocity=velocity,hotness=hotness)
-                        if status != old_status or visibility != old_visibility:
-                            transitions[topic_id] = {"from":f"{old_status}+{old_visibility}","to":f"{status}+{visibility}"}
-                            affected.add(topic_id)
-                        cached = self._retrieval_cache.get(topic_id)
-                        if cached:
-                            cached["matching_status"] = status
+                            velocity = counts[0] / 1.0
+                            hotness = round(counts[0] + counts[1]*0.5 + counts[2]*0.25 + velocity*0.1, 4)
+                            became_hotspot = counts[2] >= MIN_VISIBLE_PARTICIPANTS and assessment.qualifies
+                            if status == "active" and visibility == "visible" and counts[2] >= 6 and (
+                                old_status != "active" or old_visibility != "visible" or int(row["participant_count_24h"] or 0) < 6
+                            ):
+                                unit.enqueue_hot_topic_threshold_alert(topic_id=topic_id,participant_count=counts[2],at=current)
+                            archived_at = at if status == "archived" and old_status != "archived" else row["archived_at"]
+                            edges = [dt(iso(event["last_participation_at"]))+timedelta(hours=hours,microseconds=1) for event in events for hours in (1,6,24)]
+                            edges = [edge for edge in edges if edge > current]
+                            if status == "seed" and dt(iso(row["seed_expires_at"])) > current:
+                                edges.append(dt(iso(row["seed_expires_at"])))
+                            next_refresh = min(edges).isoformat() if status in {"seed","active"} and edges else None
+                            unit.update_topic_lifecycle(topic_id=topic_id,matching_status=status,visibility=visibility,archived_at=archived_at,
+                                                        retention_tier="permanent" if became_hotspot else row["retention_tier"],
+                                                        lifecycle_refresh_at=next_refresh,refreshed_at=at)
+                            unit.update_topic_metrics(topic_id=topic_id,last_participation_at=latest,counts=counts,velocity=velocity,hotness=hotness)
+                            if status != old_status or visibility != old_visibility:
+                                transitions[topic_id] = {"from":f"{old_status}+{old_visibility}","to":f"{status}+{visibility}"}
+                                affected.add(topic_id)
+                            cached = self._retrieval_cache.get(topic_id)
+                            if cached:
+                                cached["matching_status"] = status
+                except Exception:
+                    if standalone and self._retrieval_cache_loaded:
+                        self._reload_retrieval_cache()
+                    raise
                 return {"transitions":transitions,"affected_topic_ids":sorted(affected),"refreshed_count":len(rows)}
         marks = ",".join("?" for _ in selected)
         rows = self.connection.execute(

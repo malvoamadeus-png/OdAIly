@@ -2760,6 +2760,10 @@ class HotTopicService:
             state = self.postgres_repository.prune_transient_state(
                 at=current, retention_hours=TRANSIENT_RETENTION_HOURS, batch_size=100,
             )
+            if self.aggregator and self.aggregator._retrieval_cache_loaded and (
+                state.get("deleted_topics") or state.get("deleted_content_items")
+            ):
+                self.aggregator._reload_retrieval_cache()
             sentiment_snapshots = self.postgres_repository.snapshot_market_sentiment(current)
             with connect_postgres(
                 schema=self.postgres_repository.schema,
