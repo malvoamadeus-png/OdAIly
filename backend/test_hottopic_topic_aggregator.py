@@ -5,7 +5,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from packages.hottopic.topic_aggregator import ContentItem, EventIdentity, ModelBriefWriter, TopicAggregator, TopicAssessment, TopicClaimReviewer, TopicEventMergeReviewer, dt, stable_id
+from packages.hottopic.topic_aggregator import ContentItem, EventIdentity, ModelBriefWriter, TopicAggregator, TopicAssessment, TopicClaimReviewer, TopicEventMergeReviewer, dt, format_hot_topic_threshold_message, stable_id
 
 
 def test_datetime_helper_accepts_postgres_datetime() -> None:
@@ -16,6 +16,9 @@ def test_datetime_helper_accepts_postgres_datetime() -> None:
 def test_hot_topic_threshold_alert_is_once_per_merged_identity_and_claimable(tmp_path: Path) -> None:
     aggregator = TopicAggregator(tmp_path / "threshold.sqlite")
     now = datetime.now(UTC).isoformat()
+    later_seed = "2026-12-29T15:51:36+00:00"
+    unrelated_earlier = "2026-12-29T08:56:10+00:00"
+    first_support = "2026-12-29T09:54:25+00:00"
     session_id = "a" * 32
     try:
         with aggregator.connection:
@@ -23,7 +26,31 @@ def test_hot_topic_threshold_alert_is_once_per_merged_identity_and_claimable(tmp
                 aggregator.connection.execute(
                     "INSERT INTO topics(topic_id,working_title,canonical_subject,core_entities_json,event_or_issue,started_at,first_seen_at,"
                     "seed_expires_at,matching_status,visibility) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (topic_id,title,title,"[]","event",now,now,now,"active","visible"),
+                    (topic_id,title,title,"[]","event",later_seed,later_seed,now,"active","visible"),
+                )
+            for item_id, tweet_id, account, created_at, claim_id, decision in (
+                ("item:unrelated", "101", "noise", unrelated_earlier, "claim:unrelated", "unrelated"),
+                ("item:support", "102", "first_speaker", first_support, "claim:support", "support"),
+            ):
+                aggregator.connection.execute(
+                    "INSERT INTO content_items(content_item_id,tweet_id,activity_account,author,activity_type,content_text,expanded_text,created_at,source_url,metrics_json,references_json,raw_payload_json,fingerprint) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (item_id, tweet_id, account, account, "original", "text", "text", created_at, "https://x.com/i", "{}", "{}", "{}", item_id),
+                )
+                aggregator.connection.execute(
+                    "INSERT INTO claims(claim_id,content_item_id,claim_text,claim_kind,entities_json,action_or_issue,stance,evidence_span,confidence,information_value,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (claim_id, item_id, "text", "reported_fact", "[]", "event", "neutral", "text", 0.8, 0.8, created_at),
+                )
+                aggregator.connection.execute(
+                    "INSERT INTO memberships(membership_id,claim_id,topic_id,thread_id,topic_role,role,match_score,decision_source,decision_reason,created_at) "
+                    "VALUES(?,?,?,NULL,'primary','new_fact',0.9,'test','test',?)",
+                    ("mem:" + claim_id, claim_id, "topic:source", created_at),
+                )
+                aggregator.connection.execute(
+                    "INSERT INTO topic_claim_reviews(claim_id,topic_id,decision,confidence,reason,model,reasoning_effort,input_hash,reviewed_at) "
+                    "VALUES(?,?,?,0.9,'test','m','none','h',?)",
+                    (claim_id, "topic:source", decision, now),
                 )
             aggregator.connection.execute(
                 "INSERT INTO topic_merges(merge_id,source_topic_id,target_topic_id,reason,created_at) VALUES(?,?,?,?,?)",
@@ -36,13 +63,29 @@ def test_hot_topic_threshold_alert_is_once_per_merged_identity_and_claimable(tmp
         assert not aggregator._enqueue_hot_topic_threshold_alert("topic:target",15,alert_at)
         result = aggregator.wechat_threshold_poll({"session_id": session_id, "ready": True})
         assert len(result["items"]) == 1
-        assert result["items"][0]["message"] == "X突然热点：“Merged source title”（讨论人数6）"
+        assert result["items"][0]["message"] == (
+            "X突然热点：Merged source title\n"
+            "讨论人数：6\n"
+            "源头时间：12月29日 17:54"
+        )
         assert aggregator.wechat_threshold_ack({
             "id": result["items"][0]["id"], "session_id": session_id, "ok": True,
         }) == {"acknowledged": True}
         assert aggregator.wechat_threshold_poll({"session_id": session_id, "ready": True}) == {"items": []}
     finally:
         aggregator.close()
+
+
+def test_format_hot_topic_threshold_message_uses_shanghai_time() -> None:
+    assert format_hot_topic_threshold_message(
+        title="$HYPE 遭遇抛压",
+        participant_count=6,
+        source_started_at="2026-12-29T23:05:00+00:00",
+    ) == (
+        "X突然热点：$HYPE 遭遇抛压\n"
+        "讨论人数：6\n"
+        "源头时间：12月30日 07:05"
+    )
 
 
 def test_hot_topic_threshold_alert_fires_on_first_visible_24h_crossing_only(tmp_path: Path, monkeypatch) -> None:
@@ -107,7 +150,7 @@ def test_postgres_threshold_alert_sql_uses_single_recursive_union() -> None:
             if "FROM hottopic_threshold_alerts" in sql:
                 return FakeResult([])
             if "FROM topics t" in sql:
-                return FakeResult([{"working_title": "Working", "title": "Brief Title"}])
+                return FakeResult([{"working_title": "Working", "title": "Brief Title", "source_started_at": datetime(2026, 12, 29, 9, 54, tzinfo=UTC)}])
             return FakeResult([])
 
     uow = HotTopicAggregationUnitOfWork(FakeConnection())
@@ -115,6 +158,9 @@ def test_postgres_threshold_alert_sql_uses_single_recursive_union() -> None:
     cte_sql = next(sql for sql, _ in captured if "WITH RECURSIVE lineage" in sql)
     assert cte_sql.upper().count(" UNION ") == 1
     assert "CASE WHEN m.source_topic_id=l.topic_id THEN m.target_topic_id ELSE m.source_topic_id END" in cte_sql
+    insert_sql, insert_params = next((sql, params) for sql, params in captured if "INSERT INTO hottopic_threshold_alerts" in sql)
+    assert "source_started_at" in insert_sql
+    assert insert_params is not None and insert_params[4] == datetime(2026, 12, 29, 9, 54, tzinfo=UTC)
 
 
 def test_postgres_batch_rollback_reloads_retrieval_cache_unit(tmp_path: Path, monkeypatch) -> None:

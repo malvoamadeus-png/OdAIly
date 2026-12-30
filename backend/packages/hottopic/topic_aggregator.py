@@ -141,6 +141,24 @@ def dt(value: str | datetime) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def format_hot_topic_threshold_message(
+    *,
+    title: str,
+    participant_count: int,
+    source_started_at: datetime | str | None = None,
+) -> str:
+    from packages.common.time_utils import SHANGHAI_TZ
+
+    lines = [
+        f"X突然热点：{title}",
+        f"讨论人数：{int(participant_count)}",
+    ]
+    if source_started_at is not None and str(source_started_at).strip():
+        origin = dt(source_started_at).astimezone(SHANGHAI_TZ)
+        lines.append(f"源头时间：{origin.month}月{origin.day}日 {origin.hour:02d}:{origin.minute:02d}")
+    return "\n".join(lines)
+
+
 def stable_id(prefix: str, *parts: object, length: int = 16) -> str:
     material = "\x1f".join(str(part) for part in parts)
     return f"{prefix}-{hashlib.sha1(material.encode('utf-8')).hexdigest()[:length]}"
@@ -524,6 +542,7 @@ CREATE TABLE IF NOT EXISTS topic_merges (
 CREATE INDEX IF NOT EXISTS idx_topic_merge_target ON topic_merges(target_topic_id);
 CREATE TABLE IF NOT EXISTS hottopic_threshold_alerts (
   alert_id TEXT PRIMARY KEY,topic_id TEXT NOT NULL,title TEXT NOT NULL,participant_count INTEGER NOT NULL,
+  source_started_at TEXT,
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','sent','failed')),
   session_id TEXT,note TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL
 );
@@ -638,6 +657,7 @@ class TopicAggregator:
             self._migrate_lifecycle_refresh_schema()
             self._migrate_topic_evidence()
             self._migrate_topic_claim_reviews()
+            self._migrate_threshold_alerts()
         self._retrieval_cache: dict[str, dict[str, Any]] = {}
         self._feature_index: defaultdict[str, set[str]] = defaultdict(set)
         self._retrieval_cache_loaded = False
@@ -778,6 +798,13 @@ class TopicAggregator:
                 "CREATE INDEX IF NOT EXISTS idx_topic_claim_reviews_topic "
                 "ON topic_claim_reviews(topic_id, decision)"
             )
+
+    def _migrate_threshold_alerts(self) -> None:
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(hottopic_threshold_alerts)")}
+        if not columns or "source_started_at" in columns:
+            return
+        with self.connection:
+            self.connection.execute("ALTER TABLE hottopic_threshold_alerts ADD COLUMN source_started_at TEXT")
 
     def close(self) -> None:
         if self.connection is not None:
@@ -3935,7 +3962,14 @@ class TopicAggregator:
         ).fetchone():
             return False
         topic = self.connection.execute(
-            "SELECT t.working_title,b.title FROM topics t LEFT JOIN brief_revisions b ON b.topic_id=t.topic_id "
+            "SELECT t.working_title,b.title,COALESCE("
+            "(SELECT MIN(ci.created_at) FROM memberships m "
+            "JOIN claims cl ON cl.claim_id=m.claim_id "
+            "JOIN content_items ci ON ci.content_item_id=cl.content_item_id "
+            "LEFT JOIN topic_claim_reviews r ON r.claim_id=m.claim_id AND r.topic_id=m.topic_id "
+            "WHERE m.topic_id=t.topic_id AND m.superseded_by IS NULL AND COALESCE(r.decision,'support')='support'), "
+            "t.first_seen_at,t.started_at) AS source_started_at "
+            "FROM topics t LEFT JOIN brief_revisions b ON b.topic_id=t.topic_id "
             "AND b.revision=(SELECT MAX(x.revision) FROM brief_revisions x WHERE x.topic_id=t.topic_id) "
             "WHERE t.topic_id=?", (topic_id,),
         ).fetchone()
@@ -3945,8 +3979,8 @@ class TopicAggregator:
         if not title:
             return False
         self.connection.execute(
-            "INSERT INTO hottopic_threshold_alerts(alert_id,topic_id,title,participant_count,created_at) VALUES(?,?,?,?,?)",
-            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),at),
+            "INSERT INTO hottopic_threshold_alerts(alert_id,topic_id,title,participant_count,source_started_at,created_at) VALUES(?,?,?,?,?,?)",
+            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),topic["source_started_at"],at),
         )
         return True
 
@@ -3967,12 +4001,29 @@ class TopicAggregator:
             row = self.connection.execute(
                 "UPDATE hottopic_threshold_alerts SET status='claimed',session_id=? WHERE alert_id=("
                 "SELECT alert_id FROM hottopic_threshold_alerts WHERE status='pending' AND created_at>=? "
-                "ORDER BY created_at,alert_id LIMIT 1) RETURNING alert_id,title,participant_count",
+                "ORDER BY created_at,alert_id LIMIT 1) RETURNING alert_id,topic_id,title,participant_count,source_started_at",
                 (session_id,session["started_at"]),
             ).fetchone()
             if not row:
                 return {"items": []}
-            return {"items": [{"id": row["alert_id"], "message": f"X突然热点：“{row['title']}”（讨论人数{row['participant_count']}）"}]}
+            source_started_at = row["source_started_at"]
+            if not source_started_at:
+                fallback = self.connection.execute(
+                    "SELECT COALESCE("
+                    "(SELECT MIN(ci.created_at) FROM memberships m "
+                    "JOIN claims cl ON cl.claim_id=m.claim_id "
+                    "JOIN content_items ci ON ci.content_item_id=cl.content_item_id "
+                    "LEFT JOIN topic_claim_reviews r ON r.claim_id=m.claim_id AND r.topic_id=m.topic_id "
+                    "WHERE m.topic_id=t.topic_id AND m.superseded_by IS NULL AND COALESCE(r.decision,'support')='support'), "
+                    "t.first_seen_at,t.started_at) AS source_started_at FROM topics t WHERE t.topic_id=?",
+                    (row["topic_id"],),
+                ).fetchone()
+                source_started_at = fallback["source_started_at"] if fallback else None
+            return {"items": [{"id": row["alert_id"], "message": format_hot_topic_threshold_message(
+                title=str(row["title"]),
+                participant_count=int(row["participant_count"]),
+                source_started_at=source_started_at,
+            )}]}
 
     def wechat_threshold_ack(self, payload: dict[str, Any]) -> dict[str, bool]:
         alert_id = str(payload.get("id") or "")

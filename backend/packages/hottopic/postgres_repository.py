@@ -125,7 +125,14 @@ class HotTopicAggregationUnitOfWork:
         ).fetchone():
             return False
         topic = self.connection.execute(
-            "SELECT t.working_title,b.title FROM topics t LEFT JOIN LATERAL ("
+            "SELECT t.working_title,b.title,COALESCE("
+            "(SELECT MIN(ci.created_at) FROM memberships m "
+            "JOIN claims cl ON cl.claim_id=m.claim_id "
+            "JOIN content_items ci ON ci.content_item_id=cl.content_item_id "
+            "LEFT JOIN topic_claim_reviews r ON r.claim_id=m.claim_id AND r.topic_id=m.topic_id "
+            "WHERE m.topic_id=t.topic_id AND m.superseded_by IS NULL AND COALESCE(r.decision,'support')='support'), "
+            "t.first_seen_at,t.started_at) AS source_started_at "
+            "FROM topics t LEFT JOIN LATERAL ("
             "SELECT title FROM brief_revisions WHERE topic_id=t.topic_id ORDER BY revision DESC LIMIT 1) b ON true "
             "WHERE t.topic_id=%s", (topic_id,),
         ).fetchone()
@@ -135,8 +142,9 @@ class HotTopicAggregationUnitOfWork:
         if not title:
             return False
         self.connection.execute(
-            "INSERT INTO hottopic_threshold_alerts(alert_id,topic_id,title,participant_count,created_at) VALUES(%s,%s,%s,%s,%s)",
-            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),at),
+            "INSERT INTO hottopic_threshold_alerts(alert_id,topic_id,title,participant_count,source_started_at,created_at) "
+            "VALUES(%s,%s,%s,%s,%s,%s)",
+            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),topic["source_started_at"],at),
         )
         return True
 
@@ -982,11 +990,30 @@ class HotTopicPostgresRepository:
                     "WITH due AS (SELECT alert_id FROM hottopic_threshold_alerts WHERE status='pending' AND created_at>=%s "
                     "ORDER BY created_at,alert_id FOR UPDATE SKIP LOCKED LIMIT 1) "
                     "UPDATE hottopic_threshold_alerts a SET status='claimed',session_id=%s FROM due WHERE a.alert_id=due.alert_id "
-                    "RETURNING a.alert_id,a.title,a.participant_count", (session["started_at"],session_id),
+                    "RETURNING a.alert_id,a.topic_id,a.title,a.participant_count,a.source_started_at", (session["started_at"],session_id),
                 ).fetchone()
                 if not row:
                     return {"items": []}
-                message = f"X突然热点：“{row['title']}”（讨论人数{row['participant_count']}）"
+                source_started_at = row["source_started_at"]
+                if source_started_at is None:
+                    fallback = connection.execute(
+                        "SELECT COALESCE("
+                        "(SELECT MIN(ci.created_at) FROM memberships m "
+                        "JOIN claims cl ON cl.claim_id=m.claim_id "
+                        "JOIN content_items ci ON ci.content_item_id=cl.content_item_id "
+                        "LEFT JOIN topic_claim_reviews r ON r.claim_id=m.claim_id AND r.topic_id=m.topic_id "
+                        "WHERE m.topic_id=t.topic_id AND m.superseded_by IS NULL AND COALESCE(r.decision,'support')='support'), "
+                        "t.first_seen_at,t.started_at) AS source_started_at FROM topics t WHERE t.topic_id=%s",
+                        (row["topic_id"],),
+                    ).fetchone()
+                    source_started_at = fallback["source_started_at"] if fallback else None
+                from .topic_aggregator import format_hot_topic_threshold_message
+
+                message = format_hot_topic_threshold_message(
+                    title=str(row["title"]),
+                    participant_count=int(row["participant_count"]),
+                    source_started_at=source_started_at,
+                )
                 return {"items": [{"id": row["alert_id"], "message": message}]}
 
     def wechat_threshold_ack(self, payload: dict[str, Any]) -> dict[str, bool]:

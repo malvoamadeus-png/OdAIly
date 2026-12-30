@@ -434,9 +434,20 @@ def initialize_hottopic_schema(*, schema: str = "hottopic", settings: PostgresSe
             sha256(threshold_alert_sql.encode("utf-8")).hexdigest(),
             lambda conn: conn.execute(threshold_alert_sql),
         )
+        threshold_alert_source_time_sql = """
+        ALTER TABLE hottopic_threshold_alerts ADD COLUMN IF NOT EXISTS source_started_at timestamptz;
+        """
+        threshold_alert_source_time_migration = PostgresMigration(
+            7, "hottopic_threshold_alert_source_time",
+            sha256(threshold_alert_source_time_sql.encode("utf-8")).hexdigest(),
+            lambda conn: conn.execute(threshold_alert_source_time_sql),
+        )
         versions = apply_schema_migrations(
             connection, schema=schema, component="hottopic",
-            migrations=(migration, lease_migration, retention_indexes_migration, account_audit_migration, source_discovery_migration, threshold_alert_migration),
+            migrations=(
+                migration, lease_migration, retention_indexes_migration, account_audit_migration,
+                source_discovery_migration, threshold_alert_migration, threshold_alert_source_time_migration,
+            ),
             settings=settings,
         )
         return versions

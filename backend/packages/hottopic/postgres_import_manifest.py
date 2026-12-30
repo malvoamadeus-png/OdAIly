@@ -97,7 +97,7 @@ HOT_TOPIC_TIMESTAMP_COLUMNS: dict[str, frozenset[str]] = {
     "brief_revisions": frozenset({"generated_at"}),
     "decision_audit": frozenset({"created_at"}),
     "topic_merges": frozenset({"created_at"}),
-    "hottopic_threshold_alerts": frozenset({"created_at"}),
+    "hottopic_threshold_alerts": frozenset({"created_at", "source_started_at"}),
     "hottopic_threshold_wechat_sessions": frozenset({"started_at", "last_seen_at"}),
     "topic_pair_reviews": frozenset({"reviewed_at", "next_attempt_at"}),
     "topic_claim_reviews": frozenset({"reviewed_at"}),

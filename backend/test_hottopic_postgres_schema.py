@@ -44,7 +44,7 @@ def test_hottopic_and_investment_schemas_apply_in_dependency_order(postgres_sett
     from packages.hottopic.postgres_schema import initialize_hottopic_schema
     from packages.investment_leads.postgres_schema import initialize_investment_leads_schema
 
-    assert initialize_hottopic_schema(schema=hottopic_schema, settings=postgres_settings) == (1, 2, 3, 4, 5, 6)
+    assert initialize_hottopic_schema(schema=hottopic_schema, settings=postgres_settings) == (1, 2, 3, 4, 5, 6, 7)
     assert initialize_hottopic_schema(schema=hottopic_schema, settings=postgres_settings) == ()
     assert initialize_investment_leads_schema(schema=hottopic_schema, settings=postgres_settings) == (1, 2, 3, 4, 5)
     assert initialize_investment_leads_schema(schema=hottopic_schema, settings=postgres_settings) == ()
@@ -1033,7 +1033,9 @@ def test_postgres_hot_topic_threshold_alert_lineage_write_brief_and_poll_ack(pos
 
     repository = HotTopicPostgresRepository(schema=hottopic_schema, settings=postgres_settings)
     repository.initialize()
-    now = datetime.now(UTC)
+    now = datetime(2026, 12, 29, 15, 51, 36, tzinfo=UTC)
+    first_support_at = datetime(2026, 12, 29, 9, 54, 25, tzinfo=UTC)
+    unrelated_earlier_at = datetime(2026, 12, 29, 8, 56, 10, tzinfo=UTC)
     session_id = "b" * 32
     with connect_postgres(schema=hottopic_schema, application_name="odaily-threshold-alert-test", settings=postgres_settings) as conn:
         with conn.transaction():
@@ -1049,6 +1051,30 @@ def test_postgres_hot_topic_threshold_alert_lineage_write_brief_and_poll_ack(pos
                     "started_at,first_seen_at,seed_expires_at,matching_status,visibility,participant_count_24h) "
                     "VALUES(%s,%s,%s,'[]','event',%s,%s,%s,'active',%s,%s)",
                     (topic_id, title, title, now, now, now + timedelta(days=1), visibility, count24),
+                )
+            for item_id, tweet_id, account, created_at, claim_id, decision in (
+                ("item:unrelated", "101", "noise", unrelated_earlier_at, "claim:unrelated", "unrelated"),
+                ("item:support", "102", "first_speaker", first_support_at, "claim:support", "support"),
+            ):
+                conn.execute(
+                    "INSERT INTO content_items(content_item_id,tweet_id,activity_account,author,activity_type,content_text,expanded_text,created_at,source_url,metrics_json,references_json,raw_payload_json,fingerprint) "
+                    "VALUES(%s,%s,%s,%s,'original','text','text',%s,'https://x.com/i','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,%s)",
+                    (item_id, tweet_id, account, account, created_at, item_id),
+                )
+                conn.execute(
+                    "INSERT INTO claims(claim_id,content_item_id,claim_text,claim_kind,entities_json,action_or_issue,stance,evidence_span,confidence,information_value,created_at) "
+                    "VALUES(%s,%s,'text','reported_fact','[]'::jsonb,'event','neutral','text',0.8,0.8,%s)",
+                    (claim_id, item_id, created_at),
+                )
+                conn.execute(
+                    "INSERT INTO memberships(membership_id,claim_id,topic_id,thread_id,topic_role,role,match_score,decision_source,decision_reason,created_at) "
+                    "VALUES(%s,%s,'topic:a',NULL,'primary','new_fact',0.9,'test','test',%s)",
+                    ("mem:" + claim_id, claim_id, created_at),
+                )
+                conn.execute(
+                    "INSERT INTO topic_claim_reviews(claim_id,topic_id,decision,confidence,reason,model,reasoning_effort,input_hash,reviewed_at) "
+                    "VALUES(%s,'topic:a',%s,0.9,'test','m','none','h',%s)",
+                    (claim_id, decision, now),
                 )
             for merge_id, src, dst in (
                 ("merge:ab", "topic:a", "topic:b"),
@@ -1078,12 +1104,20 @@ def test_postgres_hot_topic_threshold_alert_lineage_write_brief_and_poll_ack(pos
 
     first = repository.wechat_threshold_poll({"session_id": session_id, "ready": True})
     assert len(first["items"]) == 1
-    assert first["items"][0]["message"] == "X突然热点：“Source A title”（讨论人数6）"
+    assert first["items"][0]["message"] == (
+        "X突然热点：Source A title\n"
+        "讨论人数：6\n"
+        "源头时间：12月29日 17:54"
+    )
     assert repository.wechat_threshold_ack({"id": first["items"][0]["id"], "session_id": session_id, "ok": True}) == {"acknowledged": True}
 
     second = repository.wechat_threshold_poll({"session_id": session_id, "ready": True})
     assert len(second["items"]) == 1
-    assert second["items"][0]["message"] == "X突然热点：“Visible Fresh Title”（讨论人数6）"
+    assert second["items"][0]["message"] == (
+        "X突然热点：Visible Fresh Title\n"
+        "讨论人数：6\n"
+        "源头时间：12月29日 23:51"
+    )
     assert repository.wechat_threshold_ack({"id": second["items"][0]["id"], "session_id": session_id, "ok": True}) == {"acknowledged": True}
     assert repository.wechat_threshold_poll({"session_id": session_id, "ready": True}) == {"items": []}
 
