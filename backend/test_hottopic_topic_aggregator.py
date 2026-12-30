@@ -14,11 +14,16 @@ def test_datetime_helper_accepts_postgres_datetime() -> None:
 
 
 def test_hot_topic_threshold_alert_is_once_per_merged_identity_and_claimable(tmp_path: Path) -> None:
+    from packages.common.time_utils import SHANGHAI_TZ
+
     aggregator = TopicAggregator(tmp_path / "threshold.sqlite")
-    now = datetime.now(UTC).isoformat()
-    later_seed = "2026-12-29T15:51:36+00:00"
-    unrelated_earlier = "2026-12-29T08:56:10+00:00"
-    first_support = "2026-12-29T09:54:25+00:00"
+    now_dt = datetime.now(UTC)
+    now = now_dt.isoformat()
+    later_seed = (now_dt - timedelta(minutes=10)).isoformat()
+    unrelated_earlier = (now_dt - timedelta(hours=4)).isoformat()
+    first_support_dt = now_dt - timedelta(minutes=45)
+    first_support = first_support_dt.isoformat()
+    expected_origin = first_support_dt.astimezone(SHANGHAI_TZ)
     session_id = "a" * 32
     try:
         with aggregator.connection:
@@ -66,11 +71,51 @@ def test_hot_topic_threshold_alert_is_once_per_merged_identity_and_claimable(tmp
         assert result["items"][0]["message"] == (
             "X突然热点：Merged source title\n"
             "讨论人数：6\n"
-            "源头时间：12月29日 17:54"
+            f"源头时间：{expected_origin.month}月{expected_origin.day}日 {expected_origin.hour:02d}:{expected_origin.minute:02d}"
         )
         assert aggregator.wechat_threshold_ack({
             "id": result["items"][0]["id"], "session_id": session_id, "ok": True,
         }) == {"acknowledged": True}
+        assert aggregator.wechat_threshold_poll({"session_id": session_id, "ready": True}) == {"items": []}
+    finally:
+        aggregator.close()
+
+
+def test_hot_topic_threshold_alert_skips_when_source_older_than_two_hours(tmp_path: Path) -> None:
+    aggregator = TopicAggregator(tmp_path / "threshold-age.sqlite")
+    now_dt = datetime.now(UTC)
+    now = now_dt.isoformat()
+    stale_origin = (now_dt - timedelta(hours=2, minutes=1)).isoformat()
+    boundary_origin = (now_dt - timedelta(hours=2)).isoformat()
+    session_id = "c" * 32
+    try:
+        with aggregator.connection:
+            for topic_id, title, origin in (
+                ("topic:stale", "Stale topic", stale_origin),
+                ("topic:boundary", "Boundary topic", boundary_origin),
+                ("topic:expired_pending", "Expired pending topic", stale_origin),
+            ):
+                aggregator.connection.execute(
+                    "INSERT INTO topics(topic_id,working_title,canonical_subject,core_entities_json,event_or_issue,started_at,first_seen_at,"
+                    "seed_expires_at,matching_status,visibility) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (topic_id, title, title, "[]", "event", origin, origin, now, "active", "visible"),
+                )
+
+        assert aggregator.wechat_threshold_poll({"session_id": session_id, "ready": False}) == {"items": []}
+        assert not aggregator._enqueue_hot_topic_threshold_alert("topic:stale", 6, now)
+        assert aggregator._enqueue_hot_topic_threshold_alert("topic:boundary", 6, now)
+
+        # Even if a pending row already existed with an expired source_started_at, poll skips it.
+        with aggregator.connection:
+            aggregator.connection.execute(
+                "INSERT INTO hottopic_threshold_alerts(alert_id,topic_id,title,participant_count,source_started_at,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                ("alert:stale-pending", "topic:expired_pending", "Expired pending topic", 6, stale_origin, datetime.now(UTC).isoformat()),
+            )
+            aggregator.connection.execute(
+                "UPDATE hottopic_threshold_alerts SET source_started_at=? WHERE topic_id='topic:boundary'",
+                (stale_origin,),
+            )
         assert aggregator.wechat_threshold_poll({"session_id": session_id, "ready": True}) == {"items": []}
     finally:
         aggregator.close()
@@ -142,7 +187,14 @@ def test_postgres_threshold_alert_sql_uses_single_recursive_union() -> None:
         def fetchone(self) -> dict[str, object] | None:
             return self._rows[0] if self._rows else None
 
+    now_at = datetime(2026, 12, 29, 10, 30, tzinfo=UTC)
+    fresh_origin = datetime(2026, 12, 29, 9, 54, tzinfo=UTC)
+    stale_origin = datetime(2026, 12, 29, 8, 29, tzinfo=UTC)
+
     class FakeConnection:
+        def __init__(self, origin: datetime) -> None:
+            self.origin = origin
+
         def execute(self, sql: str, params=None):
             captured.append((sql, params))
             if "WITH RECURSIVE lineage" in sql:
@@ -150,17 +202,22 @@ def test_postgres_threshold_alert_sql_uses_single_recursive_union() -> None:
             if "FROM hottopic_threshold_alerts" in sql:
                 return FakeResult([])
             if "FROM topics t" in sql:
-                return FakeResult([{"working_title": "Working", "title": "Brief Title", "source_started_at": datetime(2026, 12, 29, 9, 54, tzinfo=UTC)}])
+                return FakeResult([{"working_title": "Working", "title": "Brief Title", "source_started_at": self.origin}])
             return FakeResult([])
 
-    uow = HotTopicAggregationUnitOfWork(FakeConnection())
-    assert uow.enqueue_hot_topic_threshold_alert(topic_id="topic:a", participant_count=6, at=datetime.now(UTC))
+    uow = HotTopicAggregationUnitOfWork(FakeConnection(fresh_origin))
+    assert uow.enqueue_hot_topic_threshold_alert(topic_id="topic:a", participant_count=6, at=now_at)
     cte_sql = next(sql for sql, _ in captured if "WITH RECURSIVE lineage" in sql)
     assert cte_sql.upper().count(" UNION ") == 1
     assert "CASE WHEN m.source_topic_id=l.topic_id THEN m.target_topic_id ELSE m.source_topic_id END" in cte_sql
     insert_sql, insert_params = next((sql, params) for sql, params in captured if "INSERT INTO hottopic_threshold_alerts" in sql)
     assert "source_started_at" in insert_sql
-    assert insert_params is not None and insert_params[4] == datetime(2026, 12, 29, 9, 54, tzinfo=UTC)
+    assert insert_params is not None and insert_params[4] == fresh_origin
+
+    captured.clear()
+    stale_uow = HotTopicAggregationUnitOfWork(FakeConnection(stale_origin))
+    assert not stale_uow.enqueue_hot_topic_threshold_alert(topic_id="topic:a", participant_count=6, at=now_at)
+    assert not any("INSERT INTO hottopic_threshold_alerts" in sql for sql, _ in captured)
 
 
 def test_postgres_batch_rollback_reloads_retrieval_cache_unit(tmp_path: Path, monkeypatch) -> None:

@@ -1031,26 +1031,30 @@ def test_postgres_hot_topic_threshold_alert_lineage_write_brief_and_poll_ack(pos
     from packages.common.pg_native import connect_postgres
     from packages.hottopic.postgres_repository import HotTopicPostgresRepository
 
+    from packages.common.time_utils import SHANGHAI_TZ
+
     repository = HotTopicPostgresRepository(schema=hottopic_schema, settings=postgres_settings)
     repository.initialize()
-    now = datetime(2026, 12, 29, 15, 51, 36, tzinfo=UTC)
-    first_support_at = datetime(2026, 12, 29, 9, 54, 25, tzinfo=UTC)
-    unrelated_earlier_at = datetime(2026, 12, 29, 8, 56, 10, tzinfo=UTC)
+    now = datetime.now(UTC) - timedelta(minutes=10)
+    first_support_at = datetime.now(UTC) - timedelta(minutes=45)
+    unrelated_earlier_at = datetime.now(UTC) - timedelta(hours=4)
+    stale_origin_at = datetime.now(UTC) - timedelta(hours=2, minutes=5)
     session_id = "b" * 32
     with connect_postgres(schema=hottopic_schema, application_name="odaily-threshold-alert-test", settings=postgres_settings) as conn:
         with conn.transaction():
-            for topic_id, title, visibility, count24 in (
-                ("topic:a", "Source A title", "visible", 6),
-                ("topic:b", "Mid B title", "visible", 7),
-                ("topic:c", "Sibling C title", "visible", 8),
-                ("topic:d", "Target D title", "visible", 9),
-                ("topic:fresh", "Working fresh title", "hidden", 6),
+            for topic_id, title, visibility, count24, started in (
+                ("topic:a", "Source A title", "visible", 6, now),
+                ("topic:b", "Mid B title", "visible", 7, now),
+                ("topic:c", "Sibling C title", "visible", 8, now),
+                ("topic:d", "Target D title", "visible", 9, now),
+                ("topic:fresh", "Working fresh title", "hidden", 6, now),
+                ("topic:stale", "Stale title", "visible", 6, stale_origin_at),
             ):
                 conn.execute(
                     "INSERT INTO topics(topic_id,working_title,canonical_subject,core_entities_json,event_or_issue,"
                     "started_at,first_seen_at,seed_expires_at,matching_status,visibility,participant_count_24h) "
                     "VALUES(%s,%s,%s,'[]','event',%s,%s,%s,'active',%s,%s)",
-                    (topic_id, title, title, now, now, now + timedelta(days=1), visibility, count24),
+                    (topic_id, title, title, started, started, started + timedelta(days=1), visibility, count24),
                 )
             for item_id, tweet_id, account, created_at, claim_id, decision in (
                 ("item:unrelated", "101", "noise", unrelated_earlier_at, "claim:unrelated", "unrelated"),
@@ -1090,6 +1094,7 @@ def test_postgres_hot_topic_threshold_alert_lineage_write_brief_and_poll_ack(pos
     assert repository.wechat_threshold_poll({"session_id": session_id, "ready": False}) == {"items": []}
     alert_at = datetime.now(UTC) + timedelta(seconds=1)
     with repository.aggregation_transaction() as unit:
+        assert not unit.enqueue_hot_topic_threshold_alert(topic_id="topic:stale", participant_count=6, at=alert_at)
         assert unit.enqueue_hot_topic_threshold_alert(topic_id="topic:a", participant_count=6, at=alert_at)
         assert not unit.enqueue_hot_topic_threshold_alert(topic_id="topic:b", participant_count=7, at=alert_at)
         assert not unit.enqueue_hot_topic_threshold_alert(topic_id="topic:c", participant_count=8, at=alert_at)
@@ -1102,12 +1107,14 @@ def test_postgres_hot_topic_threshold_alert_lineage_write_brief_and_poll_ack(pos
         generated_at=alert_at + timedelta(seconds=1), generation_reason="became_visible",
     )
 
+    first_local = first_support_at.astimezone(SHANGHAI_TZ)
+    fresh_local = now.astimezone(SHANGHAI_TZ)
     first = repository.wechat_threshold_poll({"session_id": session_id, "ready": True})
     assert len(first["items"]) == 1
     assert first["items"][0]["message"] == (
         "X突然热点：Source A title\n"
         "讨论人数：6\n"
-        "源头时间：12月29日 17:54"
+        f"源头时间：{first_local.month}月{first_local.day}日 {first_local.hour:02d}:{first_local.minute:02d}"
     )
     assert repository.wechat_threshold_ack({"id": first["items"][0]["id"], "session_id": session_id, "ok": True}) == {"acknowledged": True}
 
@@ -1116,7 +1123,7 @@ def test_postgres_hot_topic_threshold_alert_lineage_write_brief_and_poll_ack(pos
     assert second["items"][0]["message"] == (
         "X突然热点：Visible Fresh Title\n"
         "讨论人数：6\n"
-        "源头时间：12月29日 23:51"
+        f"源头时间：{fresh_local.month}月{fresh_local.day}日 {fresh_local.hour:02d}:{fresh_local.minute:02d}"
     )
     assert repository.wechat_threshold_ack({"id": second["items"][0]["id"], "session_id": session_id, "ok": True}) == {"acknowledged": True}
     assert repository.wechat_threshold_poll({"session_id": session_id, "ready": True}) == {"items": []}

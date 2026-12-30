@@ -141,6 +141,9 @@ def dt(value: str | datetime) -> datetime:
     return parsed.astimezone(UTC)
 
 
+HOT_TOPIC_THRESHOLD_MAX_SOURCE_AGE = timedelta(hours=2)
+
+
 def format_hot_topic_threshold_message(
     *,
     title: str,
@@ -3975,12 +3978,15 @@ class TopicAggregator:
         ).fetchone()
         if not topic:
             return False
+        source_started_at = topic["source_started_at"]
+        if source_started_at and dt(at) - dt(source_started_at) > HOT_TOPIC_THRESHOLD_MAX_SOURCE_AGE:
+            return False
         title = str(topic["title"] or topic["working_title"] or "").strip()
         if not title:
             return False
         self.connection.execute(
             "INSERT INTO hottopic_threshold_alerts(alert_id,topic_id,title,participant_count,source_started_at,created_at) VALUES(?,?,?,?,?,?)",
-            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),topic["source_started_at"],at),
+            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),source_started_at,at),
         )
         return True
 
@@ -3988,7 +3994,9 @@ class TopicAggregator:
         session_id = str(payload.get("session_id") or "")
         if len(session_id) != 32 or any(char not in "0123456789abcdef" for char in session_id):
             raise ValueError("无效会话")
-        now = iso(UTC_NOW())
+        now_dt = UTC_NOW()
+        now = iso(now_dt)
+        fresh_cutoff = iso(now_dt - HOT_TOPIC_THRESHOLD_MAX_SOURCE_AGE)
         with self._state_lock, self.connection:
             session = self.connection.execute(
                 "INSERT INTO hottopic_threshold_wechat_sessions(session_id,started_at,last_seen_at) VALUES(?,?,?) "
@@ -4001,8 +4009,9 @@ class TopicAggregator:
             row = self.connection.execute(
                 "UPDATE hottopic_threshold_alerts SET status='claimed',session_id=? WHERE alert_id=("
                 "SELECT alert_id FROM hottopic_threshold_alerts WHERE status='pending' AND created_at>=? "
+                "AND (source_started_at IS NULL OR source_started_at>=?) "
                 "ORDER BY created_at,alert_id LIMIT 1) RETURNING alert_id,topic_id,title,participant_count,source_started_at",
-                (session_id,session["started_at"]),
+                (session_id,session["started_at"],fresh_cutoff),
             ).fetchone()
             if not row:
                 return {"items": []}
@@ -4019,6 +4028,12 @@ class TopicAggregator:
                     (row["topic_id"],),
                 ).fetchone()
                 source_started_at = fallback["source_started_at"] if fallback else None
+            if source_started_at and now_dt - dt(source_started_at) > HOT_TOPIC_THRESHOLD_MAX_SOURCE_AGE:
+                self.connection.execute(
+                    "UPDATE hottopic_threshold_alerts SET status='failed',note=? WHERE alert_id=? AND session_id=? AND status='claimed'",
+                    ("skipped: source_started_at exceeded 2h", row["alert_id"], session_id),
+                )
+                return {"items": []}
             return {"items": [{"id": row["alert_id"], "message": format_hot_topic_threshold_message(
                 title=str(row["title"]),
                 participant_count=int(row["participant_count"]),

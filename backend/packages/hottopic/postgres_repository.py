@@ -30,6 +30,9 @@ from packages.x_agent.account_audit import (
 )
 
 
+HOT_TOPIC_THRESHOLD_MAX_SOURCE_AGE = timedelta(hours=2)
+
+
 class HotTopicAggregationUnitOfWork:
     """Transaction-scoped native aggregation operations."""
 
@@ -138,13 +141,16 @@ class HotTopicAggregationUnitOfWork:
         ).fetchone()
         if not topic:
             return False
+        source_started_at = topic["source_started_at"]
+        if source_started_at is not None and _utc_datetime(at) - _utc_datetime(source_started_at) > HOT_TOPIC_THRESHOLD_MAX_SOURCE_AGE:
+            return False
         title = str(topic["title"] or topic["working_title"] or "").strip()
         if not title:
             return False
         self.connection.execute(
             "INSERT INTO hottopic_threshold_alerts(alert_id,topic_id,title,participant_count,source_started_at,created_at) "
             "VALUES(%s,%s,%s,%s,%s,%s)",
-            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),topic["source_started_at"],at),
+            ("hottopic-threshold-" + uuid.uuid4().hex,topic_id,title,int(participant_count),source_started_at,at),
         )
         return True
 
@@ -988,9 +994,10 @@ class HotTopicPostgresRepository:
                     return {"items": []}
                 row = connection.execute(
                     "WITH due AS (SELECT alert_id FROM hottopic_threshold_alerts WHERE status='pending' AND created_at>=%s "
+                    "AND (source_started_at IS NULL OR source_started_at>=now()-interval '2 hours') "
                     "ORDER BY created_at,alert_id FOR UPDATE SKIP LOCKED LIMIT 1) "
                     "UPDATE hottopic_threshold_alerts a SET status='claimed',session_id=%s FROM due WHERE a.alert_id=due.alert_id "
-                    "RETURNING a.alert_id,a.topic_id,a.title,a.participant_count,a.source_started_at", (session["started_at"],session_id),
+                    "RETURNING a.alert_id,a.topic_id,a.title,a.participant_count,a.source_started_at,now() AS polled_at", (session["started_at"],session_id),
                 ).fetchone()
                 if not row:
                     return {"items": []}
@@ -1007,6 +1014,12 @@ class HotTopicPostgresRepository:
                         (row["topic_id"],),
                     ).fetchone()
                     source_started_at = fallback["source_started_at"] if fallback else None
+                if source_started_at is not None and _utc_datetime(row["polled_at"]) - _utc_datetime(source_started_at) > HOT_TOPIC_THRESHOLD_MAX_SOURCE_AGE:
+                    connection.execute(
+                        "UPDATE hottopic_threshold_alerts SET status='failed',note=%s WHERE alert_id=%s AND session_id=%s AND status='claimed'",
+                        ("skipped: source_started_at exceeded 2h", row["alert_id"], session_id),
+                    )
+                    return {"items": []}
                 from .topic_aggregator import format_hot_topic_threshold_message
 
                 message = format_hot_topic_threshold_message(
