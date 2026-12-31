@@ -361,6 +361,7 @@ class FXTwitterClient:
         primary_circuit_failure_threshold: int = 3,
         primary_circuit_cooldown_seconds: float = 300.0,
         primary_circuit: FxTwitterPrimaryCircuit | None = None,
+        detail_fallback: Callable[[str, str], dict[str, Any]] | None = None,
     ) -> None:
         normalized_mode = str(timeline_mode or "auto").strip().lower()
         if normalized_mode not in {"auto", "primary", "id_with_replies"}:
@@ -385,6 +386,7 @@ class FXTwitterClient:
             failure_threshold=primary_circuit_failure_threshold,
             cooldown_seconds=primary_circuit_cooldown_seconds,
         )
+        self.detail_fallback = detail_fallback
         self._token_symbol_cache: dict[tuple[tuple[str, ...], str], str | None] = {}
         self._token_symbol_cache_lock = threading.Lock()
         self._profile_cache: dict[str, dict[str, Any]] = {}
@@ -681,9 +683,24 @@ class FXTwitterClient:
 
     def fetch_detail(self, username: str, tweet_id: str) -> dict[str, Any]:
         normalized = normalize_username(username)
-        payload = self._get_json(f"{FXTWITTER_BASE_URL}/{normalized}/status/{tweet_id}")
-        tweet = payload.get("tweet")
-        return tweet if isinstance(tweet, dict) else {}
+        primary_error: Exception | None = None
+        try:
+            payload = self._get_json(f"{FXTWITTER_BASE_URL}/{normalized}/status/{tweet_id}")
+            tweet = payload.get("tweet")
+            if isinstance(tweet, dict) and tweet:
+                return tweet
+        except Exception as exc:
+            primary_error = exc
+        if self.detail_fallback is not None:
+            try:
+                fallback = self.detail_fallback(normalized, tweet_id)
+                if isinstance(fallback, dict) and fallback:
+                    return fallback
+            except Exception:
+                pass
+        if primary_error is not None:
+            raise primary_error
+        return {}
 
     def _resolve_user_id_for_profile(self, normalized: str) -> str | None:
         user_id = self.user_id_cache.get(normalized)

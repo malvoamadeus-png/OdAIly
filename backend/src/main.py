@@ -1239,11 +1239,29 @@ def x_capture_worker_command(args: argparse.Namespace) -> int:
     from packages.common.fxtwitter_fallback import default_x_user_id_cache_path
     from packages.common.source_exclusions import SourceExclusionMatcher, create_source_exclusion_repository
     from packages.local_pipeline import LocalPipelineClient
-    from packages.x_capture import FXTwitterClient, XCaptureWorker
+    from packages.x_capture import FXTwitterClient, XCaptureWorker, XListCircuitBreaker, XListSSRClient
     from packages.x_capture.repository import create_x_capture_repository
 
     settings = load_x_capture_worker_settings()
     repository = create_x_capture_repository(None)
+    list_client: XListSSRClient | None = None
+    if (
+        settings.list_enabled
+        and settings.list_id
+        and settings.list_auth_token
+        and settings.list_ct0
+    ):
+        list_client = XListSSRClient(
+            list_id=settings.list_id,
+            auth_token=settings.list_auth_token,
+            ct0=settings.list_ct0,
+            auth_env_file=settings.list_auth_env_file,
+            timeout_seconds=settings.list_timeout_seconds,
+            circuit=XListCircuitBreaker(
+                transient_cooldown_seconds=settings.list_transient_cooldown_seconds,
+                auth_cooldown_seconds=settings.list_auth_cooldown_seconds,
+            ),
+        )
     client = FXTwitterClient(
         timeline_timeout_seconds=settings.timeline_timeout_seconds,
         timeline_retries=settings.timeline_retries,
@@ -1252,6 +1270,7 @@ def x_capture_worker_command(args: argparse.Namespace) -> int:
         timeline_mode=settings.timeline_mode,
         primary_circuit_failure_threshold=settings.primary_circuit_failure_threshold,
         primary_circuit_cooldown_seconds=settings.primary_circuit_cooldown_seconds,
+        detail_fallback=list_client.fetch_detail if list_client is not None else None,
     )
     worker = XCaptureWorker(
         repository=repository,
@@ -1263,6 +1282,10 @@ def x_capture_worker_command(args: argparse.Namespace) -> int:
         exclusion_matcher=SourceExclusionMatcher(create_source_exclusion_repository(None)),
         min_request_interval_seconds=settings.min_request_interval_seconds,
         detail_workers=settings.detail_workers,
+        list_client=list_client,
+        list_poll_interval_seconds=settings.list_poll_interval_seconds,
+        list_poll_jitter_seconds=settings.list_poll_jitter_seconds,
+        list_members_file=settings.list_members_file,
     )
     if args.once:
         try:
@@ -1271,6 +1294,8 @@ def x_capture_worker_command(args: argparse.Namespace) -> int:
             return 0 if all(item.status == "success" for item in stats) else 1
         finally:
             client.close()
+            if list_client is not None:
+                list_client.close()
 
     def handle_stop(_signum, _frame) -> None:
         worker.stop()

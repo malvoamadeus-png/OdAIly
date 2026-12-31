@@ -11,6 +11,7 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from packages.common.freshness import (
@@ -23,6 +24,7 @@ from packages.common.source_exclusions import SourceExclusionMatcher
 from packages.local_pipeline.client import LocalPipelineClient
 
 from .client import FXTwitterClient, has_context_reference, is_link_only_candidate
+from .list_ssr import XListPollResult, XListSSRClient, load_x_list_member_handles
 from .models import CaptureRunStats, TimelineAttempt, TweetCandidate, XCaptureAccount, XCaptureSettings
 from .repository import XCaptureRepository, utc_now
 
@@ -101,9 +103,18 @@ class XCaptureWorker:
         exclusion_matcher: SourceExclusionMatcher | None = None,
         min_request_interval_seconds: float = 0.05,
         detail_workers: int = 8,
+        list_client: XListSSRClient | None = None,
+        list_poll_interval_seconds: float = 10.0,
+        list_poll_jitter_seconds: float = 1.5,
+        list_members_file: Path | str | None = None,
     ) -> None:
         self.repository = repository
         self.client = client or FXTwitterClient()
+        self.list_client = list_client
+        self.list_poll_interval_seconds = max(1.0, float(list_poll_interval_seconds))
+        self.list_poll_jitter_seconds = max(0.0, float(list_poll_jitter_seconds))
+        self.list_members_file = Path(list_members_file) if list_members_file else None
+        self._list_member_handles: set[str] | None = None
         self.config_reload_interval_seconds = max(5.0, float(config_reload_interval_seconds))
         self.timeline_count = timeline_count
         self.attempt_retention_days = max(1, int(attempt_retention_days))
@@ -196,6 +207,10 @@ class XCaptureWorker:
         settings = self.repository.get_settings()
         accounts = self.repository.list_accounts(include_disabled=False)
         self._preload_seen_cache()
+        self._list_member_handles = load_x_list_member_handles(self.list_members_file)
+        if self.list_client is not None:
+            if self.list_client.reload_credentials_if_changed():
+                print("[odaily] x-capture list-ssr credentials reloaded from env file")
         self._snapshot = WorkerSnapshot(settings, accounts)
         self._last_snapshot_loaded_monotonic = time.monotonic()
         known = {account.username_lower for account in accounts}
@@ -215,11 +230,89 @@ class XCaptureWorker:
                     self._next_due[account.username_lower] = max_due
         return self._snapshot
 
+    def _list_covered_usernames(self, snapshot: WorkerSnapshot) -> set[str]:
+        if self.list_client is None or self.list_client.circuit.is_open():
+            return set()
+        if self._list_member_handles is not None:
+            return {
+                account.username_lower
+                for account in snapshot.accounts
+                if account.username_lower in self._list_member_handles
+            }
+        return {account.username_lower for account in snapshot.accounts}
+
+    def _fetch_list_timeline_task(self) -> tuple[XListPollResult, datetime, datetime]:
+        assert self.list_client is not None
+        started_at = utc_now()
+        try:
+            result = self.list_client.fetch_list_timeline()
+        except Exception as exc:
+            result = XListPollResult(
+                ok=False,
+                attempt_url=self.list_client.list_url,
+                error=f"X List poll exception: {type(exc).__name__}: {str(exc)[:180]}",
+            )
+        finished_at = utc_now()
+        return result, started_at, finished_at
+
+    def _next_list_poll_delay(self) -> float:
+        jitter = (
+            random.uniform(-self.list_poll_jitter_seconds, self.list_poll_jitter_seconds)
+            if self.list_poll_jitter_seconds > 0.0
+            else 0.0
+        )
+        return max(1.0, self.list_poll_interval_seconds + jitter)
+
     def run_once(self) -> list[CaptureRunStats]:
         try:
             self._prune_attempts_if_due(force=True)
             snapshot = self.load_snapshot()
-            stats = self._process_accounts(snapshot.accounts, snapshot.settings)
+            stats: list[CaptureRunStats] = []
+            fallback_accounts = list(snapshot.accounts)
+
+            if self.list_client is not None and not self.list_client.circuit.is_open():
+                list_result, started_at, finished_at = self._fetch_list_timeline_task()
+                if list_result.ok:
+                    covered = self._list_covered_usernames(snapshot)
+                    remaining_accounts: list[XCaptureAccount] = []
+                    attempt_items: list[tuple[CaptureRunStats, datetime, datetime]] = []
+                    for account in snapshot.accounts:
+                        if account.username_lower not in covered:
+                            remaining_accounts.append(account)
+                            continue
+                        candidates = list_result.candidates_by_author.get(account.username_lower, [])
+                        attempt = TimelineAttempt("x_list_ssr", "success", list_result.attempt_url, None, len(candidates))
+                        if account.seeded_at is None:
+                            if not candidates:
+                                remaining_accounts.append(account)
+                                continue
+                            item, _seeded = self._seed_account_task(account, candidates, attempt)
+                        else:
+                            unknown_ids = self._reserve_unknown_tweet_ids([c.tweet_id for c in candidates]) if candidates else []
+                            if not unknown_ids:
+                                item = self._noop_success_stats(account, candidates, attempt)
+                            else:
+                                try:
+                                    item = self._ingest_unseen_candidates(
+                                        account,
+                                        candidates,
+                                        unknown_ids,
+                                        scheduled_at=started_at,
+                                        attempt_url=attempt.url,
+                                        source=attempt.source,
+                                    )
+                                finally:
+                                    self._release_inflight_tweets(unknown_ids)
+                        stats.append(item)
+                        attempt_items.append((item, started_at, finished_at))
+                        self._log_account_stats(item)
+                    if attempt_items:
+                        self._persist_attempts(attempt_items)
+                    fallback_accounts = remaining_accounts
+
+            if fallback_accounts:
+                stats.extend(self._process_accounts(fallback_accounts, snapshot.settings))
+
             succeeded = sum(1 for item in stats if item.status == "success")
             failed = [item for item in stats if item.status != "success"]
             status, success, error = _heartbeat_state(
@@ -261,7 +354,14 @@ class XCaptureWorker:
             f"accounts={len(snapshot.accounts)} interval={snapshot.settings.global_interval_seconds}s "
             f"max_concurrency={snapshot.settings.max_concurrency} "
             f"pacer={self._request_pacer.min_interval_seconds:.2f}s "
-            f"config_reload_interval={int(self.config_reload_interval_seconds)}s"
+            f"config_reload_interval={int(self.config_reload_interval_seconds)}s "
+            f"list_ssr={'enabled' if self.list_client is not None else 'disabled'}"
+            + (
+                f"(interval={self.list_poll_interval_seconds:.1f}s+/-{self.list_poll_jitter_seconds:.1f}s "
+                f"covered={len(self._list_covered_usernames(snapshot))})"
+                if self.list_client is not None
+                else ""
+            )
         )
 
         attempt_queue: queue.Queue[tuple[CaptureRunStats, datetime, datetime] | None] = queue.Queue()
@@ -285,6 +385,9 @@ class XCaptureWorker:
 
         timeline_futures: dict[Future[tuple[list[TweetCandidate], TimelineAttempt, datetime, datetime]], tuple[XCaptureAccount, datetime]] = {}
         detail_futures: dict[Future[tuple[CaptureRunStats, datetime, datetime | None]], tuple[XCaptureAccount, datetime, str, list[str]]] = {}
+        list_future: Future[tuple[XListPollResult, datetime, datetime]] | None = None
+        list_next_due = time.monotonic() if self.list_client is not None else float("inf")
+        list_ok_rounds = 0
         in_flight_accounts: set[str] = set()
         seeding_accounts: set[str] = set()
         pending_resize = False
@@ -355,7 +458,7 @@ class XCaptureWorker:
                     if desired_workers != active_timeline_workers:
                         pending_resize = True
 
-                if pending_resize and not timeline_futures:
+                if pending_resize and not timeline_futures and list_future is None:
                     timeline_executor.shutdown(wait=True)
                     active_timeline_workers = max(1, int(snapshot.settings.max_concurrency))
                     timeline_executor = ThreadPoolExecutor(
@@ -368,8 +471,17 @@ class XCaptureWorker:
 
                 now = time.monotonic()
                 if not pending_resize:
+                    if self.list_client is not None and list_future is None and now >= list_next_due:
+                        if not self.list_client.circuit.is_open():
+                            list_future = timeline_executor.submit(self._fetch_list_timeline_task)
+                        else:
+                            list_next_due = now + max(1.0, self.list_client.circuit.seconds_until_probe())
+
+                    list_covered = self._list_covered_usernames(snapshot)
                     for account in snapshot.accounts:
                         key = account.username_lower
+                        if key in list_covered and account.seeded_at is not None:
+                            continue
                         if key in in_flight_accounts or key in seeding_accounts:
                             continue
                         due_at = self._next_due.get(key, 0.0)
@@ -391,10 +503,14 @@ class XCaptureWorker:
                     snapshot=snapshot,
                     in_flight_accounts=in_flight_accounts,
                     seeding_accounts=seeding_accounts,
-                    has_active_futures=bool(timeline_futures or detail_futures),
+                    has_active_futures=bool(timeline_futures or detail_futures or list_future is not None),
                     hb_window_started=hb_window_started,
+                    list_next_due=list_next_due if (self.list_client is not None and list_future is None) else None,
+                    list_covered=self._list_covered_usernames(snapshot),
                 )
-                wait_targets = set(timeline_futures) | set(detail_futures)
+                wait_targets: set[Future[Any]] = set(timeline_futures) | set(detail_futures)
+                if list_future is not None:
+                    wait_targets.add(list_future)
                 if wait_targets:
                     completed, _ = wait(wait_targets, timeout=sleep_for, return_when=FIRST_COMPLETED)
                 else:
@@ -403,6 +519,105 @@ class XCaptureWorker:
                     completed = set()
 
                 for finished in completed:
+                    if list_future is not None and finished is list_future:
+                        list_future = None
+                        now_done = time.monotonic()
+                        try:
+                            list_result, list_started_at, list_finished_at = finished.result()
+                        except Exception as exc:
+                            list_result = XListPollResult(
+                                ok=False,
+                                attempt_url=self.list_client.list_url if self.list_client is not None else "",
+                                error=f"X List future failed: {type(exc).__name__}: {str(exc)[:180]}",
+                            )
+                            list_started_at = utc_now()
+                            list_finished_at = list_started_at
+
+                        if list_result.ok:
+                            list_ok_rounds += 1
+                            list_next_due = now_done + self._next_list_poll_delay()
+                            if list_result.circuit_recovered:
+                                print(
+                                    "[odaily] x-capture list-ssr recovered; "
+                                    f"resuming list primary polling entries={list_result.entries_count}"
+                                )
+                            covered = self._list_covered_usernames(snapshot)
+                            queued_new_accounts = 0
+                            queued_new_tweets = 0
+                            active_authors = 0
+                            for account in snapshot.accounts:
+                                key = account.username_lower
+                                if key not in covered or key in in_flight_accounts or key in seeding_accounts:
+                                    continue
+                                candidates = list_result.candidates_by_author.get(key, [])
+                                if candidates:
+                                    active_authors += 1
+                                attempt = TimelineAttempt(
+                                    "x_list_ssr",
+                                    "success",
+                                    list_result.attempt_url,
+                                    None,
+                                    len(candidates),
+                                )
+                                if account.seeded_at is None:
+                                    if candidates:
+                                        seeding_accounts.add(key)
+                                        detail_future = detail_executor.submit(
+                                            self._seed_account_task,
+                                            account,
+                                            candidates,
+                                            attempt,
+                                        )
+                                        detail_futures[detail_future] = (account, list_started_at, "seed", [])
+                                    continue
+                                unknown_ids = (
+                                    self._reserve_unknown_tweet_ids([item.tweet_id for item in candidates])
+                                    if candidates
+                                    else []
+                                )
+                                if not unknown_ids:
+                                    emit_attempt(
+                                        self._noop_success_stats(account, candidates, attempt),
+                                        list_started_at,
+                                        list_finished_at,
+                                    )
+                                    continue
+                                queued_new_accounts += 1
+                                queued_new_tweets += len(unknown_ids)
+                                detail_future = detail_executor.submit(
+                                    self._ingest_unseen_task,
+                                    account,
+                                    candidates,
+                                    unknown_ids,
+                                    attempt,
+                                    list_started_at,
+                                )
+                                detail_futures[detail_future] = (account, list_started_at, "ingest", unknown_ids)
+                            if list_ok_rounds == 1 or list_ok_rounds % 30 == 0 or queued_new_tweets > 0:
+                                print(
+                                    "[odaily] x-capture list-ssr "
+                                    f"round={list_ok_rounds} entries={list_result.entries_count} "
+                                    f"candidates={list_result.total_candidates} active_authors={active_authors} "
+                                    f"covered={len(covered)} new_accounts={queued_new_accounts} new_tweets={queued_new_tweets}"
+                                )
+                        else:
+                            print(
+                                "[odaily] x-capture list-ssr failed "
+                                f"status={list_result.status_code or '-'} error={list_result.error or '-'}"
+                            )
+                            if list_result.circuit_opened:
+                                print(
+                                    "[odaily] x-capture list-ssr circuit opened "
+                                    f"cooldown={int(list_result.wait_seconds)}s; "
+                                    "falling back to fxtwitter per-account polling"
+                                )
+                                for account in snapshot.accounts:
+                                    self._next_due[account.username_lower] = now_done
+                            if list_result.wait_seconds > 0.0:
+                                list_next_due = now_done + list_result.wait_seconds
+                            else:
+                                list_next_due = now_done + self._next_list_poll_delay()
+                        continue
                     if finished in timeline_futures:
                         account, scheduled_at = timeline_futures.pop(finished)
                         in_flight_accounts.discard(account.username_lower)
@@ -545,6 +760,12 @@ class XCaptureWorker:
                         started_at,
                         utc_now(),
                     )
+            if list_future is not None:
+                try:
+                    list_future.result()
+                except Exception:
+                    pass
+                list_future = None
             timeline_executor.shutdown(wait=True)
             detail_executor.shutdown(wait=True)
             flush_heartbeat_if_due(force=bool(hb_processed))
@@ -553,6 +774,8 @@ class XCaptureWorker:
             close_client = getattr(self.client, "close", None)
             if callable(close_client):
                 close_client()
+            if self.list_client is not None:
+                self.list_client.close()
 
     def _mark_snapshot_account_seeded(self, username_lower: str, seeded_at: datetime) -> None:
         self._snapshot = WorkerSnapshot(
@@ -598,6 +821,14 @@ class XCaptureWorker:
             self.repository.record_attempt(stats, started_at=started_at, finished_at=finished_at)
 
     def _log_account_stats(self, item: CaptureRunStats) -> None:
+        if (
+            item.status == "success"
+            and item.new_count == 0
+            and item.saved_count == 0
+            and item.seeded_count == 0
+            and item.metadata.get("source") == "x_list_ssr"
+        ):
+            return
         print(
             "[odaily] x-capture "
             f"account={item.account.username} status={item.status} "
@@ -657,6 +888,8 @@ class XCaptureWorker:
         seeding_accounts: set[str],
         has_active_futures: bool,
         hb_window_started: float,
+        list_next_due: float | None = None,
+        list_covered: set[str] | None = None,
     ) -> float:
         now = time.monotonic()
         reload_due = self._seconds_until_snapshot_reload(now)
@@ -666,11 +899,16 @@ class XCaptureWorker:
             else 0.0
         )
         hb_due = max(0.05, HEARTBEAT_WINDOW_SECONDS - (now - hb_window_started))
+        covered = list_covered or set()
         next_due_values = [
             self._next_due.get(account.username_lower, now + 5.0)
             for account in snapshot.accounts
-            if account.username_lower not in in_flight_accounts and account.username_lower not in seeding_accounts
+            if not (account.username_lower in covered and account.seeded_at is not None)
+            and account.username_lower not in in_flight_accounts
+            and account.username_lower not in seeding_accounts
         ]
+        if list_next_due is not None:
+            next_due_values.append(list_next_due)
         if next_due_values:
             candidate_sleep = min(min(next_due_values) - now, reload_due, max(0.05, prune_due), hb_due, 60.0)
         elif has_active_futures:
@@ -725,21 +963,24 @@ class XCaptureWorker:
         candidates: list[TweetCandidate],
         attempt: TimelineAttempt,
     ) -> CaptureRunStats:
+        metadata: dict[str, Any] = {
+            "attempt_url": attempt.url,
+            "detail_errors": {},
+            "freshness_window_seconds": self.freshness_window_seconds,
+            "ignored_stale_count": 0,
+            "ignored_stale_tweet_ids": [],
+            "ignored_link_only_count": 0,
+            "ignored_link_only_tweet_ids": [],
+        }
+        if attempt.source and attempt.source != "fxtwitter":
+            metadata["source"] = attempt.source
         return CaptureRunStats(
             account=account,
             status="success",
             candidate_count=len(candidates),
             new_count=0,
             saved_count=0,
-            metadata={
-                "attempt_url": attempt.url,
-                "detail_errors": {},
-                "freshness_window_seconds": self.freshness_window_seconds,
-                "ignored_stale_count": 0,
-                "ignored_stale_tweet_ids": [],
-                "ignored_link_only_count": 0,
-                "ignored_link_only_tweet_ids": [],
-            },
+            metadata=metadata,
         )
 
     def _seed_account_task(
@@ -752,13 +993,16 @@ class XCaptureWorker:
         self.repository.mark_account_seeded(account, tweet_ids)
         self._remember_seen(tweet_ids)
         seeded_at = utc_now()
+        metadata: dict[str, Any] = {"first_seen_seed": True, "attempt_url": attempt.url}
+        if attempt.source and attempt.source != "fxtwitter":
+            metadata["source"] = attempt.source
         return (
             CaptureRunStats(
                 account=account,
                 status="success",
                 candidate_count=len(candidates),
                 seeded_count=len(tweet_ids),
-                metadata={"first_seen_seed": True, "attempt_url": attempt.url},
+                metadata=metadata,
             ),
             seeded_at,
         )
@@ -778,6 +1022,7 @@ class XCaptureWorker:
                 reserved_ids,
                 scheduled_at=scheduled_at,
                 attempt_url=attempt.url,
+                source=attempt.source,
             )
             return stats, None
         finally:
@@ -791,6 +1036,7 @@ class XCaptureWorker:
         *,
         scheduled_at: datetime,
         attempt_url: str,
+        source: str = "fxtwitter",
     ) -> CaptureRunStats:
         unseen = self.repository.unseen_tweet_ids(candidate_ids)
         already_seen = [tweet_id for tweet_id in candidate_ids if tweet_id not in unseen]
@@ -853,21 +1099,24 @@ class XCaptureWorker:
         if remembered_seen:
             self._remember_seen(remembered_seen)
 
+        metadata: dict[str, Any] = {
+            "attempt_url": attempt_url,
+            "detail_errors": detail_errors,
+            "freshness_window_seconds": self.freshness_window_seconds,
+            "ignored_stale_count": ignored_stale_count,
+            "ignored_stale_tweet_ids": ignored_stale_tweet_ids,
+            "ignored_link_only_count": ignored_link_only_count,
+            "ignored_link_only_tweet_ids": ignored_link_only_tweet_ids,
+        }
+        if source and source != "fxtwitter":
+            metadata["source"] = source
         return CaptureRunStats(
             account=account,
             status="success",
             candidate_count=len(candidates),
             new_count=new_count,
             saved_count=saved_count,
-            metadata={
-                "attempt_url": attempt_url,
-                "detail_errors": detail_errors,
-                "freshness_window_seconds": self.freshness_window_seconds,
-                "ignored_stale_count": ignored_stale_count,
-                "ignored_stale_tweet_ids": ignored_stale_tweet_ids,
-                "ignored_link_only_count": ignored_link_only_count,
-                "ignored_link_only_tweet_ids": ignored_link_only_tweet_ids,
-            },
+            metadata=metadata,
         )
 
     def _process_accounts(

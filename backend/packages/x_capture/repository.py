@@ -584,18 +584,20 @@ class PostgresXCaptureRepository:
                         "candidate_count": stats.candidate_count,
                         "seeded_count": stats.seeded_count,
                     }
+                    source_name = str(metadata.get("source") or "fxtwitter").strip() or "fxtwitter"
                     conn.execute(
                         """
                         INSERT INTO x_capture_attempts (
                             account_id, username_lower, status, source, candidate_count, seeded_count,
                             new_count, saved_count, error, started_at, finished_at, metadata
                         )
-                        VALUES (%s, %s, %s, 'fxtwitter', %s, %s, %s, %s, %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         (
                             stats.account.id,
                             stats.account.username_lower,
                             stats.status,
+                            source_name,
                             stats.candidate_count,
                             stats.seeded_count,
                             stats.new_count,

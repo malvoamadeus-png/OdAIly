@@ -135,13 +135,51 @@ class XCaptureWorkerSettings(BaseModel):
     timeline_mode: Literal["auto", "primary", "id_with_replies"] = "auto"
     primary_circuit_failure_threshold: int = Field(default=3, ge=1, le=20)
     primary_circuit_cooldown_seconds: float = Field(default=300.0, ge=0.0, le=3600.0)
+    list_enabled: bool = True
+    list_auth_env_file: str | None = None
+    list_id: str | None = None
+    list_auth_token: str | None = None
+    list_ct0: str | None = None
+    list_poll_interval_seconds: float = Field(default=10.0, ge=1.0, le=300.0)
+    list_poll_jitter_seconds: float = Field(default=1.5, ge=0.0, le=60.0)
+    list_timeout_seconds: float = Field(default=15.0, ge=2.0, le=60.0)
+    list_transient_cooldown_seconds: float = Field(default=300.0, ge=5.0, le=7200.0)
+    list_auth_cooldown_seconds: float = Field(default=1800.0, ge=30.0, le=86400.0)
+    list_members_file: str | None = None
 
 
 def load_x_capture_worker_settings() -> XCaptureWorkerSettings:
     load_dotenv()
+    from packages.x_capture.list_ssr import load_x_list_auth_env
+
     raw_timeline_mode = str(os.getenv("X_CAPTURE_TIMELINE_MODE") or "auto").strip().lower()
     raw_failure_threshold = os.getenv("X_CAPTURE_PRIMARY_CIRCUIT_FAILURE_THRESHOLD")
     raw_cooldown_seconds = os.getenv("X_CAPTURE_PRIMARY_CIRCUIT_COOLDOWN_SECONDS")
+    raw_list_enabled = str(os.getenv("X_CAPTURE_LIST_ENABLED") or "true").strip().lower()
+    list_auth_env_file = (os.getenv("X_CAPTURE_LIST_AUTH_ENV_FILE") or "").strip() or None
+    file_env = load_x_list_auth_env(list_auth_env_file) if list_auth_env_file else {}
+    list_id = (
+        os.getenv("X_CAPTURE_LIST_ID")
+        or os.getenv("X_LIST_ID")
+        or file_env.get("X_CAPTURE_LIST_ID")
+        or file_env.get("X_LIST_ID")
+        or ""
+    ).strip() or None
+    list_auth_token = (
+        os.getenv("X_CAPTURE_LIST_AUTH_TOKEN")
+        or os.getenv("X_AUTH_TOKEN")
+        or file_env.get("X_CAPTURE_LIST_AUTH_TOKEN")
+        or file_env.get("X_AUTH_TOKEN")
+        or ""
+    ).strip() or None
+    list_ct0 = (
+        os.getenv("X_CAPTURE_LIST_CT0")
+        or os.getenv("X_CT0")
+        or file_env.get("X_CAPTURE_LIST_CT0")
+        or file_env.get("X_CT0")
+        or ""
+    ).strip() or None
+    raw_list_jitter = os.getenv("X_CAPTURE_LIST_POLL_JITTER_SECONDS")
     payload = {
         "attempt_retention_days": os.getenv("X_CAPTURE_ATTEMPT_RETENTION_DAYS") or 1,
         "processing_freshness_window_seconds": (
@@ -160,6 +198,19 @@ def load_x_capture_worker_settings() -> XCaptureWorkerSettings:
         "primary_circuit_cooldown_seconds": (
             300.0 if raw_cooldown_seconds is None or not raw_cooldown_seconds.strip() else raw_cooldown_seconds
         ),
+        "list_enabled": raw_list_enabled not in {"0", "false", "no", "off"},
+        "list_auth_env_file": list_auth_env_file,
+        "list_id": list_id,
+        "list_auth_token": list_auth_token,
+        "list_ct0": list_ct0,
+        "list_poll_interval_seconds": os.getenv("X_CAPTURE_LIST_POLL_INTERVAL_SECONDS") or 10.0,
+        "list_poll_jitter_seconds": (
+            1.5 if raw_list_jitter is None or not raw_list_jitter.strip() else raw_list_jitter
+        ),
+        "list_timeout_seconds": os.getenv("X_CAPTURE_LIST_TIMEOUT_SECONDS") or 15.0,
+        "list_transient_cooldown_seconds": os.getenv("X_CAPTURE_LIST_TRANSIENT_COOLDOWN_SECONDS") or 300.0,
+        "list_auth_cooldown_seconds": os.getenv("X_CAPTURE_LIST_AUTH_COOLDOWN_SECONDS") or 1800.0,
+        "list_members_file": (os.getenv("X_CAPTURE_LIST_MEMBERS_FILE") or "").strip() or None,
     }
     try:
         return XCaptureWorkerSettings.model_validate(payload)

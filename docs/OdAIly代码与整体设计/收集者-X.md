@@ -15,6 +15,9 @@ worker 启动时加载配置。运行中不再保留专门的数据库监听连�
 
 ## 调度、并发与重试机制
 
+- 当配置了私有 X List SSR 凭据（`X_CAPTURE_LIST_ENABLED=true` 且提供 `X_CAPTURE_LIST_AUTH_ENV_FILE` 或 `X_CAPTURE_LIST_ID` / `X_CAPTURE_LIST_AUTH_TOKEN` / `X_CAPTURE_LIST_CT0`，兼容 `X_LIST_ID` / `X_AUTH_TOKEN` / `X_CT0`）时，收集者-X 优先使用单次 HTTP `GET https://x.com/i/lists/{list_id}` 读取 SSR `<script data-graphql-request-stream>` 聚合发现新帖（默认 `X_CAPTURE_LIST_POLL_INTERVAL_SECONDS=10`、`X_CAPTURE_LIST_POLL_JITTER_SECONDS=1.5`、`X_CAPTURE_LIST_TIMEOUT_SECONDS=15`），自动过滤纯转推与跨人回复并保留自回复串与 `article` 标记，同时将覆盖范围内账号的 attempt `source` 记为 `x_list_ssr`；若配置了 `X_CAPTURE_LIST_MEMBERS_FILE`（如同步脚本产出的成员清单，每 30 秒随配置重载），未在清单中的新账号以及尚未 seed 且本轮列表无帖的账号自动走原有逐账号 `FXTwitterClient` 兜底。
+- X List SSR 内置保号熔断器：遇 `401` / `403` / 跳登录或锁定验证页 / 异常封号提示立刻打开长冷却（默认 `X_CAPTURE_LIST_AUTH_COOLDOWN_SECONDS=1800` 秒）；遇 `429` 首次冷却 `60` 秒，连续 2 次或 1 小时内 3 次打开短冷却（默认 `X_CAPTURE_LIST_TRANSIENT_COOLDOWN_SECONDS=300` 秒）；连续 3 次空流或 `5xx`/网络错误同样打开短冷却。熔断打开后立即回退到原有逐账号 `FXTwitterClient` 轮询；冷却期满放行单个半开探针恢复，或更新 `X_CAPTURE_LIST_AUTH_ENV_FILE` 后 30 秒内热重载凭据并重置熔断。
+- 单帖详情、X Article 正文与引用/回复前序链仍优先使用 `FXTwitterClient.fetch_detail`（`/{user}/status/{id}`，保持原有输出格式与 `collect_context_chain` 逻辑完全不变）；仅在 FXTwitter 详情请求失败或返回空时自动回退到 `https://x.com/{user}/status/{id}` SSR 解析（支持 `ArticleEntity.content_state` Draft.js blocks / `plain_text`、`quoted_tweet_results` 与 `reply_to_results`），并映射为与 FXTwitter 兼容的结构。
 - 常驻运行使用单账号独立触发节拍与 `FIRST_COMPLETED` 滑动调度器：每个账号到期即投入 `ThreadPoolExecutor(max_workers=max_concurrency)`，按本次触发时刻加有效抓取频率（及可选 `jitter_seconds`）计算下一次到期时间，不因整批慢账号拖尾而延后其他账号；单账号加 `in_flight` 保护避免同一账号重入。
 - 抓取失败（如 FXTwitter 偶发 `404`、超时或服务端错误）不拉长账号下次抓取间隔，下一周期继续按原频率准点触发。
 - `FXTwitterClient` 使用线程隔离的 `requests.Session` 复用 HTTP 连接，并由全局 `CollectRequestPacer` 按最小起发间隔（默认 `X_CAPTURE_MIN_REQUEST_INTERVAL_SECONDS=0.05` 秒）平滑请求起发。
