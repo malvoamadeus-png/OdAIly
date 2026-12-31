@@ -454,6 +454,13 @@ def parse_args() -> argparse.Namespace:
         help="Run the business Telegram group intake and newsflash worker.",
     )
 
+    business_tg_login = subparsers.add_parser(
+        "business-telegram-login-telethon",
+        help="Interactively authorize the dedicated Telethon session used for business article replies.",
+    )
+    business_tg_login.add_argument("--session", help="Override BUSINESS_NEWS_TELETHON_SESSION_PATH.")
+    business_tg_login.add_argument("--proxy", help="Override BUSINESS_NEWS_TELETHON_PROXY.")
+
     writer3_reset = subparsers.add_parser("writer3-reset-task", help="Reset one Writer3 task for retry.")
     writer3_reset.add_argument("--task-id", type=int, required=True)
 
@@ -2571,6 +2578,15 @@ def main() -> int:
             from packages.business_news.worker import run_business_telegram_worker
 
             return run_business_telegram_worker()
+        if args.command == "business-telegram-login-telethon":
+            from packages.business_news.telethon_ack import login_business_telethon_session
+
+            return asyncio.run(
+                login_business_telethon_session(
+                    session_path=args.session,
+                    proxy=args.proxy,
+                )
+            )
         if args.command == "writer3-reset-task":
             return writer3_reset_task_command(args)
         if args.command == "auditor-init-db":

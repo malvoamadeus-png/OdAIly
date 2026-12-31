@@ -177,6 +177,9 @@ export type BusinessNewsItem = {
   document_size?: number | null;
   forwarded_at?: string | null;
   forward_note?: string | null;
+  article_ack_status?: string | null;
+  article_ack_at?: string | null;
+  article_ack_message_id?: number | null;
 };
 
 export type BusinessNewsDashboard = {

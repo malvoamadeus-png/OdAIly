@@ -205,6 +205,7 @@ function BusinessNewsRow({ item }: { item: BusinessNewsItem }) {
         {item.push_result && <><strong>Push API</strong><p>{item.push_result}</p></>}
         {item.plugin_notice_result && <><strong>插件提示</strong><p>{item.plugin_notice_result}</p></>}
         {(item.forwarded_at || item.forward_note) && <><strong>转发记录</strong><p>{item.forwarded_at ? fmtTime(item.forwarded_at) : ''}{item.forward_note ? ` ${item.forward_note}` : ''}</p></>}
+        {item.article_ack_status && <><strong>群内回复</strong><p>{item.article_ack_status === 'sent' ? '已发“收到”' : item.article_ack_status}{item.article_ack_at ? ` · ${fmtTime(item.article_ack_at)}` : ''}{item.article_ack_message_id != null ? ` · #${item.article_ack_message_id}` : ''}</p></>}
       </div></details></td>
     </tr>
   );

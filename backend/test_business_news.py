@@ -936,3 +936,262 @@ def test_claim_api_silently_mutes_prequeued_msx_daily_observation_article(tmp_pa
     row = repository.list_dashboard({})["items"][0]
     assert row["status"] == "article_forward_muted"
     assert row["document_local_path"] is None
+
+
+class _FakeArticleAcker:
+    def __init__(self, *, fail_with: Exception | None = None, self_user_id: str = "88888", ack_text: str = "收到") -> None:
+        self.fail_with = fail_with
+        self.self_user_id = self_user_id
+        self.ack_text = ack_text
+        self.calls: list[str] = []
+        self._next_msg_id = 7000
+
+    def send_ack(self, chat_id: str, *, text: str | None = None) -> int:
+        self.calls.append(chat_id)
+        if self.fail_with is not None:
+            raise self.fail_with
+        self._next_msg_id += 1
+        return self._next_msg_id
+
+
+def test_article_pending_forward_triggers_telethon_ack_for_ai_and_document(tmp_path: Path, monkeypatch) -> None:
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ODAILY_BUSINESS_NEWS_DOCS_DIR", str(docs_dir))
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    chat_id = _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+
+    # 1) Pure document -> direct article_pending_forward -> sends ack
+    doc_update = _message_update(2, 2, text=None)
+    doc_update["message"]["document"] = {
+        "file_id": "file_article_1",
+        "file_name": "深度研报投稿.docx",
+        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "file_size": 1024,
+    }
+    repository.ingest_update(doc_update, source_urls=[], own_bot_id="999")
+
+    # 2) Text article with link -> Writer4 article -> sends ack
+    repository.ingest_update(
+        _message_update(3, 3, text="老师好，这是我们团队刚写好的专栏文章，麻烦审核发布 https://docs.google.com/document/d/abc"),
+        source_urls=["https://docs.google.com/document/d/abc"],
+        own_bot_id="999",
+    )
+
+    acker = _FakeArticleAcker()
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=_FakeAI(
+            {
+                "classification": "article",
+                "request_type": "publish_request",
+                "refers_to_previous": False,
+                "reason": "客户提交专栏文章请求审核发布",
+                "related_message_index": None,
+                "writing_style": "none",
+                "title": "",
+                "content": "",
+            }
+        ),
+        model="odaily-gpt-writer",
+        push_client=_FakePush(),  # type: ignore[arg-type]
+        feed_writer=_FakeFeed(),  # type: ignore[arg-type]
+        article_acker=acker,
+    )
+    for pending in repository.claim_pending(10):
+        processor.process(pending)
+
+    assert acker.calls == [chat_id, chat_id]
+    items_by_msg = {item["message_id"]: item for item in repository.list_dashboard({})["items"]}
+    assert items_by_msg[2]["status"] == "article_pending_forward"
+    assert items_by_msg[2]["article_ack_status"] == "sent"
+    assert items_by_msg[2]["article_ack_at"] is not None
+    assert items_by_msg[2]["article_ack_message_id"] == 7001
+    assert items_by_msg[3]["status"] == "article_pending_forward"
+    assert items_by_msg[3]["article_ack_status"] == "sent"
+    assert items_by_msg[3]["article_ack_message_id"] == 7002
+
+    # Idempotency: calling _ack_article_if_needed again must not send twice
+    processor._ack_article_if_needed(items_by_msg[3])
+    assert len(acker.calls) == 2
+
+
+def test_muted_article_and_non_articles_do_not_trigger_telethon_ack(tmp_path: Path, monkeypatch) -> None:
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ODAILY_BUSINESS_NEWS_DOCS_DIR", str(docs_dir))
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    discovered = repository.ingest_update(
+        _message_update(1, 1, chat_id=-4846730588, chat_title="MSX & 星球日报对接群", text="群组介绍消息"),
+        source_urls=[],
+        own_bot_id="999",
+    )
+    assert discovered is not None
+    repository.save_group(chat_id=discovered["chat_id"], customer_name="MSX", enabled=True)
+
+    # Muted MSX 每日观察 document
+    muted_doc = _message_update(2, 2, chat_id=-4846730588, chat_title="MSX & 星球日报对接群", text=None)
+    muted_doc["message"]["document"] = {
+        "file_id": "file_muted",
+        "file_name": "MSX每日观察0412.docx",
+        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "file_size": 512,
+    }
+    repository.ingest_update(muted_doc, source_urls=[], own_bot_id="999")
+
+    # Newsflash message
+    repository.ingest_update(
+        _message_update(
+            3,
+            3,
+            chat_id=-4846730588,
+            chat_title="MSX & 星球日报对接群",
+            text="MSX 今日上线新美股代币交易对，支持 24 小时链上撮合。",
+        ),
+        source_urls=[],
+        own_bot_id="999",
+    )
+
+    acker = _FakeArticleAcker()
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=_FakeAI(
+            {
+                "classification": "newsflash",
+                "reason": "产品上线事件属于快讯",
+                "writing_style": "plain",
+                "title": "MSX 上线新美股代币交易对",
+                "content": "MSX 今日上线新美股代币交易对，支持 24 小时链上撮合。",
+            }
+        ),
+        model="odaily-gpt-writer",
+        push_client=_FakePush(),  # type: ignore[arg-type]
+        feed_writer=_FakeFeed(),  # type: ignore[arg-type]
+        article_acker=acker,
+    )
+    for pending in repository.claim_pending(10):
+        processor.process(pending)
+
+    assert acker.calls == []
+    items_by_msg = {item["message_id"]: item for item in repository.list_dashboard({})["items"]}
+    assert items_by_msg[2]["status"] == "article_forward_muted"
+    assert items_by_msg[2]["article_ack_status"] is None
+    assert items_by_msg[3]["status"] == "backgrounded"
+    assert items_by_msg[3]["article_ack_status"] is None
+
+
+def test_telethon_ack_failure_does_not_block_article_forward_queue(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+    repository.ingest_update(
+        _message_update(2, 2, text="老师好，这是一篇深度专栏稿件，麻烦审核安排发布 https://example.com/article"),
+        source_urls=["https://example.com/article"],
+        own_bot_id="999",
+    )
+    acker = _FakeArticleAcker(fail_with=RuntimeError("session disconnected"))
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=_FakeAI(
+            {
+                "classification": "article",
+                "request_type": "publish_request",
+                "refers_to_previous": False,
+                "reason": "深度专栏投稿",
+                "related_message_index": None,
+                "writing_style": "none",
+                "title": "",
+                "content": "",
+            }
+        ),
+        model="odaily-gpt-writer",
+        push_client=_FakePush(),  # type: ignore[arg-type]
+        feed_writer=_FakeFeed(),  # type: ignore[arg-type]
+        article_acker=acker,
+    )
+    processor.process(repository.claim_pending(1)[0])
+
+    row = repository.list_dashboard({})["items"][0]
+    assert row["status"] == "article_pending_forward"
+    assert row["article_ack_status"] == "failed:RuntimeError"
+    queued = repository.claim_articles_for_forward(limit=5, peek=True)
+    assert len(queued) == 1
+
+
+def test_ingest_update_ignores_self_ack_but_keeps_other_messages_from_same_user(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    _enable_group(repository, _message_update(1, 1, text="群组介绍消息"))
+
+    repository.ingest_update(
+        _message_update(2, 2, sender_id=88888, text="收到"),
+        source_urls=[],
+        own_bot_id="999",
+        ignore_self_ack=("88888", "收到"),
+    )
+    repository.ingest_update(
+        _message_update(3, 3, sender_id=88888, text="这是同一账号正常转发的超过十个字的新闻快讯素材"),
+        source_urls=[],
+        own_bot_id="999",
+        ignore_self_ack=("88888", "收到"),
+    )
+
+    items = repository.list_dashboard({})["items"]
+    assert [item["message_id"] for item in items] == [3]
+    assert repository.last_update_id() == 3
+
+
+def test_build_business_article_telethon_acker_disabled_without_session_env(monkeypatch) -> None:
+    from packages.business_news.telethon_ack import build_business_article_telethon_acker
+
+    monkeypatch.delenv("BUSINESS_NEWS_TELETHON_SESSION_PATH", raising=False)
+    assert build_business_article_telethon_acker() is None
+
+
+def test_telethon_acker_warms_dialogs_on_missing_entity_and_sends_direct_message() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from packages.business_news.telethon_ack import BusinessArticleTelethonAcker
+
+    class _FakeTelethonClient:
+        def __init__(self) -> None:
+            self.dialogs_loaded = False
+            self.sent: list[tuple[object, str]] = []
+
+        def is_connected(self) -> bool:
+            return True
+
+        async def is_user_authorized(self) -> bool:
+            return True
+
+        async def get_me(self):
+            return SimpleNamespace(id=123456)
+
+        async def get_dialogs(self):
+            self.dialogs_loaded = True
+            return []
+
+        async def get_input_entity(self, peer_id: int):
+            if not self.dialogs_loaded:
+                raise ValueError("Could not find input entity")
+            return ("entity", peer_id)
+
+        async def send_message(self, entity, text: str):
+            self.sent.append((entity, text))
+            return SimpleNamespace(id=9901)
+
+    acker = BusinessArticleTelethonAcker(
+        session_path="/tmp/fake",
+        api_id=12345,
+        api_hash="0123456789abcdef0123456789abcdef",
+        ack_text="收到",
+        delay_min_seconds=0.0,
+        delay_max_seconds=0.0,
+    )
+    fake_client = _FakeTelethonClient()
+    acker._client = fake_client  # type: ignore[assignment]
+    acker._send_lock = asyncio.Lock()
+
+    msg_id = asyncio.run(acker._send_in_loop("-1003414449924", "收到"))
+    assert msg_id == 9901
+    assert acker.self_user_id == "123456"
+    assert fake_client.dialogs_loaded is True
+    assert fake_client.sent == [(("entity", -1003414449924), "收到")]

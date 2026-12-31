@@ -88,6 +88,9 @@ class BusinessNewsRepository:
                     document_local_path TEXT,
                     forwarded_at TEXT,
                     forward_note TEXT,
+                    article_ack_status TEXT,
+                    article_ack_at TEXT,
+                    article_ack_message_id INTEGER,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(chat_id, message_id),
@@ -136,6 +139,9 @@ class BusinessNewsRepository:
                 ("document_local_path", "TEXT"),
                 ("forwarded_at", "TEXT"),
                 ("forward_note", "TEXT"),
+                ("article_ack_status", "TEXT"),
+                ("article_ack_at", "TEXT"),
+                ("article_ack_message_id", "INTEGER"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE business_message_inbox ADD COLUMN {col_name} {col_type}")
@@ -158,6 +164,7 @@ class BusinessNewsRepository:
         own_bot_id: str | None,
         startup_backfill: bool = False,
         bot_id: str | None = None,
+        ignore_self_ack: tuple[str, str] | None = None,
     ) -> dict[str, Any] | None:
         update_id = update.get("update_id")
         if not isinstance(update_id, int):
@@ -197,7 +204,14 @@ class BusinessNewsRepository:
         is_text = text_content is not None
         doc_meta = extract_document_meta(message)
         reply_to_message_id, reply_to_excerpt = extract_reply_context(message)
-        should_ingest = is_text or (doc_meta is not None)
+        is_self_ack = (
+            ignore_self_ack is not None
+            and doc_meta is None
+            and bool(ignore_self_ack[0])
+            and sender_id == str(ignore_self_ack[0])
+            and str(text_content or "").strip() == str(ignore_self_ack[1]).strip()
+        )
+        should_ingest = (is_text or (doc_meta is not None)) and not is_self_ack
 
         with connect_sqlite(self.database_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -494,6 +508,20 @@ class BusinessNewsRepository:
             ).fetchone()
         return f"已正式发布（{row[0]}）" if row else "尚未查到正式发布记录"
 
+    def claim_article_ack(self, inbox_id: int) -> bool:
+        now = _iso()
+        with connect_sqlite(self.database_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                """UPDATE business_message_inbox
+                   SET article_ack_status='sending', updated_at=?
+                   WHERE id=?
+                     AND status IN ('article_pending_forward', 'article_forwarding', 'article_forwarded')
+                     AND (article_ack_status IS NULL OR article_ack_status='')""",
+                (now, int(inbox_id)),
+            )
+            return cursor.rowcount == 1
+
     def update_message(self, inbox_id: int, **fields: Any) -> None:
         allowed = {
             "classification",
@@ -514,6 +542,9 @@ class BusinessNewsRepository:
             "document_local_path",
             "forwarded_at",
             "forward_note",
+            "article_ack_status",
+            "article_ack_at",
+            "article_ack_message_id",
         }
         updates = {key: value for key, value in fields.items() if key in allowed}
         if not updates:

@@ -69,6 +69,12 @@ ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS reply_to_message_dat
 ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS related_message_id bigint;
 """
 
+MIGRATION_V4_SQL = """
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS article_ack_status text;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS article_ack_at timestamptz;
+ALTER TABLE business_message_inbox ADD COLUMN IF NOT EXISTS article_ack_message_id bigint;
+"""
+
 
 class PostgresBusinessNewsRepository:
     def __init__(self): self.backend='postgres'; self.initialize()
@@ -90,6 +96,7 @@ class PostgresBusinessNewsRepository:
                     PostgresMigration(1,'business_news_initial',sha256(SCHEMA_SQL.encode()).hexdigest(),lambda x:x.execute(SCHEMA_SQL)),
                     PostgresMigration(2,'business_news_article_forward_followup_docs',sha256(MIGRATION_V2_SQL.encode()).hexdigest(),lambda x:x.execute(MIGRATION_V2_SQL)),
                     PostgresMigration(3,'business_news_publish_request_context',sha256(MIGRATION_V3_SQL.encode()).hexdigest(),lambda x:x.execute(MIGRATION_V3_SQL)),
+                    PostgresMigration(4,'business_news_article_telethon_ack',sha256(MIGRATION_V4_SQL.encode()).hexdigest(),lambda x:x.execute(MIGRATION_V4_SQL)),
                 ),
             )
     def last_update_id(self,bot_id=None):
@@ -99,7 +106,7 @@ class PostgresBusinessNewsRepository:
         c.execute("INSERT INTO business_telegram_state VALUES(%s,%s,now()) ON CONFLICT(state_key) DO UPDATE SET state_value=GREATEST(business_telegram_state.state_value::bigint,excluded.state_value::bigint)::text,updated_at=excluded.updated_at",(_cursor_key(bot_id),str(update_id)))
     def _save_cursor(self,update_id,bot_id=None):
         with self._connect() as c:self._save_cursor_in(c,update_id,bot_id)
-    def ingest_update(self,update,*,source_urls,link_only=False,own_bot_id,startup_backfill=False,bot_id=None):
+    def ingest_update(self,update,*,source_urls,link_only=False,own_bot_id,startup_backfill=False,bot_id=None,ignore_self_ack=None):
         update_id=update.get('update_id')
         if not isinstance(update_id,int):return None
         message=update.get('message'); member=update.get('my_chat_member'); payload=message if isinstance(message,dict) else member if isinstance(member,dict) else None; chat=payload.get('chat') if isinstance(payload,dict) else None
@@ -115,7 +122,14 @@ class PostgresBusinessNewsRepository:
         if not isinstance(text,str) or not text.strip():text=None
         doc_meta=extract_document_meta(message)
         reply_to_message_id,reply_to_excerpt=extract_reply_context(message)
-        should_ingest=(text is not None) or (doc_meta is not None)
+        is_self_ack=(
+            ignore_self_ack is not None
+            and doc_meta is None
+            and bool(ignore_self_ack[0])
+            and sender_id==str(ignore_self_ack[0])
+            and str(text or '').strip()==str(ignore_self_ack[1]).strip()
+        )
+        should_ingest=((text is not None) or (doc_meta is not None)) and not is_self_ack
         with self._connect() as c:
             existed=c.execute('SELECT 1 FROM business_telegram_groups WHERE chat_id=%s',(chat_id,)).fetchone() is not None
             c.execute("INSERT INTO business_telegram_groups(chat_id,chat_title,chat_username,discovered_at,updated_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT(chat_id) DO UPDATE SET chat_title=CASE WHEN excluded.chat_title<>'' THEN excluded.chat_title ELSE business_telegram_groups.chat_title END,chat_username=coalesce(excluded.chat_username,business_telegram_groups.chat_username),updated_at=excluded.updated_at",(chat_id,title,username,now,now))
@@ -172,8 +186,12 @@ class PostgresBusinessNewsRepository:
         previous = _as_json(p['urls_json']) if p and p['sender_id']==item['sender_id'] else []
         following = _as_json(n['urls_json']) if n and n['sender_id']==item['sender_id'] else []
         return (previous if isinstance(previous, list) else [], following if isinstance(following, list) else [])
+    def claim_article_ack(self,inbox_id):
+        with self._connect() as c:
+            r=c.execute("UPDATE business_message_inbox SET article_ack_status='sending',updated_at=now() WHERE id=%s AND status IN ('article_pending_forward','article_forwarding','article_forwarded') AND (article_ack_status IS NULL OR article_ack_status='')",(int(inbox_id),))
+            return r.rowcount==1
     def update_message(self,inbox_id,**fields):
-        allowed={'classification','classification_reason','writing_style','writer4_title','writer4_content','writer2_title','writer2_content','source_url','status','status_reason','push_result','plugin_notice_result','raw_text','reply_to_excerpt','related_message_id','document_local_path','forwarded_at','forward_note'}; updates={k:v for k,v in fields.items() if k in allowed}
+        allowed={'classification','classification_reason','writing_style','writer4_title','writer4_content','writer2_title','writer2_content','source_url','status','status_reason','push_result','plugin_notice_result','raw_text','reply_to_excerpt','related_message_id','document_local_path','forwarded_at','forward_note','article_ack_status','article_ack_at','article_ack_message_id'}; updates={k:v for k,v in fields.items() if k in allowed}
         if not updates:return
         updates['updated_at']=datetime.now(UTC)
         for key in ('push_result','plugin_notice_result'):

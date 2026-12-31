@@ -33,6 +33,7 @@ from .helpers import (
     sanitize_filename,
 )
 from .repository import create_business_news_repository
+from .telethon_ack import build_business_article_telethon_acker
 
 
 BUSINESS_NEWS_JSON_SCHEMA = {
@@ -347,6 +348,7 @@ class BusinessNewsProcessor:
         push_client: PushClient,
         feed_writer: LocalEditorPluginFeedWriter,
         telegram: TelegramBotApi | None = None,
+        article_acker: Any = None,
         reasoning_effort: str = "low",
         fallback_model: str | None = None,
         fallback_reasoning_effort: str | None = None,
@@ -360,6 +362,7 @@ class BusinessNewsProcessor:
         self.push_client = push_client
         self.feed_writer = feed_writer
         self.telegram = telegram
+        self.article_acker = article_acker
 
     def process(self, item: dict[str, Any]) -> None:
         try:
@@ -394,6 +397,35 @@ class BusinessNewsProcessor:
         local_path = str(dest)
         self.repository.update_message(int(item["id"]), document_local_path=local_path)
         return local_path
+
+    def _ack_article_if_needed(self, item: dict[str, Any]) -> None:
+        if self.article_acker is None:
+            return
+        inbox_id = int(item["id"])
+        if not self.repository.claim_article_ack(inbox_id):
+            return
+        try:
+            sent_message_id = self.article_acker.send_ack(str(item["chat_id"]))
+        except Exception as exc:
+            self.repository.update_message(
+                inbox_id,
+                article_ack_status=f"failed:{type(exc).__name__}",
+            )
+            print(
+                "[odaily] business article telethon ack failed "
+                f"inbox_id={inbox_id} chat_id={item['chat_id']} error={type(exc).__name__}: {exc}"
+            )
+            return
+        self.repository.update_message(
+            inbox_id,
+            article_ack_status="sent",
+            article_ack_at=datetime.now(UTC).isoformat(),
+            article_ack_message_id=int(sent_message_id) if sent_message_id is not None else None,
+        )
+        print(
+            "[odaily] business article telethon ack sent "
+            f"inbox_id={inbox_id} chat_id={item['chat_id']} msg_id={sent_message_id}"
+        )
 
     def _resolve_reply_excerpt(self, item: dict[str, Any]) -> str | None:
         excerpt = str(item.get("reply_to_excerpt") or "").strip()
@@ -509,6 +541,7 @@ class BusinessNewsProcessor:
                 status="article_pending_forward",
                 status_reason="稿件内容待接转发",
             )
+            self._ack_article_if_needed(item)
             return
 
         local_doc_path = self._download_document_if_needed(item) if (has_document and not article_muted) else None
@@ -569,6 +602,7 @@ class BusinessNewsProcessor:
             self.repository.update_message(
                 int(item["id"]), status="article_pending_forward", status_reason="稿件内容待接转发"
             )
+            self._ack_article_if_needed(item)
             return
         if local_doc_path:
             cleanup_document_file(local_doc_path)
@@ -789,17 +823,28 @@ class BusinessTelegramWorker:
         repository: BusinessNewsRepository,
         telegram: TelegramBotApi,
         processor: BusinessNewsProcessor,
+        article_acker: Any = None,
         workers: int = 4,
         poll_timeout_seconds: int = 50,
     ) -> None:
         self.repository = repository
         self.telegram = telegram
         self.processor = processor
+        self.article_acker = article_acker
         self.workers = max(1, min(16, int(workers)))
         self.poll_timeout_seconds = max(1, min(50, int(poll_timeout_seconds)))
         self._futures: set[Future[Any]] = set()
         self._futures_lock = threading.Lock()
         self._bot_id: str | None = None
+
+    def _ignore_self_ack(self) -> tuple[str, str] | None:
+        if self.article_acker is None:
+            return None
+        user_id = getattr(self.article_acker, "self_user_id", None)
+        ack_text = getattr(self.article_acker, "ack_text", None)
+        if user_id and ack_text:
+            return (str(user_id), str(ack_text))
+        return None
 
     def run_forever(self) -> None:
         me = self.telegram.get_me().get("result")
@@ -809,34 +854,42 @@ class BusinessTelegramWorker:
         interrupted = self.repository.discard_interrupted()
         if interrupted:
             print(f"[odaily] business telegram discarded interrupted={interrupted}")
+        if self.article_acker is not None and hasattr(self.article_acker, "start"):
+            self.article_acker.start()
         print("[odaily] business telegram worker started")
-        self._skip_initial_backlog_if_needed()
-        with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="business-news") as executor:
-            while True:
-                self._dispatch_pending(executor)
-                offset = self.repository.last_update_id(self._bot_id)
-                try:
-                    updates = self.telegram.get_updates(
-                        offset=offset + 1 if offset is not None else None,
-                        timeout_seconds=self.poll_timeout_seconds,
-                    )
-                    for update in updates:
-                        discovered = self.repository.ingest_update(
-                            update,
-                            source_urls=_message_urls(update),
-                            link_only=_message_is_link_only(update),
-                            own_bot_id=self._bot_id,
-                            bot_id=self._bot_id,
+        try:
+            self._skip_initial_backlog_if_needed()
+            with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="business-news") as executor:
+                while True:
+                    self._dispatch_pending(executor)
+                    offset = self.repository.last_update_id(self._bot_id)
+                    try:
+                        updates = self.telegram.get_updates(
+                            offset=offset + 1 if offset is not None else None,
+                            timeout_seconds=self.poll_timeout_seconds,
                         )
-                        if discovered and discovered["newly_discovered"]:
-                            title = str(discovered["chat_title"] or "").replace("\n", " ")[:100]
-                            print(
-                                "[odaily] business telegram group discovered "
-                                f"chat_id={discovered['chat_id']} title={title or '-'}"
+                        ignore_self_ack = self._ignore_self_ack()
+                        for update in updates:
+                            discovered = self.repository.ingest_update(
+                                update,
+                                source_urls=_message_urls(update),
+                                link_only=_message_is_link_only(update),
+                                own_bot_id=self._bot_id,
+                                bot_id=self._bot_id,
+                                ignore_self_ack=ignore_self_ack,
                             )
-                except Exception as exc:
-                    print(f"[odaily] business telegram receive failed error={type(exc).__name__}")
-                    time.sleep(3)
+                            if discovered and discovered["newly_discovered"]:
+                                title = str(discovered["chat_title"] or "").replace("\n", " ")[:100]
+                                print(
+                                    "[odaily] business telegram group discovered "
+                                    f"chat_id={discovered['chat_id']} title={title or '-'}"
+                                )
+                    except Exception as exc:
+                        print(f"[odaily] business telegram receive failed error={type(exc).__name__}")
+                        time.sleep(3)
+        finally:
+            if self.article_acker is not None and hasattr(self.article_acker, "close"):
+                self.article_acker.close()
 
     def _skip_initial_backlog_if_needed(self) -> None:
         if self.repository.last_update_id(self._bot_id) is not None:
@@ -915,6 +968,7 @@ def build_business_telegram_worker() -> BusinessTelegramWorker:
         backoff_seconds=0,
     )
     telegram_api = TelegramBotApi(token)
+    article_acker = build_business_article_telethon_acker()
     processor = BusinessNewsProcessor(
         repository=repository,
         ai_client=ai_client,
@@ -925,11 +979,13 @@ def build_business_telegram_worker() -> BusinessTelegramWorker:
         push_client=push_client,
         feed_writer=LocalEditorPluginFeedWriter(),
         telegram=telegram_api,
+        article_acker=article_acker,
     )
     return BusinessTelegramWorker(
         repository=repository,
         telegram=telegram_api,
         processor=processor,
+        article_acker=article_acker,
         workers=int(os.getenv("BUSINESS_NEWS_WORKERS") or 4),
         poll_timeout_seconds=int(os.getenv("BUSINESS_NEWS_POLL_TIMEOUT_SECONDS") or 50),
     )
