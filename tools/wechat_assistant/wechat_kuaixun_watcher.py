@@ -620,7 +620,8 @@ def main() -> None:
     parser.add_argument("--window-index", type=int, default=1, help="Main WeChat window index (only counts title=='微信').")
     parser.add_argument("--hwnd", type=int, default=0, help="Pin watcher to a specific WeChat hwnd (overrides --window-index).")
     parser.add_argument("--group-name", type=str, default=DEFAULT_GROUP_NAME)
-    parser.add_argument("--interval", type=float, default=30.0, help="Poll interval in seconds (default 30).")
+    parser.add_argument("--interval", type=float, default=30.0, help="OCR & alert poll interval in seconds (default 30).")
+    parser.add_argument("--article-interval", type=float, default=5.0, help="Business article poll interval in seconds (default 5; rechecks idle every 1s once pending).")
     parser.add_argument("--min-lines", type=int, default=5, help="Minimum OCR lines (>4 means >=5).")
     parser.add_argument("--self-person", type=str, default="malvo", help="Roster person_key for green self bubbles.")
     parser.add_argument("--api-url", type=str, default=DEFAULT_API_URL)
@@ -690,14 +691,88 @@ def main() -> None:
 
         forward_mod = _forward_mod
 
+    article_interval = max(1.0, float(args.article_interval))
+    next_ocr_at = 0.0
+    next_article_at = 0.0
+    article_waiting_for_idle = False
+    last_article_wait_log = 0.0
+
+    def _sleep_next() -> None:
+        wake_at = next_ocr_at
+        if forward_mod is not None and forward_enabled and token:
+            wake_at = min(wake_at, next_article_at)
+        time.sleep(max(0.1, wake_at - time.monotonic()))
+
     print(
         f"[OdAIly 微信助手] started group={args.group_name} interval={args.interval}s "
+        f"article_interval={article_interval}s "
         f"min_lines={args.min_lines} self={args.self_person} "
         f"article_forward={forward_enabled} post_dedup={post_dedup_enabled} hot_topic_alerts={hot_topic_enabled} dry_run={args.dry_run}"
     )
 
     while True:
         try:
+            now = time.monotonic()
+            if forward_mod is not None and forward_enabled and token and now >= next_article_at:
+                try:
+                    if article_waiting_for_idle and get_desktop_idle_seconds() < args.idle_seconds:
+                        if now - last_article_wait_log >= 10.0:
+                            print(
+                                f"[article-forwarder] pending article waiting for {args.idle_seconds}s "
+                                "desktop idle (rechecking every 1s)..."
+                            )
+                            last_article_wait_log = now
+                        next_article_at = time.monotonic() + 1.0
+                    else:
+                        pow_args = argparse.Namespace(
+                            window_index=args.pow_window_index or args.window_index,
+                            hwnd=args.hwnd if not args.pow_window_index else 0,
+                            max_scroll_pages=args.max_scroll_pages,
+                            ctrl_enter=args.ctrl_enter,
+                            dry_run=args.dry_run,
+                            idle_seconds=args.idle_seconds,
+                            no_restore_clipboard=args.no_restore_clipboard,
+                            no_restore_focus=args.no_restore_focus,
+                            chat_pane_left_ratio=args.chat_pane_left_ratio,
+                            list_left_ratio=args.list_left_ratio,
+                            list_right_ratio=args.list_right_ratio,
+                            list_top_ratio=args.list_top_ratio,
+                            list_bottom_ratio=args.list_bottom_ratio,
+                            header_top_ratio=args.header_top_ratio,
+                            header_bottom_ratio=args.header_bottom_ratio,
+                            input_click_y_ratio=args.input_click_y_ratio,
+                            scale=args.scale,
+                            min_score=args.min_score,
+                        )
+                        _, article_waiting_for_idle = forward_mod.poll_and_forward_articles_tick(
+                            session=session,
+                            api_base=args.api_base,
+                            token=token,
+                            ocr_engine=ocr_engine,
+                            args=pow_args,
+                            limit=args.forward_limit,
+                        )
+                        if article_waiting_for_idle:
+                            last_article_wait_log = time.monotonic()
+                            print(
+                                f"[article-forwarder] pending article waiting for {args.idle_seconds}s "
+                                "desktop idle (rechecking every 1s)..."
+                            )
+                            next_article_at = last_article_wait_log + 1.0
+                        else:
+                            next_article_at = time.monotonic() + article_interval
+                except Exception as exc:
+                    article_waiting_for_idle = False
+                    next_article_at = time.monotonic() + article_interval
+                    print(f"[article-forwarder] tick error: {exc}", file=sys.stderr)
+
+            if time.monotonic() < next_ocr_at:
+                if args.once:
+                    break
+                _sleep_next()
+                continue
+            next_ocr_at = time.monotonic() + args.interval
+
             if forward_mod is not None and post_dedup_enabled and token:
                 try:
                     forward_mod.poll_and_send_post_dedup_once(session=session,api_base=args.api_base,token=token,
@@ -710,38 +785,6 @@ def main() -> None:
                         session_id=hot_topic_session,ocr_engine=ocr_engine,args=args)
                 except Exception as exc:
                     print(f"[hottopic] tick error: {exc}", file=sys.stderr)
-            if forward_mod is not None and forward_enabled and token:
-                try:
-                    pow_args = argparse.Namespace(
-                        window_index=args.pow_window_index or args.window_index,
-                        hwnd=args.hwnd if not args.pow_window_index else 0,
-                        max_scroll_pages=args.max_scroll_pages,
-                        ctrl_enter=args.ctrl_enter,
-                        dry_run=args.dry_run,
-                        idle_seconds=args.idle_seconds,
-                        no_restore_clipboard=args.no_restore_clipboard,
-                        no_restore_focus=args.no_restore_focus,
-                        chat_pane_left_ratio=args.chat_pane_left_ratio,
-                        list_left_ratio=args.list_left_ratio,
-                        list_right_ratio=args.list_right_ratio,
-                        list_top_ratio=args.list_top_ratio,
-                        list_bottom_ratio=args.list_bottom_ratio,
-                        header_top_ratio=args.header_top_ratio,
-                        header_bottom_ratio=args.header_bottom_ratio,
-                        input_click_y_ratio=args.input_click_y_ratio,
-                        scale=args.scale,
-                        min_score=args.min_score,
-                    )
-                    forward_mod.poll_and_forward_articles_once(
-                        session=session,
-                        api_base=args.api_base,
-                        token=token,
-                        ocr_engine=ocr_engine,
-                        args=pow_args,
-                        limit=args.forward_limit,
-                    )
-                except Exception as exc:
-                    print(f"[article-forwarder] tick error: {exc}", file=sys.stderr)
 
             hwnd, cx, cy, cw, ch, standalone = resolve_pane_geometry(args)
             pane_x = cx if standalone else cx + int(cw * args.chat_pane_left_ratio)
@@ -759,7 +802,7 @@ def main() -> None:
                     was_covered = True
                 if args.once:
                     break
-                time.sleep(args.interval)
+                _sleep_next()
                 continue
             if was_covered:
                 print(f"[watcher] WeChat window #{args.window_index} (hwnd={hwnd}) is uncovered; resuming OCR.")
@@ -837,7 +880,7 @@ def main() -> None:
                     if not switched:
                         if args.once:
                             break
-                        time.sleep(args.interval)
+                        _sleep_next()
                         continue
                 else:
                     last_waiting_header = None
@@ -925,7 +968,7 @@ def main() -> None:
 
         if args.once:
             break
-        time.sleep(args.interval)
+        _sleep_next()
 
 
 if __name__ == "__main__":

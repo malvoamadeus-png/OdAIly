@@ -25,8 +25,10 @@ from packages.x_processing.formatter import format_brief, parse_draft_output
 from .helpers import (
     MAX_DOCUMENT_BYTES,
     MIN_TEXT_LENGTH,
+    MSX_MUTED_ARTICLE_FORWARD_REASON,
     cleanup_document_file,
     compact_text_length,
+    is_article_forward_muted,
     resolve_docs_dir,
     sanitize_filename,
 )
@@ -477,12 +479,29 @@ class BusinessNewsProcessor:
 
         has_document = bool(str(item.get("document_file_id") or "").strip())
         document_name = str(item.get("document_name") or "").strip() or None
-        local_doc_path = self._download_document_if_needed(item) if has_document else None
         reply_excerpt = self._resolve_reply_excerpt(item)
         compact_len = compact_text_length(raw_text)
+        article_muted = is_article_forward_muted(
+            customer_name=item.get("customer_name"),
+            chat_title=item.get("chat_title"),
+            document_name=document_name,
+            raw_text=raw_text,
+            source_url=source_url,
+        )
 
         # Pure document upload or document with short caption -> route directly as article without wasting an AI call.
         if has_document and compact_len < MIN_TEXT_LENGTH:
+            if article_muted:
+                self.repository.update_message(
+                    int(item["id"]),
+                    classification="article",
+                    classification_reason=f"客户发送文档稿件（{document_name or '附件'}）",
+                    status="article_forward_muted",
+                    status_reason=MSX_MUTED_ARTICLE_FORWARD_REASON,
+                    document_local_path=None,
+                )
+                return
+            self._download_document_if_needed(item)
             self.repository.update_message(
                 int(item["id"]),
                 classification="article",
@@ -491,6 +510,8 @@ class BusinessNewsProcessor:
                 status_reason="稿件内容待接转发",
             )
             return
+
+        local_doc_path = self._download_document_if_needed(item) if (has_document and not article_muted) else None
 
         request_context, candidate_ids = self._request_context(item, reply_excerpt)
 
@@ -535,6 +556,16 @@ class BusinessNewsProcessor:
             self._record_request(item, ai_result, candidate_ids)
             return
         if classification == "article":
+            if article_muted:
+                if local_doc_path:
+                    cleanup_document_file(local_doc_path)
+                self.repository.update_message(
+                    int(item["id"]),
+                    status="article_forward_muted",
+                    status_reason=MSX_MUTED_ARTICLE_FORWARD_REASON,
+                    document_local_path=None,
+                )
+                return
             self.repository.update_message(
                 int(item["id"]), status="article_pending_forward", status_reason="稿件内容待接转发"
             )

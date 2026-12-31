@@ -5,6 +5,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from packages.common.paths import get_paths
 
@@ -13,10 +14,13 @@ MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
 ALLOWED_DOCUMENT_EXTENSIONS = frozenset(
     {".doc", ".docx", ".pdf", ".txt", ".md", ".rtf", ".odt", ".wps"}
 )
+MSX_MUTED_ARTICLE_KEYWORD = "每日观察"
+MSX_MUTED_ARTICLE_FORWARD_REASON = "命中 MSX 每日观察屏蔽规则，已静默不转发微信群"
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _AT_MENTION_RE = re.compile(r"@\S+")
 _SAFE_FILENAME_RE = re.compile(r"[^\w.\-\u4e00-\u9fff ]+", re.UNICODE)
+_MSX_SOURCE_RE = re.compile(r"(?<![A-Za-z0-9])msx(?![A-Za-z0-9])", re.IGNORECASE)
 _FOLLOWUP_CUE_RE = re.compile(
     r"(?:老师|麻烦|辛苦|更新|发了|没发|未发|审核|看看|看一下|催|进度|好了|发布|稿件|文章|专栏|"
     r"问下|请问|还没|几时|啥时候|什么时候|推一下|帮忙|搞定|上线了吗|发了吗|看了吗|弄好)"
@@ -131,6 +135,32 @@ def is_short_followup_candidate(
     if "@" in raw:
         return True
     return bool(_FOLLOWUP_CUE_RE.search(raw))
+
+
+def is_article_forward_muted(
+    *,
+    customer_name: str | None = None,
+    chat_title: str | None = None,
+    document_name: str | None = None,
+    raw_text: str | None = None,
+    source_url: str | None = None,
+) -> bool:
+    """Return True when a business article should be silently muted instead of forwarded to WeChat.
+
+    Dedicated rule: articles from MSX whose title/filename/text contains "每日观察" are muted.
+    """
+    is_msx = any(
+        _MSX_SOURCE_RE.search(str(source or ""))
+        for source in (customer_name, chat_title)
+    )
+    if not is_msx:
+        return False
+    haystacks = (
+        str(document_name or ""),
+        str(raw_text or ""),
+        unquote(str(source_url or "")),
+    )
+    return any(MSX_MUTED_ARTICLE_KEYWORD in text for text in haystacks)
 
 
 def format_article_forward_text(

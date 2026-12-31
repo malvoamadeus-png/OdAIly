@@ -1085,7 +1085,13 @@ class EditorPluginNewsGenService:
         return {"items": repo.list_recent(limit=limit)}
 
     def claim_business_articles_for_forward(self, payload: dict[str, Any]) -> dict[str, Any]:
-        from packages.business_news.helpers import format_article_forward_text, resolve_safe_document_path
+        from packages.business_news.helpers import (
+            MSX_MUTED_ARTICLE_FORWARD_REASON,
+            cleanup_document_file,
+            format_article_forward_text,
+            is_article_forward_muted,
+            resolve_safe_document_path,
+        )
 
         try:
             limit = int(payload.get("limit") or 5)
@@ -1095,6 +1101,23 @@ class EditorPluginNewsGenService:
         rows = self.business_news.claim_articles_for_forward(limit=max(1, min(20, limit)), peek=peek)
         items: list[dict[str, Any]] = []
         for row in rows:
+            if is_article_forward_muted(
+                customer_name=row.get("customer_name"),
+                chat_title=row.get("chat_title"),
+                document_name=row.get("document_name"),
+                raw_text=row.get("raw_text"),
+                source_url=row.get("source_url"),
+            ):
+                if not peek:
+                    muted_result = self.business_news.ack_article_forward(
+                        int(row["id"]),
+                        ok=True,
+                        muted=True,
+                        note=MSX_MUTED_ARTICLE_FORWARD_REASON,
+                    )
+                    if muted_result and muted_result.get("document_local_path"):
+                        cleanup_document_file(str(muted_result["document_local_path"]))
+                continue
             doc_path = resolve_safe_document_path(row.get("document_local_path"))
             has_doc = doc_path is not None
             items.append(
@@ -1143,11 +1166,12 @@ class EditorPluginNewsGenService:
         except (TypeError, ValueError) as exc:
             raise EditorPluginApiError("id 必须是整数") from exc
         ok = bool(payload.get("ok"))
+        muted = bool(payload.get("muted"))
         note = str(payload.get("note") or "").strip()[:300] or None
-        result = self.business_news.ack_article_forward(inbox_id, ok=ok, note=note)
+        result = self.business_news.ack_article_forward(inbox_id, ok=ok, note=note, muted=muted)
         if result is None:
             raise EditorPluginApiError("稿件不存在", status_code=HTTPStatus.NOT_FOUND)
-        if ok and result.get("document_local_path"):
+        if (ok or muted) and result.get("document_local_path"):
             cleanup_document_file(str(result["document_local_path"]))
         return {"id": int(result["id"]), "status": str(result["status"])}
 

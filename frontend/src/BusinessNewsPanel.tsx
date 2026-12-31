@@ -31,6 +31,7 @@ const statusLabels: Record<string, string> = {
   article_forwarding: '稿件转发中',
   article_forwarded: '稿件已转发',
   article_forward_failed: '稿件转发失败',
+  article_forward_muted: '稿件静默屏蔽',
   publish_request_detected: '首次发布请求',
   follow_up_detected: '待跟进催单',
   skipped_long_content: '长内容跳过',

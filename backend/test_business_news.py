@@ -714,3 +714,225 @@ def test_new_newsflash_with_polite_request_is_still_written_and_backgrounded(tmp
     assert row["status"] == "backgrounded"
     assert len(push.calls) == 1
     assert len(feed.notices) == 1
+
+
+def test_msx_daily_observation_article_mute_helper() -> None:
+    from packages.business_news.helpers import is_article_forward_muted
+
+    assert is_article_forward_muted(
+        customer_name="MSX",
+        chat_title="MSX & 星球日报对接群",
+        document_name="MSX美股每日观察_Snap最高赔5亿美元.docx",
+    )
+    assert is_article_forward_muted(
+        customer_name="msx",
+        raw_text="帮我们安排今天的每日观察哈～",
+    )
+    assert is_article_forward_muted(
+        customer_name="",
+        chat_title="MSX & 星球日报对接群",
+        document_name="每日观察_20261231.docx",
+    )
+    # Non-每日观察 MSX article should NOT be muted
+    assert not is_article_forward_muted(
+        customer_name="MSX",
+        chat_title="MSX & 星球日报对接群",
+        document_name="MSX品牌深度专访.docx",
+        raw_text="麻烦审核安排专栏",
+    )
+    # Other customer with 每日观察 should NOT be muted
+    assert not is_article_forward_muted(
+        customer_name="BiyaPay",
+        chat_title="BiyaPay & Odaily",
+        document_name="BiyaPay每日观察.docx",
+        raw_text="帮我们安排今天的每日观察哈～",
+    )
+    # Substring collision like CMSX should NOT match MSX
+    assert not is_article_forward_muted(
+        customer_name="CMSX",
+        chat_title="CMSX & Odaily",
+        document_name="每日观察.docx",
+    )
+
+
+def test_msx_daily_observation_document_and_text_articles_are_silently_muted(tmp_path: Path, monkeypatch) -> None:
+    docs_dir = tmp_path / "docs"
+    monkeypatch.setenv("ODAILY_BUSINESS_NEWS_DOCS_DIR", str(docs_dir))
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    discovered = repository.ingest_update(
+        _message_update(1, 1, chat_id=-4846730588, chat_title="MSX & 星球日报对接群", text="群组介绍消息"),
+        source_urls=[],
+        own_bot_id="999",
+    )
+    assert discovered is not None
+    repository.save_group(chat_id=discovered["chat_id"], customer_name="MSX", enabled=True)
+
+    # 1. Pure .docx upload with 每日观察 in filename -> muted without downloading document
+    doc_update = _message_update(2, 2, chat_id=-4846730588, chat_title="MSX & 星球日报对接群", text=None)
+    doc_update["message"]["document"] = {
+        "file_id": "file_msx_daily",
+        "file_name": "MSX美股每日观察_Snap最高赔5亿美元.docx",
+        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "file_size": 2048,
+    }
+    repository.ingest_update(doc_update, source_urls=[], own_bot_id="999")
+
+    # 2. Companion text message classified as article mentioning 每日观察 -> muted
+    text_update = _message_update(
+        3,
+        3,
+        chat_id=-4846730588,
+        chat_title="MSX & 星球日报对接群",
+        text="帮我们安排今天的每日观察哈～",
+    )
+    repository.ingest_update(text_update, source_urls=[], own_bot_id="999")
+
+    # 3. Non-每日观察 MSX document -> still queued for forwarding
+    other_doc = _message_update(4, 4, chat_id=-4846730588, chat_title="MSX & 星球日报对接群", text=None)
+    other_doc["message"]["document"] = {
+        "file_id": "file_msx_other",
+        "file_name": "MSX品牌升级通稿.docx",
+        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "file_size": 1024,
+    }
+    repository.ingest_update(other_doc, source_urls=[], own_bot_id="999")
+
+    class _TrackingTelegram:
+        def __init__(self) -> None:
+            self.downloaded: list[str] = []
+
+        def get_file(self, file_id: str) -> dict:
+            self.downloaded.append(file_id)
+            return {"file_path": f"documents/{file_id}.docx"}
+
+        def download_file(self, file_path: str, destination, *, max_bytes: int) -> int:
+            Path(destination).parent.mkdir(parents=True, exist_ok=True)
+            Path(destination).write_bytes(b"fake-docx")
+            return 9
+
+    telegram = _TrackingTelegram()
+    ai = _FakeAI(
+        {
+            "classification": "article",
+            "reason": "请求安排每日观察稿件",
+            "writing_style": "none",
+            "title": "",
+            "content": "",
+        }
+    )
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=ai,
+        model="odaily-gpt-writer",
+        push_client=_FakePush(),  # type: ignore[arg-type]
+        feed_writer=_FakeFeed(),  # type: ignore[arg-type]
+        telegram=telegram,  # type: ignore[arg-type]
+    )
+
+    for pending in repository.claim_pending(10):
+        processor.process(pending)
+
+    items_by_msg = {item["message_id"]: item for item in repository.list_dashboard({})["items"]}
+    assert items_by_msg[2]["classification"] == "article"
+    assert items_by_msg[2]["status"] == "article_forward_muted"
+    assert items_by_msg[2]["document_local_path"] is None
+    assert items_by_msg[3]["classification"] == "article"
+    assert items_by_msg[3]["status"] == "article_forward_muted"
+    assert items_by_msg[4]["classification"] == "article"
+    assert items_by_msg[4]["status"] == "article_pending_forward"
+    assert telegram.downloaded == ["file_msx_other"]
+
+    queued = repository.claim_articles_for_forward(limit=10, peek=True)
+    assert [row["message_id"] for row in queued] == [4]
+
+
+def test_msx_daily_observation_newsflash_is_not_muted(tmp_path: Path) -> None:
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    discovered = repository.ingest_update(
+        _message_update(1, 1, chat_id=-4846730588, chat_title="MSX & 星球日报对接群", text="群组介绍消息"),
+        source_urls=[],
+        own_bot_id="999",
+    )
+    assert discovered is not None
+    repository.save_group(chat_id=discovered["chat_id"], customer_name="MSX", enabled=True)
+    repository.ingest_update(
+        _message_update(
+            2,
+            2,
+            chat_id=-4846730588,
+            chat_title="MSX & 星球日报对接群",
+            text="MSX 每日观察栏目发布最新美股代币交易量数据，本周成交额突破 1 亿美元。",
+        ),
+        source_urls=[],
+        own_bot_id="999",
+    )
+    push, feed = _FakePush(), _FakeFeed()
+    processor = BusinessNewsProcessor(
+        repository=repository,
+        ai_client=_FakeAI(
+            {
+                "classification": "newsflash",
+                "reason": "MSX 披露成交额数据属于快讯",
+                "writing_style": "plain",
+                "title": "MSX 本周美股代币成交额突破 1 亿美元",
+                "content": "MSX 每日观察栏目发布最新数据，本周美股代币成交额突破 1 亿美元。",
+            }
+        ),
+        model="odaily-gpt-writer",
+        push_client=push,  # type: ignore[arg-type]
+        feed_writer=feed,  # type: ignore[arg-type]
+    )
+    processor.process(repository.claim_pending(1)[0])
+    row = repository.list_dashboard({})["items"][0]
+    assert row["classification"] == "newsflash"
+    assert row["status"] == "backgrounded"
+    assert len(push.calls) == 1
+    assert len(feed.notices) == 1
+
+
+def test_claim_api_silently_mutes_prequeued_msx_daily_observation_article(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from packages.editor_plugin_api import EditorPluginNewsGenService
+
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ODAILY_BUSINESS_NEWS_DOCS_DIR", str(docs_dir))
+    repository = BusinessNewsRepository(tmp_path / "main.sqlite")
+    discovered = repository.ingest_update(
+        _message_update(1, 1, chat_id=-4846730588, chat_title="MSX & 星球日报对接群", text="群组介绍消息"),
+        source_urls=[],
+        own_bot_id="999",
+    )
+    assert discovered is not None
+    repository.save_group(chat_id=discovered["chat_id"], customer_name="MSX", enabled=True)
+
+    doc_update = _message_update(2, 2, chat_id=-4846730588, chat_title="MSX & 星球日报对接群", text=None)
+    doc_update["message"]["document"] = {
+        "file_id": "file_prequeued",
+        "file_name": "MSX美股每日观察_测试.docx",
+        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "file_size": 512,
+    }
+    repository.ingest_update(doc_update, source_urls=[], own_bot_id="999")
+    item = repository.claim_pending(1)[0]
+    local_file = docs_dir / f"{item['id']}_MSX美股每日观察_测试.docx"
+    local_file.write_bytes(b"prequeued-doc")
+    repository.update_message(
+        int(item["id"]),
+        classification="article",
+        status="article_pending_forward",
+        status_reason="稿件内容待接转发",
+        document_local_path=str(local_file),
+    )
+
+    service = SimpleNamespace(business_news=repository)
+    peek_result = EditorPluginNewsGenService.claim_business_articles_for_forward(service, {"limit": 5, "peek": True})
+    assert peek_result["items"] == []
+    assert local_file.exists()
+
+    claim_result = EditorPluginNewsGenService.claim_business_articles_for_forward(service, {"limit": 5, "peek": False})
+    assert claim_result["items"] == []
+    assert not local_file.exists()
+    row = repository.list_dashboard({})["items"][0]
+    assert row["status"] == "article_forward_muted"
+    assert row["document_local_path"] is None

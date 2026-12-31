@@ -329,7 +329,7 @@ class BusinessNewsRepository:
         with connect_sqlite(self.database_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                """SELECT m.*,g.customer_name FROM business_message_inbox m
+                """SELECT m.*,g.chat_title,g.customer_name FROM business_message_inbox m
                    JOIN business_telegram_groups g USING(chat_id)
                    WHERE m.status='pending' ORDER BY m.id LIMIT ?""",
                 (max(1, min(32, int(limit))),),
@@ -406,6 +406,7 @@ class BusinessNewsRepository:
         *,
         ok: bool,
         note: str | None = None,
+        muted: bool = False,
     ) -> dict[str, Any] | None:
         now = _iso()
         clean_note = str(note or "").strip()[:300] or None
@@ -418,7 +419,18 @@ class BusinessNewsRepository:
             if row is None:
                 return None
             old_doc_path = row["document_local_path"]
-            if ok:
+            if muted:
+                conn.execute(
+                    """UPDATE business_message_inbox
+                       SET status='article_forward_muted',
+                           status_reason=?,
+                           forward_note=?,
+                           document_local_path=NULL,
+                           updated_at=?
+                       WHERE id=?""",
+                    (clean_note or "稿件已静默屏蔽，不转发微信群", clean_note, now, int(inbox_id)),
+                )
+            elif ok:
                 conn.execute(
                     """UPDATE business_message_inbox
                        SET status='article_forwarded',
@@ -442,8 +454,8 @@ class BusinessNewsRepository:
                 )
         return {
             "id": int(inbox_id),
-            "status": "article_forwarded" if ok else "article_forward_failed",
-            "document_local_path": old_doc_path if ok else None,
+            "status": "article_forward_muted" if muted else ("article_forwarded" if ok else "article_forward_failed"),
+            "document_local_path": old_doc_path if (ok or muted) else None,
         }
 
     def lookup_recent_text(self, chat_id: str, message_id: int) -> str | None:

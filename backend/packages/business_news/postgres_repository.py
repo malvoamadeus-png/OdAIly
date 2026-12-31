@@ -159,7 +159,7 @@ class PostgresBusinessNewsRepository:
         return {'chat_id':chat_id,'chat_title':title,'update_id':update_id,'message_id':message_id,'newly_discovered':not existed}
     def claim_pending(self,limit=4):
         with self._connect() as c:
-            rows=c.execute("SELECT m.*,g.customer_name FROM business_message_inbox m JOIN business_telegram_groups g USING(chat_id) WHERE m.status='pending' ORDER BY m.id LIMIT %s FOR UPDATE OF m SKIP LOCKED",(max(1,min(32,int(limit))),)).fetchall()
+            rows=c.execute("SELECT m.*,g.chat_title,g.customer_name FROM business_message_inbox m JOIN business_telegram_groups g USING(chat_id) WHERE m.status='pending' ORDER BY m.id LIMIT %s FOR UPDATE OF m SKIP LOCKED",(max(1,min(32,int(limit))),)).fetchall()
             ids=[r['id'] for r in rows]
             if ids:c.execute("UPDATE business_message_inbox SET status='processing',updated_at=now() WHERE id=ANY(%s) AND status='pending'",(ids,))
         return [dict(r) for r in rows]
@@ -222,17 +222,19 @@ class PostgresBusinessNewsRepository:
         with self._connect() as c:
             r=c.execute('SELECT id,status,document_name,document_mime_type,document_size,document_local_path FROM business_message_inbox WHERE id=%s',(int(inbox_id),)).fetchone()
         return dict(r) if r is not None else None
-    def ack_article_forward(self,inbox_id,*,ok,note=None):
+    def ack_article_forward(self,inbox_id,*,ok,note=None,muted=False):
         clean_note=str(note or '').strip()[:300] or None
         with self._connect() as c:
             row=c.execute('SELECT id,document_local_path FROM business_message_inbox WHERE id=%s FOR UPDATE',(int(inbox_id),)).fetchone()
             if row is None:return None
             old_path=row['document_local_path']
-            if ok:
+            if muted:
+                c.execute("UPDATE business_message_inbox SET status='article_forward_muted',status_reason=%s,forward_note=%s,document_local_path=NULL,updated_at=now() WHERE id=%s",(clean_note or '稿件已静默屏蔽，不转发微信群',clean_note,int(inbox_id)))
+            elif ok:
                 c.execute("UPDATE business_message_inbox SET status='article_forwarded',status_reason='稿件已转发微信群',forwarded_at=now(),forward_note=%s,document_local_path=NULL,updated_at=now() WHERE id=%s",(clean_note,int(inbox_id)))
             else:
                 c.execute("UPDATE business_message_inbox SET status='article_forward_failed',status_reason=%s,forward_note=%s,updated_at=now() WHERE id=%s",(clean_note or '稿件转发失败',clean_note,int(inbox_id)))
-        return {'id':int(inbox_id),'status':'article_forwarded' if ok else 'article_forward_failed','document_local_path':old_path if ok else None}
+        return {'id':int(inbox_id),'status':'article_forward_muted' if muted else ('article_forwarded' if ok else 'article_forward_failed'),'document_local_path':old_path if (ok or muted) else None}
     def lookup_recent_text(self,chat_id,message_id):
         with self._connect() as c:
             r=c.execute('SELECT text_content FROM business_telegram_recent_messages WHERE chat_id=%s AND message_id=%s',(str(chat_id),int(message_id))).fetchone()

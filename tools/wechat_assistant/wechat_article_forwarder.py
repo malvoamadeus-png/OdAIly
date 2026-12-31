@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+from urllib.parse import unquote
 
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
@@ -50,6 +51,26 @@ DEFAULT_TEMP_DIR = Path(tempfile.gettempdir()) / "odaily_article_docs"
 CF_HDROP = 15
 GMEM_MOVEABLE = 0x0002
 _SAFE_NAME_RE = re.compile(r"[^\w.\-\u4e00-\u9fff ]+", re.UNICODE)
+_MSX_SOURCE_RE = re.compile(r"(?<![A-Za-z0-9])msx(?![A-Za-z0-9])", re.IGNORECASE)
+MSX_MUTED_ARTICLE_KEYWORD = "每日观察"
+MSX_MUTED_ARTICLE_FORWARD_REASON = "命中 MSX 每日观察屏蔽规则，已静默不转发微信群"
+
+
+def is_article_forward_muted(item: dict[str, Any]) -> bool:
+    """Silently mute MSX articles whose name/text contains 每日观察."""
+    is_msx = any(
+        _MSX_SOURCE_RE.search(str(source or ""))
+        for source in (item.get("customer_name"), item.get("chat_title"))
+    )
+    if not is_msx:
+        return False
+    haystacks = (
+        str(item.get("document_name") or ""),
+        str(item.get("raw_text") or ""),
+        str(item.get("forward_text") or ""),
+        unquote(str(item.get("source_url") or "")),
+    )
+    return any(MSX_MUTED_ARTICLE_KEYWORD in text for text in haystacks)
 
 
 class _LASTINPUTINFO(ctypes.Structure):
@@ -253,10 +274,14 @@ def ack_article(
     *,
     ok: bool,
     note: str = "",
+    muted: bool = False,
 ) -> None:
+    payload: dict[str, Any] = {"id": int(inbox_id), "ok": bool(ok), "note": note[:300]}
+    if muted:
+        payload["muted"] = True
     resp = session.post(
         f"{api_base.rstrip('/')}/internal/business-articles/ack",
-        json={"id": int(inbox_id), "ok": bool(ok), "note": note[:300]},
+        json=payload,
         headers={"Authorization": f"Bearer {token}"},
         timeout=15,
     )
@@ -459,7 +484,7 @@ def poll_and_send_hottopic_once(*, session: requests.Session, api_base: str, tok
     return len(items)
 
 
-def poll_and_forward_articles_once(
+def poll_and_forward_articles_tick(
     *,
     session: requests.Session,
     api_base: str,
@@ -468,18 +493,43 @@ def poll_and_forward_articles_once(
     args: argparse.Namespace,
     limit: int = 5,
     temp_dir: Path = DEFAULT_TEMP_DIR,
-) -> int:
-    """Claim pending business articles (when desktop is idle) and forward them to 新POW群.
+) -> tuple[int, bool]:
+    """Claim pending business articles and forward them to 新POW群.
 
-    Returns the number of items processed in this tick.
+    Returns ``(processed_count, waiting_for_idle)``. When the desktop is busy,
+    this performs a lightweight non-claiming ``peek`` so pending articles trigger
+    1-second idle rechecks instead of waiting for a full poll interval.
     """
     if get_desktop_idle_seconds() < args.idle_seconds:
-        return 0
+        pending = [
+            item
+            for item in claim_articles(session, api_base, token, limit=limit, peek=True)
+            if not is_article_forward_muted(item)
+        ]
+        return 0, bool(pending)
 
     items = claim_articles(session, api_base, token, limit=limit, peek=args.dry_run)
     processed = 0
     for item in items:
         inbox_id = int(item["id"])
+        if is_article_forward_muted(item):
+            if args.dry_run:
+                print(f"[article-forwarder][dry-run] muted id={inbox_id} (MSX 每日观察)")
+            else:
+                try:
+                    ack_article(
+                        session,
+                        api_base,
+                        token,
+                        inbox_id,
+                        ok=True,
+                        muted=True,
+                        note=MSX_MUTED_ARTICLE_FORWARD_REASON,
+                    )
+                    print(f"[article-forwarder] muted id={inbox_id} (MSX 每日观察)")
+                except Exception as exc:
+                    print(f"[article-forwarder] mute-ack failed id={inbox_id} error={exc}", file=sys.stderr)
+            continue
         forward_text = _format_local_fallback_text(item)
         local_file: Path | None = None
         try:
@@ -515,6 +565,29 @@ def poll_and_forward_articles_once(
                     pass
         finally:
             cleanup_temp_file(local_file)
+    return processed, False
+
+
+def poll_and_forward_articles_once(
+    *,
+    session: requests.Session,
+    api_base: str,
+    token: str,
+    ocr_engine: RapidOCR,
+    args: argparse.Namespace,
+    limit: int = 5,
+    temp_dir: Path = DEFAULT_TEMP_DIR,
+) -> int:
+    """Backward-compatible wrapper returning only the processed article count."""
+    processed, _ = poll_and_forward_articles_tick(
+        session=session,
+        api_base=api_base,
+        token=token,
+        ocr_engine=ocr_engine,
+        args=args,
+        limit=limit,
+        temp_dir=temp_dir,
+    )
     return processed
 
 
@@ -559,25 +632,37 @@ def main() -> None:
     session = requests.Session()
     print(f"[article-forwarder] started api_base={args.api_base} interval={args.interval}s dry_run={args.dry_run}")
 
+    waiting_for_idle = False
+    last_wait_log = 0.0
     while True:
         try:
-            poll_and_forward_articles_once(
-                session=session,
-                api_base=args.api_base,
-                token=token,
-                ocr_engine=ocr_engine,
-                args=args,
-                limit=args.limit,
-            )
+            if waiting_for_idle and get_desktop_idle_seconds() < args.idle_seconds:
+                now = time.monotonic()
+                if now - last_wait_log >= 10.0:
+                    print(f"[article-forwarder] pending article waiting for {args.idle_seconds}s desktop idle...")
+                    last_wait_log = now
+            else:
+                _, waiting_for_idle = poll_and_forward_articles_tick(
+                    session=session,
+                    api_base=args.api_base,
+                    token=token,
+                    ocr_engine=ocr_engine,
+                    args=args,
+                    limit=args.limit,
+                )
+                if waiting_for_idle:
+                    last_wait_log = time.monotonic()
+                    print(f"[article-forwarder] pending article waiting for {args.idle_seconds}s desktop idle...")
         except KeyboardInterrupt:
             print("[article-forwarder] stopped by user")
             break
         except Exception as exc:
+            waiting_for_idle = False
             print(f"[article-forwarder] tick error: {exc}", file=sys.stderr)
 
         if args.once:
             break
-        time.sleep(args.interval)
+        time.sleep(1.0 if waiting_for_idle else args.interval)
 
 
 if __name__ == "__main__":
