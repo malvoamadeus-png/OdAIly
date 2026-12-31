@@ -12,10 +12,12 @@ from packages.common.config import XProcessingSettings
 from packages.common.pg_runtime import close_postgres_pools
 from packages.jin10_monitor.models import Jin10Item
 from packages.jin10_monitor.repository import PostgresJin10MonitorRepository
+from packages.jin10_scheduled.copy import format_original
 from packages.jin10_scheduled.store import ScheduledJin10Store
 from packages.jin10_scheduled.timing import IDLE_LIMIT
 from packages.jin10_scheduled.worker import parse_review
 from packages.local_pipeline.processor import LocalPipelineProcessor
+from packages.x_processing.formatter import DraftBrief
 from packages.x_processing.repository import PostgresXProcessingRepository
 from packages.x_processing.worker import XProcessingWorker, forced_manual_review_reason_code
 
@@ -140,3 +142,71 @@ def test_scheduled_jin10_judge_requires_one_decision_per_item():
     assert parse_review(raw, 2) == [(True, "场内新进展"), (False, "预告")]
     with pytest.raises(ValueError):
         parse_review(raw.replace('"index":1', '"index":0'), 2)
+
+
+def test_format_original_strips_jin10_bracket_title_and_dateline_prefix():
+    formatted = format_original(
+        DraftBrief(
+            title="美联储官员淡化11月非农负增长的信号意义",
+            content="【美联储官员淡化11月非农负增长的信号意义】金十数据12月31日讯，美联储12月会议纪要显示，劳动力市场总体稳定。（金十）",
+        )
+    )
+    assert formatted.title == "美联储官员淡化11月非农负增长的信号意义"
+    assert formatted.content == "Odaily星球日报讯 美联储 12 月会议纪要显示，劳动力市场总体稳定。（金十）"
+
+    futures = format_original(
+        DraftBrief(
+            title="电池级碳酸锂价格上涨",
+            content="【电池级碳酸锂价格上涨】金十期货12月2日讯：据Mysteel数据显示，中间价报86650元/吨。",
+        )
+    )
+    assert futures.content == "Odaily星球日报讯 据 Mysteel 数据显示，中间价报 86650 元/吨。（金十）"
+
+    dateline_only = format_original(
+        DraftBrief(
+            title="美/日站上160关口",
+            content="金十数据12月1日讯，美元兑日元USD/JPY站上160。",
+        )
+    )
+    assert dateline_only.content == "Odaily星球日报讯 美元兑日元 USD/JPY 站上 160。（金十）"
+
+    matching_bracket_only = format_original(
+        DraftBrief(
+            title="俄国防部发布通报",
+            content="【俄国防部发布通报】俄罗斯国防部1日发布通报称相关目标遇袭。",
+        )
+    )
+    assert matching_bracket_only.content == "Odaily星球日报讯 俄罗斯国防部 1 日发布通报称相关目标遇袭。（金十）"
+
+    non_matching_bracket = format_original(
+        DraftBrief(
+            title="美联储宣布加息25个基点",
+            content="【快讯】美联储宣布加息25个基点，市场关注【后续指引】。",
+        )
+    )
+    assert non_matching_bracket.content == "Odaily星球日报讯 【快讯】美联储宣布加息 25 个基点，市场关注【后续指引】。（金十）"
+
+    missing_title = format_original(
+        DraftBrief(
+            title="",
+            content="【美联储会议纪要发布】金十数据12月31日讯，官员们维持鹰派立场。",
+        )
+    )
+    assert missing_title.title == "美联储会议纪要发布"
+    assert missing_title.content == "Odaily星球日报讯 官员们维持鹰派立场。（金十）"
+
+    already_prefixed = format_original(
+        DraftBrief(
+            title="美联储官员淡化11月非农负增长的信号意义",
+            content="Odaily星球日报讯 【美联储官员淡化 11 月非农负增长的信号意义】金十数据 12 月 31 日讯，美联储 12 月会议纪要显示，劳动力市场总体稳定。（金十）",
+        )
+    )
+    assert already_prefixed.content == "Odaily星球日报讯 美联储 12 月会议纪要显示，劳动力市场总体稳定。（金十）"
+
+    degenerate = format_original(
+        DraftBrief(
+            title="空正文保护",
+            content="【空正文保护】金十数据12月31日讯，（金十）",
+        )
+    )
+    assert degenerate.content == "Odaily星球日报讯 【空正文保护】金十数据 12 月 31 日讯，。（金十）"
