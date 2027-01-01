@@ -100,12 +100,12 @@ def extract_handles_from_json(obj: Any) -> list[str]:
 
 
 def find_handle_action_button(dlg: Any, handle_lc: str) -> dict[str, Any]:
-    """Locate the exact Add/Remove button for handle_lc inside dlg without relying on UserCell testid."""
+    """Locate the exact Add/Remove button for handle_lc inside dlg (EN/ZH UI compatible)."""
     return dlg.evaluate(
         """(el, target) => {
             const btns = Array.from(el.querySelectorAll('button')).filter(b => {
                 const t = (b.innerText || '').trim();
-                return /^(Add|Remove)$/i.test(t);
+                return /^(Add|Remove|添加|加入|移除|删除|新增)$/i.test(t);
             });
             const seenRows = [];
             for (const b of btns) {
@@ -118,10 +118,12 @@ def find_handle_action_button(dlg: Any, handle_lc: str) -> dict[str, Any]:
                 const text = (p.innerText || '').replace(/\\s+/g, ' ').trim();
                 const exactHref = links.includes('/' + target);
                 const exactAt = new RegExp('(^|\\\\s)@' + target + '(\\\\s|$)', 'i').test(text);
-                seenRows.push({btn: (b.innerText || '').trim(), links: links.slice(0, 3), text: text.slice(0, 80)});
+                const rawLabel = (b.innerText || '').trim();
+                seenRows.push({btn: rawLabel, links: links.slice(0, 3), text: text.slice(0, 80)});
                 if (exactHref && exactAt) {
                     const idx = Array.from(el.querySelectorAll('button')).indexOf(b);
-                    return {found: true, action: (b.innerText || '').trim().toLowerCase(), btnIndex: idx, rowText: text.slice(0, 100), totalActionBtns: btns.length};
+                    const isRemove = /^(remove|移除|删除)$/i.test(rawLabel);
+                    return {found: true, action: isRemove ? 'remove' : 'add', label: rawLabel, btnIndex: idx, rowText: text.slice(0, 100), totalActionBtns: btns.length};
                 }
             }
             return {found: false, totalActionBtns: btns.length, sampleRows: seenRows.slice(0, 5)};
@@ -131,8 +133,8 @@ def find_handle_action_button(dlg: Any, handle_lc: str) -> dict[str, Any]:
 
 
 def open_manage_members_dialog(page: Any, list_id: str) -> Any:
-    edit_btn = page.get_by_role("link", name=re.compile(r"Edit List", re.I)).or_(
-        page.get_by_role("button", name=re.compile(r"Edit List", re.I))
+    edit_btn = page.get_by_role("link", name=re.compile(r"Edit List|编辑列表|編輯列表", re.I)).or_(
+        page.get_by_role("button", name=re.compile(r"Edit List|编辑列表|編輯列表", re.I))
     )
     try:
         edit_btn.first.wait_for(state="visible", timeout=20000)
@@ -141,7 +143,7 @@ def open_manage_members_dialog(page: Any, list_id: str) -> Any:
     except Exception as exc:
         print(f"[x-list-sync] Edit List not visible ({type(exc).__name__}), url={page.url} title={page.title()!r}", flush=True)
         page.goto(f"https://x.com/i/lists/{list_id}/info", wait_until="domcontentloaded", timeout=30000)
-    mm = page.get_by_text(re.compile(r"Manage members", re.I))
+    mm = page.get_by_text(re.compile(r"Manage members|管理成员|管理成員", re.I))
     mm.first.wait_for(state="visible", timeout=15000)
     mm.first.click()
     print("[x-list-sync] clicked Manage members", flush=True)
@@ -369,12 +371,12 @@ def sync_one_slot(
                 )
                 return 0
 
-            sug_tab = dlg.get_by_role("tab", name=re.compile(r"Suggested", re.I))
+            sug_tab = dlg.get_by_role("tab", name=re.compile(r"Suggested|已推荐|推荐|推薦", re.I))
             if sug_tab.count() > 0:
                 sug_tab.first.click()
                 page.wait_for_timeout(1500)
 
-            search_input = dlg.locator('input[placeholder*="Search" i], input[type="search"]').first
+            search_input = dlg.locator('input[placeholder*="Search" i], input[placeholder*="搜索"], input[type="search"]').first
             search_input.wait_for(state="visible", timeout=10000)
 
             batch = to_add[:limit] if limit > 0 else to_add
