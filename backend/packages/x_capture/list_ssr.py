@@ -4,7 +4,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -80,20 +80,101 @@ def load_x_list_auth_env(path: Path | str) -> dict[str, str]:
     return out
 
 
-def load_x_list_member_handles(path: Path | str | None) -> set[str] | None:
-    """Load lowercased member handles from sync_state.json or a plain JSON list/dict.
+DEFAULT_X_LIST_AUTH_PREFIXES: tuple[str, ...] = ("HOTTOPIC_X_LIST", "X_CAPTURE_LIST", "X_LIST")
+DEFAULT_X_LIST_AUTH_KEY_GROUPS: tuple[tuple[str, str, str], ...] = (
+    ("HOTTOPIC_X_LIST_ID", "HOTTOPIC_X_LIST_AUTH_TOKEN", "HOTTOPIC_X_LIST_CT0"),
+    ("X_CAPTURE_LIST_ID", "X_CAPTURE_LIST_AUTH_TOKEN", "X_CAPTURE_LIST_CT0"),
+    ("X_LIST_ID", "X_AUTH_TOKEN", "X_CT0"),
+)
 
-    Returns None when no file is configured or the file does not exist (caller decides coverage policy).
+
+@dataclass(frozen=True, slots=True)
+class XListAuthSlot:
+    slot: str
+    list_id: str
+    auth_token: str
+    ct0: str
+
+
+def _pick_env_key(env_map: Mapping[str, str], keys: Sequence[str], suffix: str = "") -> str:
+    for base_key in keys:
+        val = str(env_map.get(f"{base_key}{suffix}") or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _resolve_key_groups(prefixes: Sequence[str]) -> tuple[tuple[str, str, str], ...]:
+    if tuple(prefixes) == DEFAULT_X_LIST_AUTH_PREFIXES:
+        return DEFAULT_X_LIST_AUTH_KEY_GROUPS
+    groups: list[tuple[str, str, str]] = []
+    for prefix in prefixes:
+        if prefix == "X_LIST":
+            groups.append(("X_LIST_ID", "X_AUTH_TOKEN", "X_CT0"))
+        else:
+            groups.append((f"{prefix}_ID", f"{prefix}_AUTH_TOKEN", f"{prefix}_CT0"))
+    return tuple(groups)
+
+
+def parse_x_list_auth_slots(
+    env_map: Mapping[str, str],
+    *,
+    prefixes: Sequence[str] = DEFAULT_X_LIST_AUTH_PREFIXES,
+) -> list[XListAuthSlot]:
+    """Parse numbered X List credential slots (e.g. X_LIST_ID_1..N), falling back to unnumbered keys."""
+    key_groups = _resolve_key_groups(prefixes)
+    id_keys = [group[0] for group in key_groups]
+    auth_keys = [group[1] for group in key_groups]
+    ct0_keys = [group[2] for group in key_groups]
+
+    slot_indices: set[int] = set()
+    escaped = "|".join(re.escape(k) for k in id_keys)
+    pattern = re.compile(rf"^(?:{escaped})_(\d+)$")
+    for key in env_map:
+        match = pattern.match(str(key).strip())
+        if match:
+            slot_indices.add(int(match.group(1)))
+
+    slots: list[XListAuthSlot] = []
+    if slot_indices:
+        for idx in sorted(slot_indices):
+            suffix = f"_{idx}"
+            list_id = _pick_env_key(env_map, id_keys, suffix)
+            auth_token = _pick_env_key(env_map, auth_keys, suffix)
+            ct0 = _pick_env_key(env_map, ct0_keys, suffix)
+            if list_id and auth_token and ct0:
+                slots.append(
+                    XListAuthSlot(
+                        slot=str(idx),
+                        list_id=list_id,
+                        auth_token=auth_token,
+                        ct0=ct0,
+                    )
+                )
+        return slots
+
+    list_id = _pick_env_key(env_map, id_keys)
+    auth_token = _pick_env_key(env_map, auth_keys)
+    ct0 = _pick_env_key(env_map, ct0_keys)
+    if list_id and auth_token and ct0:
+        slots.append(XListAuthSlot(slot="1", list_id=list_id, auth_token=auth_token, ct0=ct0))
+    return slots
+
+
+def load_x_list_member_handles_with_list_id(path: Path | str | None) -> tuple[str | None, set[str] | None]:
+    """Load (list_id, lowercased member handles) from sync_state.json or a plain JSON list/dict.
+
+    Returns (None, None) when no file is configured, the file does not exist, or JSON parsing fails.
     """
     if path is None:
-        return None
+        return None, None
     file_path = Path(path)
     if not file_path.exists():
-        return None
+        return None, None
     try:
         payload = json.loads(file_path.read_text(encoding="utf-8"))
     except Exception:
-        return None
+        return None, None
 
     handles: set[str] = set()
     if isinstance(payload, list):
@@ -101,9 +182,10 @@ def load_x_list_member_handles(path: Path | str | None) -> set[str] | None:
             handle = _clean_handle(item.get("username") if isinstance(item, dict) else item).lower()
             if handle:
                 handles.add(handle)
-        return handles
+        return None, handles
 
     if isinstance(payload, dict):
+        list_id = str(payload.get("list_id") or "").strip() or None
         for key in ("members", "existing_members", "added", "skipped_existing"):
             values = payload.get(key)
             if isinstance(values, list):
@@ -111,9 +193,18 @@ def load_x_list_member_handles(path: Path | str | None) -> set[str] | None:
                     handle = _clean_handle(item.get("username") if isinstance(item, dict) else item).lower()
                     if handle:
                         handles.add(handle)
-        return handles
+        return list_id, handles
 
-    return None
+    return None, None
+
+
+def load_x_list_member_handles(path: Path | str | None) -> set[str] | None:
+    """Load lowercased member handles from sync_state.json or a plain JSON list/dict.
+
+    Returns None when no file is configured or the file does not exist (caller decides coverage policy).
+    """
+    _list_id, handles = load_x_list_member_handles_with_list_id(path)
+    return handles
 
 
 def _unwrap_tweet_node(node: Any) -> dict[str, Any] | None:
@@ -336,6 +427,7 @@ def normalize_ssr_tweet_to_fxtwitter(
         "replies": _int(counts.get("reply_count") or legacy.get("reply_count")),
         "reposts": _int(counts.get("retweet_count") or legacy.get("retweet_count")),
         "retweets": _int(counts.get("retweet_count") or legacy.get("retweet_count")),
+        "quotes": _int(counts.get("quote_count") or legacy.get("quote_count")),
         "likes": _int(counts.get("favorite_count") or legacy.get("favorite_count")),
         "bookmarks": _int(counts.get("bookmark_count") or legacy.get("bookmark_count")),
         "views": _int(views.get("count")),
@@ -669,11 +761,13 @@ class XListSSRClient:
         connect_timeout_seconds: float = 5.0,
         user_agent: str = DEFAULT_X_WEB_USER_AGENT,
         circuit: XListCircuitBreaker | None = None,
+        slot_suffix: str = "",
     ) -> None:
         self.list_id = str(list_id).strip()
         self._auth_token = str(auth_token).strip()
         self._ct0 = str(ct0).strip()
         self.auth_env_file = Path(auth_env_file) if auth_env_file else None
+        self.slot_suffix = str(slot_suffix or "").strip()
         self._auth_env_mtime: float | None = self._current_env_mtime()
         self.timeout_seconds = max(2.0, float(timeout_seconds))
         self.connect_timeout_seconds = max(1.0, float(connect_timeout_seconds))
@@ -705,9 +799,17 @@ class XListSSRClient:
         if mtime is None or mtime == self._auth_env_mtime:
             return False
         data = load_x_list_auth_env(self.auth_env_file)
-        new_list_id = str(data.get("X_CAPTURE_LIST_ID") or data.get("X_LIST_ID") or "").strip()
-        new_auth = str(data.get("X_CAPTURE_LIST_AUTH_TOKEN") or data.get("X_AUTH_TOKEN") or "").strip()
-        new_ct0 = str(data.get("X_CAPTURE_LIST_CT0") or data.get("X_CT0") or "").strip()
+        if self.slot_suffix:
+            id_keys = [group[0] for group in DEFAULT_X_LIST_AUTH_KEY_GROUPS]
+            auth_keys = [group[1] for group in DEFAULT_X_LIST_AUTH_KEY_GROUPS]
+            ct0_keys = [group[2] for group in DEFAULT_X_LIST_AUTH_KEY_GROUPS]
+            new_list_id = _pick_env_key(data, id_keys, self.slot_suffix)
+            new_auth = _pick_env_key(data, auth_keys, self.slot_suffix)
+            new_ct0 = _pick_env_key(data, ct0_keys, self.slot_suffix)
+        else:
+            new_list_id = str(data.get("X_CAPTURE_LIST_ID") or data.get("X_LIST_ID") or "").strip()
+            new_auth = str(data.get("X_CAPTURE_LIST_AUTH_TOKEN") or data.get("X_AUTH_TOKEN") or "").strip()
+            new_ct0 = str(data.get("X_CAPTURE_LIST_CT0") or data.get("X_CT0") or "").strip()
         if not (new_list_id and new_auth and new_ct0):
             return False
         with self._cred_lock:

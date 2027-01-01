@@ -1818,19 +1818,91 @@ class HotTopicPostgresRepository:
             (now, now, lower),
         )
 
-    def due_accounts(self, *, at: datetime | str, limit: int | None = None) -> list[dict[str, Any]]:
+    def due_accounts(
+        self,
+        *,
+        at: datetime | str,
+        limit: int | None = None,
+        exclude_accounts: Iterable[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        excluded = sorted({str(item).strip().lower() for item in (exclude_accounts or ()) if str(item).strip()})
         sql = (
             "SELECT * FROM hottopic_accounts WHERE status='followed' AND "
             "(hot_topic_enabled OR market_sentiment_enabled OR (%s AND project_promotion_enabled) "
             "OR (%s AND investment_leads_enabled)) "
-            "AND (next_due_at IS NULL OR next_due_at<=%s) ORDER BY next_due_at NULLS FIRST,screen_name_lower"
+            "AND (next_due_at IS NULL OR next_due_at<=%s)"
         )
         params: tuple[Any, ...] = (module_active("project_promotion"), module_active("investment_leads"), _utc_datetime(at))
+        if excluded:
+            sql += " AND NOT (screen_name_lower = ANY(%s))"
+            params += (excluded,)
+        sql += " ORDER BY next_due_at NULLS FIRST,screen_name_lower"
         if limit is not None:
             sql += " LIMIT %s"
             params += (max(1, limit),)
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
             return [dict(row) for row in connection.execute(sql, params).fetchall()]
+
+    def active_collectible_accounts(self) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT screen_name,screen_name_lower,display_name,protected FROM hottopic_accounts "
+            "WHERE status='followed' AND "
+            "(hot_topic_enabled OR market_sentiment_enabled OR (%s AND project_promotion_enabled) "
+            "OR (%s AND investment_leads_enabled)) "
+            "ORDER BY screen_name_lower"
+        )
+        params: tuple[Any, ...] = (module_active("project_promotion"), module_active("investment_leads"))
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            return [dict(row) for row in connection.execute(sql, params).fetchall()]
+
+    def recent_inbox_tweet_ids(self, *, limit: int = 20000) -> list[str]:
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            rows = connection.execute(
+                "SELECT tweet_id FROM hottopic_inbox ORDER BY collected_at DESC LIMIT %s",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [str(row["tweet_id"]) for row in rows]
+
+    def touch_list_covered_accounts(
+        self,
+        account_lowers: Iterable[str],
+        *,
+        now: datetime | str,
+        poll_delay_seconds: float,
+    ) -> int:
+        handles = sorted({str(item).strip().lower() for item in account_lowers if str(item).strip()})
+        if not handles:
+            return 0
+        now_value = _utc_datetime(now)
+        next_due = now_value + timedelta(seconds=max(1.0, float(poll_delay_seconds)))
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                cursor = connection.execute(
+                    "UPDATE hottopic_accounts SET next_due_at=%s,last_polled_at=%s,last_success_at=%s,"
+                    "last_error=NULL,consecutive_failures=0,consecutive_not_found=0,updated_at=%s "
+                    "WHERE screen_name_lower = ANY(%s) AND status='followed'",
+                    (next_due, now_value, now_value, now_value, handles),
+                )
+                return int(cursor.rowcount or 0)
+
+    def release_accounts_to_fxtwitter(
+        self,
+        account_lowers: Iterable[str],
+        *,
+        now: datetime | str,
+    ) -> int:
+        handles = sorted({str(item).strip().lower() for item in account_lowers if str(item).strip()})
+        if not handles:
+            return 0
+        now_value = _utc_datetime(now)
+        with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:
+            with connection.transaction():
+                cursor = connection.execute(
+                    "UPDATE hottopic_accounts SET next_due_at=LEAST(COALESCE(next_due_at,%s),%s),updated_at=%s "
+                    "WHERE screen_name_lower = ANY(%s) AND status='followed'",
+                    (now_value, now_value, now_value, handles),
+                )
+                return int(cursor.rowcount or 0)
 
     def pending_inbox(self, *, limit: int) -> list[dict[str, Any]]:
         with connect_postgres(schema=self.schema, application_name=self.application_name, settings=self.settings) as connection:

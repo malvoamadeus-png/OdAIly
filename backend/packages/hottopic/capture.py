@@ -373,6 +373,10 @@ def is_pure_repost(account: str, item: dict[str, Any]) -> bool:
 
 def reply_target(item: dict[str, Any]) -> str | None:
     replying_to = item.get("replying_to")
+    if isinstance(replying_to, dict):
+        target = str(replying_to.get("status") or replying_to.get("id") or replying_to.get("screen_name") or "").strip()
+        if target:
+            return target
     if isinstance(replying_to, str) and replying_to.strip():
         return replying_to.strip()
     if isinstance(replying_to, list) and replying_to:

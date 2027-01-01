@@ -63,6 +63,7 @@ from .yesterday_hot_discussion import YesterdayHotDiscussion
 from .postgres_repository import HotTopicPostgresRepository
 from .postgres_event_tracking import PostgresEventTrackingRepository
 from .collector_spool import CollectorSpool, SpoolFullError, SpoolRecordTooLarge
+from .x_list import HotTopicXListManager, build_hottopic_x_list_manager_from_env
 
 
 POLL_INTERVAL_SECONDS = 600
@@ -360,6 +361,7 @@ class HotTopicService:
         semantic_reviewer: Any | None = None,
         postgres_repository: HotTopicPostgresRepository | None = None,
         load_retrieval_cache: bool = True,
+        x_list_manager: HotTopicXListManager | None = None,
     ) -> None:
         paths = get_paths()
         if postgres_repository is None and load_storage_settings().backend == "postgres":
@@ -369,6 +371,7 @@ class HotTopicService:
         self.path = database_path or paths.runtime_dir / "hottopic.sqlite"
         self.workers = max(1, workers)
         self.postgres_repository = postgres_repository
+        self.x_list_manager = x_list_manager if x_list_manager is not None else build_hottopic_x_list_manager_from_env()
         self.collector_spool = None
         if self.postgres_repository is not None:
             spool_directory = Path(os.getenv("ODAILY_COLLECT_SPOOL_DIR") or "/data/OdAIly/collector-spool")
@@ -573,6 +576,8 @@ class HotTopicService:
 
     def close(self) -> None:
         close_capture_helpers()
+        if self.x_list_manager is not None:
+            self.x_list_manager.close()
         if self.ai_review is not None:
             self.ai_review.close()
         self.investment_lead_queries.close()
@@ -1430,9 +1435,15 @@ class HotTopicService:
         database: sqlite3.Connection | None = None,
         *,
         limit: int | None = None,
+        exclude_accounts: set[str] | None = None,
     ) -> list[AccountRow]:
+        excluded = {item.strip().lower() for item in (exclude_accounts or set()) if item and item.strip()}
         if self.postgres_repository is not None and database is None:
-            rows = self.postgres_repository.due_accounts(at=utc_now(), limit=limit)
+            rows = self.postgres_repository.due_accounts(
+                at=utc_now(),
+                limit=limit,
+                exclude_accounts=excluded or None,
+            )
             return [AccountRow(
                 screen_name=row["screen_name"], name=row.get("display_name") or "", description="",
                 followers_count=0, statuses_count=0, protected=bool(row.get("protected")),
@@ -1440,19 +1451,174 @@ class HotTopicService:
             ) for row in rows]
         db = database if database is not None else self.db
         query = (
-            "SELECT screen_name,display_name,protected FROM hottopic_accounts "
+            "SELECT screen_name,screen_name_lower,display_name,protected FROM hottopic_accounts "
             "WHERE status='followed' AND (hot_topic_enabled=1 OR market_sentiment_enabled=1 OR "
             "(? AND project_promotion_enabled=1) OR (? AND investment_leads_enabled=1)) "
             "AND (next_due_at IS NULL OR next_due_at<=?) "
             "ORDER BY COALESCE(next_due_at,''),screen_name_lower"
         )
         parameters: tuple[Any, ...] = (module_active("project_promotion"), module_active("investment_leads"), iso(utc_now()))
-        if limit is not None:
+        if limit is not None and not excluded:
             query += " LIMIT ?"
             parameters += (max(1, limit),)
         rows = db.execute(query, parameters).fetchall()
-        return [AccountRow(screen_name=row["screen_name"], name=row["display_name"], description="", followers_count=0,
-                           statuses_count=0, protected=bool(row["protected"]), url=f"https://x.com/{row['screen_name']}") for row in rows]
+        result: list[AccountRow] = []
+        for row in rows:
+            if excluded and str(row["screen_name_lower"]).lower() in excluded:
+                continue
+            result.append(AccountRow(
+                screen_name=row["screen_name"], name=row["display_name"], description="",
+                followers_count=0, statuses_count=0, protected=bool(row["protected"]),
+                url=f"https://x.com/{row['screen_name']}",
+            ))
+            if limit is not None and len(result) >= max(1, limit):
+                break
+        return result
+
+    @_serialized
+    def _active_collectible_accounts(self, database: sqlite3.Connection | None = None) -> dict[str, AccountRow]:
+        if self.postgres_repository is not None and database is None:
+            rows = self.postgres_repository.active_collectible_accounts()
+            return {
+                str(row["screen_name_lower"]).lower(): AccountRow(
+                    screen_name=row["screen_name"], name=row.get("display_name") or "", description="",
+                    followers_count=0, statuses_count=0, protected=bool(row.get("protected")),
+                    url=f"https://x.com/{row['screen_name']}",
+                )
+                for row in rows
+            }
+        db = database if database is not None else self.db
+        rows = db.execute(
+            "SELECT screen_name,screen_name_lower,display_name,protected FROM hottopic_accounts "
+            "WHERE status='followed' AND (hot_topic_enabled=1 OR market_sentiment_enabled=1 OR "
+            "(? AND project_promotion_enabled=1) OR (? AND investment_leads_enabled=1)) "
+            "ORDER BY screen_name_lower",
+            (module_active("project_promotion"), module_active("investment_leads")),
+        ).fetchall()
+        return {
+            str(row["screen_name_lower"]).lower(): AccountRow(
+                screen_name=row["screen_name"], name=row["display_name"], description="",
+                followers_count=0, statuses_count=0, protected=bool(row["protected"]),
+                url=f"https://x.com/{row['screen_name']}",
+            )
+            for row in rows
+        }
+
+    @_serialized
+    def _recent_inbox_tweet_ids(self, *, limit: int = 20000, database: sqlite3.Connection | None = None) -> list[str]:
+        if self.postgres_repository is not None and database is None:
+            return self.postgres_repository.recent_inbox_tweet_ids(limit=limit)
+        db = database if database is not None else self.db
+        rows = db.execute(
+            "SELECT tweet_id FROM hottopic_inbox ORDER BY collected_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    @_serialized
+    def _touch_list_covered_accounts(
+        self,
+        account_lowers: list[str],
+        *,
+        now: str,
+        database: sqlite3.Connection | None = None,
+    ) -> int:
+        if not account_lowers:
+            return 0
+        if self.postgres_repository is not None and database is None:
+            return self.postgres_repository.touch_list_covered_accounts(
+                account_lowers, now=now, poll_delay_seconds=float(POLL_INTERVAL_SECONDS),
+            )
+        db = database if database is not None else self.db
+        next_due = iso(datetime.fromisoformat(now) + timedelta(seconds=POLL_INTERVAL_SECONDS))
+        touched = 0
+        with db:
+            for start in range(0, len(account_lowers), 400):
+                chunk = account_lowers[start : start + 400]
+                marks = ",".join("?" for _ in chunk)
+                cursor = db.execute(
+                    f"UPDATE hottopic_accounts SET next_due_at=?,last_polled_at=?,last_success_at=?,"
+                    f"last_error=NULL,consecutive_failures=0,consecutive_not_found=0,updated_at=? "
+                    f"WHERE screen_name_lower IN ({marks}) AND status='followed'",
+                    [next_due, now, now, now, *chunk],
+                )
+                touched += int(cursor.rowcount or 0)
+        return touched
+
+    @_serialized
+    def _release_accounts_to_fxtwitter(
+        self,
+        account_lowers: list[str],
+        *,
+        now: str,
+        database: sqlite3.Connection | None = None,
+    ) -> int:
+        if not account_lowers:
+            return 0
+        if self.postgres_repository is not None and database is None:
+            return self.postgres_repository.release_accounts_to_fxtwitter(account_lowers, now=now)
+        db = database if database is not None else self.db
+        released = 0
+        with db:
+            for start in range(0, len(account_lowers), 400):
+                chunk = account_lowers[start : start + 400]
+                marks = ",".join("?" for _ in chunk)
+                cursor = db.execute(
+                    f"UPDATE hottopic_accounts SET next_due_at=MIN(COALESCE(next_due_at,?),?),updated_at=? "
+                    f"WHERE screen_name_lower IN ({marks}) AND status='followed'",
+                    [now, now, now, *chunk],
+                )
+                released += int(cursor.rowcount or 0)
+        return released
+
+    def _persist_list_account_items(
+        self,
+        account: AccountRow,
+        items: list[ContentItem],
+        at: str,
+        *,
+        database: sqlite3.Connection | None = None,
+    ) -> int:
+        if self.postgres_repository is not None and self.collector_spool is not None:
+            reservation = self.collector_spool.reserve()
+            if reservation is None:
+                raise SpoolFullError("collector spool is full; cannot persist X List items")
+            record = {
+                "spool_id": f"{account.screen_name.lower()}:xlist:{at}:{uuid.uuid4().hex}",
+                "account": account.screen_name.lower(),
+                "items": [asdict(item) for item in items],
+                "error": None,
+                "at": at,
+            }
+            self.collector_spool.append_reserved_retrying(reservation, record, attempts=8, delay_seconds=0.1)
+            return self._replay_collector_spool()
+        return self._store_poll(account, items, None, at, database=database)
+
+    def poll_x_lists_once(
+        self,
+        *,
+        force_all: bool = False,
+        database: sqlite3.Connection | None = None,
+    ) -> dict[str, int]:
+        if self.x_list_manager is None:
+            return {"slots_polled": 0, "slots_ok": 0, "slots_failed": 0, "polled": 0, "accepted": 0, "new_tweets": 0}
+        self.x_list_manager.preload_seen(lambda: self._recent_inbox_tweet_ids(database=database))
+        cutoff = datetime.fromisoformat(self.deployment_started_at(database))
+        return self.x_list_manager.poll_due_slots(
+            active_accounts_loader=lambda: self._active_collectible_accounts(database=database),
+            deployment_started_at=cutoff,
+            persist_account_items=lambda account, items, at: self._persist_list_account_items(
+                account, items, at, database=database,
+            ),
+            touch_covered_accounts=lambda handles, at: self._touch_list_covered_accounts(
+                handles, now=at, database=database,
+            ),
+            release_to_fxtwitter=lambda handles, at: self._release_accounts_to_fxtwitter(
+                handles, now=at, database=database,
+            ),
+            log_event=lambda kind, detail: self.event(kind, detail, database=database),
+            force_all=force_all,
+        )
 
     def _scan_event_account(self, account: AccountRow, cutoff: datetime) -> tuple[list[ContentItem], Any, dict[str, Any] | None]:
         items, latest, error = scan_account(
@@ -1498,10 +1664,11 @@ class HotTopicService:
         database: sqlite3.Connection | None = None,
         *,
         limit: int | None = None,
+        exclude_accounts: set[str] | None = None,
     ) -> dict[str, int]:
         self._replay_collector_spool()
         db = database if database is not None else self.db
-        accounts = self._due_accounts(db, limit=limit)
+        accounts = self._due_accounts(db, limit=limit, exclude_accounts=exclude_accounts)
         if not accounts:
             return {"polled": 0, "accepted": 0, "errors": 0}
 
@@ -1674,7 +1841,18 @@ class HotTopicService:
         event_before = self._advance_event_tracking(poll_accounts=True)
         if inline_visible_merge_scan:
             self.scan_visible_topic_merges()
-        accounts = self._due_accounts() if collect_baseline_accounts else []
+        list_polling = {"polled": 0, "accepted": 0}
+        if collect_baseline_accounts and self.x_list_manager is not None:
+            list_polling = self.poll_x_lists_once(force_all=True)
+        covered_accounts: set[str] | None = (
+            self.x_list_manager.healthy_covered_accounts()
+            if (collect_baseline_accounts and self.x_list_manager is not None)
+            else set()
+        )
+        if not collect_baseline_accounts or covered_accounts is None:
+            accounts = []
+        else:
+            accounts = self._due_accounts(exclude_accounts=covered_accounts)
         if not accounts:
             self.aggregate(inline_visible_merge_scan=inline_visible_merge_scan)
             yesterday_hot_discussion = self.yesterday_hot_discussion.run_if_due()
@@ -1683,14 +1861,14 @@ class HotTopicService:
             self.process_account_cleanup_jobs()
             self.maintain()
             return {
-                "polled": 0,
-                "accepted": 0,
+                "polled": int(list_polling["polled"]),
+                "accepted": int(list_polling["accepted"]),
                 "analyzed": analyzed,
                 "event_accepted": int(event_before["polling"]["accepted"]) + int(event_after["polling"]["accepted"]),
                 "yesterday_hot_discussion": yesterday_hot_discussion.status if yesterday_hot_discussion else "not_due",
                 "ai_review": ai_review,
             }
-        polling = self.poll_due_accounts_once()
+        polling = self.poll_due_accounts_once(exclude_accounts=covered_accounts)
         self.aggregate(inline_visible_merge_scan=inline_visible_merge_scan)
         yesterday_hot_discussion = self.yesterday_hot_discussion.run_if_due()
         event_after = self._advance_event_tracking(poll_accounts=True)
@@ -1698,8 +1876,8 @@ class HotTopicService:
         self.process_account_cleanup_jobs()
         self.maintain()
         return {
-            "polled": polling["polled"],
-            "accepted": polling["accepted"],
+            "polled": int(list_polling["polled"]) + polling["polled"],
+            "accepted": int(list_polling["accepted"]) + polling["accepted"],
             "analyzed": analyzed,
             "event_accepted": int(event_before["polling"]["accepted"]) + int(event_after["polling"]["accepted"]),
             "yesterday_hot_discussion": yesterday_hot_discussion.status if yesterday_hot_discussion else "not_due",
@@ -2888,7 +3066,7 @@ class HotTopicService:
     def health(self) -> dict[str, Any]:
         if self.postgres_repository is not None:
             counts = self.postgres_repository.topic_health_counts()
-            return {
+            payload: dict[str, Any] = {
                 "deploymentStartedAt": self.deployment_started_at(),
                 "accounts": counts["accounts"], "inboxPending": counts["inboxPending"],
                 "topics": counts["topics"], "databasePath": "postgresql",
@@ -2908,13 +3086,16 @@ class HotTopicService:
                     "failedRecordIds": [row.get("spool_id") for row in self.collector_spool.failed_records()] if self.collector_spool else [],
                 },
             }
+            if self.x_list_manager is not None:
+                payload["xList"] = self.x_list_manager.health_snapshot()
+            return payload
         counts = self.db.execute(
             "SELECT COUNT(*) total,SUM(status='followed') followed,SUM(status='unfollowed') unfollowed,SUM(status='blacklisted') blacklisted,"
             "SUM(last_error IS NOT NULL AND last_error NOT LIKE '%HTTP Error 404%' "
             "AND last_error NOT LIKE '%\"kind\": \"not_found\"%') errors FROM hottopic_accounts"
         ).fetchone()
         topic_counts = self.db.execute("SELECT matching_status,COUNT(*) FROM topics GROUP BY matching_status").fetchall()
-        return {"deploymentStartedAt": self.deployment_started_at(), "accounts": dict(counts),
+        payload = {"deploymentStartedAt": self.deployment_started_at(), "accounts": dict(counts),
                 "inboxPending": self.db.execute("SELECT COUNT(*) FROM hottopic_inbox WHERE processed_at IS NULL").fetchone()[0],
                 "topics": dict(topic_counts), "databasePath": str(self.path),
                 "candidateResolverEnabled": bool(self.aggregator.resolver),
@@ -2926,6 +3107,9 @@ class HotTopicService:
                 "topicMergeReviewPending": int(bool(self.aggregator.visible_merge_scan_due(utc_now()) or self.db.execute(
                     "SELECT pending_new_visible OR next_retry_at IS NOT NULL FROM topic_merge_scan_state WHERE singleton_key='global'"
                 ).fetchone()[0]))}
+        if self.x_list_manager is not None:
+            payload["xList"] = self.x_list_manager.health_snapshot()
+        return payload
 
     @_serialized
     def dashboard(self) -> dict[str, Any]:
@@ -3593,7 +3777,19 @@ def run_worker(*, database_path: Path | None = None, seed_path: Path | None = No
             try:
                 while not stop_collector.is_set():
                     try:
-                        result = service.poll_due_accounts_once(database, limit=service.workers * 2)
+                        covered = (
+                            service.x_list_manager.healthy_covered_accounts()
+                            if service.x_list_manager is not None
+                            else set()
+                        )
+                        if covered is None:
+                            stop_collector.wait(2)
+                            continue
+                        result = service.poll_due_accounts_once(
+                            database,
+                            limit=service.workers * 2,
+                            exclude_accounts=covered,
+                        )
                     except Exception as exc:
                         try:
                             detail = {"error": f"{type(exc).__name__}: {exc}"}
@@ -3606,6 +3802,31 @@ def run_worker(*, database_path: Path | None = None, seed_path: Path | None = No
                         stop_collector.wait(2)
                     else:
                         stop_collector.wait(0.05 if result["polled"] else 2)
+            finally:
+                if database is not None:
+                    database.close()
+
+        def x_list_loop() -> None:
+            manager = service.x_list_manager
+            if manager is None:
+                return
+            database = None if service.postgres_repository is not None else open_worker_database(service.path)
+            try:
+                while not stop_collector.is_set():
+                    try:
+                        service.poll_x_lists_once(force_all=False, database=database)
+                    except Exception as exc:
+                        try:
+                            detail = {"error": f"{type(exc).__name__}: {exc}"}
+                            if database is None:
+                                service.event("x_list_loop_error", detail)
+                            else:
+                                service.event("x_list_loop_error", detail, database=database)
+                        except Exception as log_exc:
+                            print(f"HotTopic X List loop error: {exc}; log error: {log_exc}", flush=True)
+                        stop_collector.wait(5)
+                        continue
+                    stop_collector.wait(manager.seconds_until_next_due())
             finally:
                 if database is not None:
                     database.close()
@@ -3656,6 +3877,15 @@ def run_worker(*, database_path: Path | None = None, seed_path: Path | None = No
         auditor_thread = threading.Thread(target=audit_loop, name="x-agent-account-audit", daemon=True)
         discovery_thread = threading.Thread(target=source_discovery_loop, name="hotspot-source-discovery", daemon=True)
         extra_threads: list[threading.Thread] = []
+        if service.x_list_manager is not None:
+            slot_desc = ",".join(f"{s.slot}:{s.client.list_id}" for s in service.x_list_manager.slots)
+            print(
+                f"[odaily] hottopic x-list-ssr enabled slots={slot_desc} "
+                f"interval={service.x_list_manager.poll_interval_seconds:.1f}s+"
+                f"[0,{service.x_list_manager.poll_jitter_seconds:.1f}]s",
+                flush=True,
+            )
+            extra_threads.append(threading.Thread(target=x_list_loop, name="hottopic-x-list", daemon=True))
         use_bg_slow_path = service.postgres_repository is not None
         if use_bg_slow_path:
             if service.aggregator is not None and not service.aggregator.inline_semantic_review:
