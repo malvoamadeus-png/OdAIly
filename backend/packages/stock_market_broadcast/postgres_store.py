@@ -83,6 +83,7 @@ class PostgresStockMarketStore:
                 for alert in alerts:
                     primary=alert.members[0];details={'members':[{'symbol':m.instrument.symbol,'asset_name':m.instrument.asset_name,'changes':{w:str(v) for w,v in m.changes.items()},'current_price':str(m.current_price),'observed_at':datetime.fromtimestamp(m.observed_at,UTC).isoformat()} for m in alert.members]}
                     if alert.headline_diagnostics is not None:details['headline']=alert.headline_diagnostics
+                    if alert.news_diagnostics is not None:details['news']=alert.news_diagnostics
                     row=c.execute("""INSERT INTO trigger_events(event_key,symbol,market,"window",tier,direction,change_percent,current_price,title,content,status,observed_at,created_at,updated_at,details_json) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'publishing',%s,%s,%s,%s) ON CONFLICT(event_key) DO NOTHING RETURNING event_key""",(alert.event_key,primary.instrument.symbol,alert.market,primary.primary_window,alert.tier,alert.direction,str(primary.change_pct),str(primary.current_price),alert.title,alert.content,max(m.observed_at for m in alert.members),now,now,json.dumps(details,ensure_ascii=False))).fetchone()
                     if row:claimed.append(alert)
                 status='partial_error' if errors else ('baseline' if startup_baseline else 'ok')
@@ -91,6 +92,19 @@ class PostgresStockMarketStore:
         return claimed
     def mark_event(self,event_key:str,*,status:str,error:str|None,now:int):
         with connect_postgres(schema='stock',application_name='odaily-stock-market') as c:c.execute('UPDATE trigger_events SET status=%s,error=%s,updated_at=%s WHERE event_key=%s',(status,error[:1000] if error else None,now,event_key))
+    def recent_enriched_news(self,symbol:str,*,since:int,limit:int=5)->list[dict[str,Any]]:
+        with connect_postgres(schema='stock',application_name='odaily-stock-market') as c:
+            rows=c.execute("SELECT created_at,details_json FROM trigger_events WHERE symbol=%s AND created_at>=%s AND status IN ('published','backend_created','publishing') ORDER BY created_at DESC,id DESC LIMIT 20",(symbol,since)).fetchall()
+        results:list[dict[str,Any]]=[]
+        for r in rows:
+            details=r['details_json'];details=json.loads(details) if isinstance(details,str) else details
+            news=details.get('news') if isinstance(details,dict) else None
+            if not isinstance(news,dict) or news.get('status')!='enriched':continue
+            news_text=str(news.get('news_text') or '').strip()
+            if not news_text:continue
+            results.append({'created_at':int(r['created_at']),'news_text':news_text,'event_date':str(news.get('event_date') or '').strip()})
+            if len(results)>=limit:break
+        return results
     def dashboard(self)->dict[str,Any]:
         with connect_postgres(schema='stock',application_name='odaily-stock-market-dashboard') as c:
             instruments=c.execute('SELECT * FROM instruments WHERE active ORDER BY symbol').fetchall();snap=c.execute('SELECT payload FROM broadcast_state WHERE id=1').fetchone();events=c.execute('SELECT * FROM trigger_events ORDER BY created_at DESC,id DESC LIMIT 100').fetchall();settings={str(r['key']):str(r['value']) for r in c.execute('SELECT * FROM settings').fetchall()}
@@ -104,7 +118,7 @@ class PostgresStockMarketStore:
         recent=[]
         for r in events:
             details=r['details_json'];details=json.loads(details) if isinstance(details,str) else details
-            recent.append({'members':details.get('members',[]),'headline':details.get('headline'),'id':int(r['id']),'symbol':r['symbol'],'market':r['market'],'window':r['window'],'tier':r['tier'],'direction':r['direction'],'change_percent':r['change_percent'],'current_price':r['current_price'],'title':r['title'],'content':r['content'],'status':r['status'],'error':r['error'],'observed_at':_iso(r['observed_at']),'created_at':_iso(r['created_at'])})
+            recent.append({'members':details.get('members',[]),'headline':details.get('headline'),'news':details.get('news'),'id':int(r['id']),'symbol':r['symbol'],'market':r['market'],'window':r['window'],'tier':r['tier'],'direction':r['direction'],'change_percent':r['change_percent'],'current_price':r['current_price'],'title':r['title'],'content':r['content'],'status':r['status'],'error':r['error'],'observed_at':_iso(r['observed_at']),'created_at':_iso(r['created_at'])})
         return {'poll_interval_seconds':int(settings.get('poll_interval_seconds','30')),'instrument_refresh_seconds':int(settings.get('instrument_refresh_seconds','3600')),'aggregation_seconds':AGGREGATION_SECONDS,'followup_seconds':FOLLOWUP_SECONDS,'price_lock_seconds':PRICE_LOCK_SECONDS,'price_step_percent':str(PRICE_STEP_PERCENT),'pending_groups':[{'market':g.market,'direction':g.direction,'due_at':_iso(g.due_at),'next_at':_iso(g.next_at),'assets':[s.removesuffix('USDT') for s in sorted(g.pending)]} for g in state.groups.values() if g.pending],'contract_count':len(contracts),'contracts':contracts,'recent_events':recent,'last_cycle_at':_iso(int(settings.get('last_cycle_at','0') or 0)),'last_cycle_status':settings.get('last_cycle_status','not_started'),'last_cycle_error':settings.get('last_cycle_error') or None,'last_discovery_at':_iso(int(settings.get('last_discovery_at','0') or 0)),'last_discovery_error':settings.get('last_discovery_error') or None,'generated_at':_iso(int(time.time()))}
 
 def _iso(timestamp:int|None)->str|None:return datetime.fromtimestamp(timestamp,UTC).isoformat() if timestamp is not None else None

@@ -291,6 +291,8 @@ class StockMarketStore:
                 } for member in alert.members]}
                 if alert.headline_diagnostics is not None:
                     details["headline"] = alert.headline_diagnostics
+                if alert.news_diagnostics is not None:
+                    details["news"] = alert.news_diagnostics
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO trigger_events(
@@ -347,6 +349,40 @@ class StockMarketStore:
                 (status, error[:1000] if error else None, now, event_key),
             )
 
+    def recent_enriched_news(
+        self, symbol: str, *, since: int, limit: int = 5
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT created_at,details_json FROM trigger_events
+                WHERE symbol=? AND created_at>=?
+                    AND status IN ('published','backend_created','publishing')
+                ORDER BY created_at DESC,id DESC LIMIT 20
+                """,
+                (symbol, since),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                details = json.loads(row["details_json"])
+            except (TypeError, ValueError):
+                continue
+            news = details.get("news") if isinstance(details, dict) else None
+            if not isinstance(news, dict) or news.get("status") != "enriched":
+                continue
+            news_text = str(news.get("news_text") or "").strip()
+            if not news_text:
+                continue
+            results.append({
+                "created_at": int(row["created_at"]),
+                "news_text": news_text,
+                "event_date": str(news.get("event_date") or "").strip(),
+            })
+            if len(results) >= limit:
+                break
+        return results
+
     def dashboard(self) -> dict[str, Any]:
         with self._connect() as conn:
             instruments = conn.execute(
@@ -388,6 +424,7 @@ class StockMarketStore:
             {
                 "members": details.get("members", []),
                 "headline": details.get("headline"),
+                "news": details.get("news"),
                 "id": int(row["id"]),
                 "symbol": str(row["symbol"]),
                 "market": str(row["market"]),

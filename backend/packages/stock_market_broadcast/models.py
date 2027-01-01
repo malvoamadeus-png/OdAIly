@@ -122,3 +122,4 @@ class StockAlert:
     content: str
     broad: bool = False
     headline_diagnostics: dict[str, object] | None = None
+    news_diagnostics: dict[str, object] | None = None

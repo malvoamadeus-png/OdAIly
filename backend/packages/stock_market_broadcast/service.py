@@ -13,6 +13,7 @@ from packages.publisher import PushClient, PushResult
 from .aggregation import advance_broadcast
 from .client import BinanceStockMarketClient
 from .models import StockInstrument, StockQuote, Window
+from .news_enricher import StockNewsEnricher
 from .settings import StockMarketSettings
 from .store import StockMarketStore
 from .theme_classifier import StockThemeClassifier
@@ -27,6 +28,7 @@ class StockMarketBroadcastService:
         client: BinanceStockMarketClient | None = None,
         push_client: PushClient | None = None,
         theme_classifier: StockThemeClassifier | None = None,
+        news_enricher: StockNewsEnricher | None = None,
         feed_writer: LocalEditorPluginFeedWriter | None = None,
     ) -> None:
         self.settings = settings
@@ -45,6 +47,9 @@ class StockMarketBroadcastService:
         self.theme_classifier = theme_classifier
         if self.theme_classifier is None and settings.theme_classification_enabled:
             self.theme_classifier = StockThemeClassifier.from_environment()
+        self.news_enricher = news_enricher
+        if self.news_enricher is None and settings.news_enrichment_enabled:
+            self.news_enricher = StockNewsEnricher.from_environment()
         self.feed_writer = feed_writer or LocalEditorPluginFeedWriter()
         self._startup_baseline_pending = True
         self._startup_discovery_pending = True
@@ -117,33 +122,90 @@ class StockMarketBroadcastService:
         )
         classified_alerts = []
         for alert in alerts:
-            if alert.market != "us" or len(alert.members) < 2:
-                classified_alerts.append(alert)
+            if alert.market == "us" and len(alert.members) >= 2:
+                if self.theme_classifier is None:
+                    diagnostics = {
+                        "status": "fallback",
+                        "concepts": [],
+                        "unclassified_symbols": [],
+                        "fallback_reason": (
+                            "classifier_disabled"
+                            if not self.settings.theme_classification_enabled
+                            else "classifier_unavailable"
+                        ),
+                    }
+                    classified_alerts.append(replace(alert, headline_diagnostics=diagnostics))
+                    continue
+                headline = self.theme_classifier.generate_title(
+                    members=alert.members,
+                    direction=alert.direction,
+                    broad=alert.broad,
+                    fallback_title=alert.title,
+                )
+                classified_alerts.append(replace(
+                    alert,
+                    title=headline.title,
+                    headline_diagnostics=headline.diagnostics(),
+                ))
                 continue
-            if self.theme_classifier is None:
-                diagnostics = {
-                    "status": "fallback",
-                    "concepts": [],
-                    "unclassified_symbols": [],
-                    "fallback_reason": (
-                        "classifier_disabled"
-                        if not self.settings.theme_classification_enabled
-                        else "classifier_unavailable"
-                    ),
-                }
-                classified_alerts.append(replace(alert, headline_diagnostics=diagnostics))
+
+            if alert.market == "us" and alert.tier == "live" and len(alert.members) == 1:
+                if self.news_enricher is None:
+                    classified_alerts.append(replace(
+                        alert,
+                        news_diagnostics={
+                            "status": "fallback",
+                            "event_scope": "none",
+                            "reason": (
+                                "enricher_disabled"
+                                if not self.settings.news_enrichment_enabled
+                                else "enricher_unavailable"
+                            ),
+                        },
+                    ))
+                    continue
+                member = alert.members[0]
+                try:
+                    recent_news = self.store.recent_enriched_news(
+                        member.instrument.symbol,
+                        since=now - 24 * 3600,
+                        limit=5,
+                    )
+                except Exception as exc:
+                    print(
+                        f"[stock-market] recent news lookup failed symbol={member.instrument.symbol} "
+                        f"error={type(exc).__name__} detail={exc}"
+                    )
+                    recent_news = []
+                try:
+                    enrichment = self.news_enricher.enrich(
+                        member=member,
+                        title=alert.title,
+                        base_content=alert.content,
+                        now=now,
+                        recent_news=recent_news,
+                    )
+                    classified_alerts.append(replace(
+                        alert,
+                        content=enrichment.content,
+                        news_diagnostics=enrichment.diagnostics(),
+                    ))
+                except Exception as exc:
+                    print(
+                        f"[stock-market] news enrichment unexpected error symbol={member.instrument.symbol} "
+                        f"error={type(exc).__name__} detail={exc}"
+                    )
+                    classified_alerts.append(replace(
+                        alert,
+                        news_diagnostics={
+                            "status": "fallback",
+                            "event_scope": "none",
+                            "reason": "unexpected_error",
+                        },
+                    ))
                 continue
-            headline = self.theme_classifier.generate_title(
-                members=alert.members,
-                direction=alert.direction,
-                broad=alert.broad,
-                fallback_title=alert.title,
-            )
-            classified_alerts.append(replace(
-                alert,
-                title=headline.title,
-                headline_diagnostics=headline.diagnostics(),
-            ))
+
+            classified_alerts.append(alert)
         alerts = classified_alerts
         baseline_cycle = bool(valid_quotes) and baseline_count == len(valid_quotes)
         claimed = self.store.record_cycle(

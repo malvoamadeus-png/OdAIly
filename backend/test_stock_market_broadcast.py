@@ -17,7 +17,12 @@ from packages.stock_market_broadcast.state_machine import (
     ONE_HOUR_RECOVERY_SECONDS, PRICE_LOCK_SECONDS, RESUME_GATE_SECONDS, state_from_dict,
 )
 from packages.stock_market_broadcast.store import StockMarketStore
-from packages.stock_market_broadcast.theme_classifier import StockThemeClassifier, load_instrument_knowledge
+from packages.stock_market_broadcast.news_enricher import StockNewsEnricher, sanitize_news_text
+from packages.stock_market_broadcast.theme_classifier import (
+    InstrumentKnowledge,
+    StockThemeClassifier,
+    load_instrument_knowledge,
+)
 
 
 def _exchange_symbol(
@@ -66,16 +71,24 @@ def _member(symbol: str, change: str) -> AlertMember:
 def test_instrument_knowledge_covers_current_us_symbols_and_marks_unknown_profiles() -> None:
     knowledge = load_instrument_knowledge()
 
-    assert len(knowledge) == 176
+    assert len(knowledge) == 190
     assert knowledge["AGPU"].company_name == "Axe Compute Inc."
     assert {"计算服务", "财库管理"} <= set(knowledge["AGPU"].business_tags)
     assert knowledge["AGPU"].verified is True
+    assert knowledge["ANT"].company_name == "Anthropic"
+    assert knowledge["ANT"].verified is True
+    assert knowledge["BBX"].company_name == "BlackBerry Limited"
+    assert knowledge["BBX"].exchange_ticker == "NYSE:BB"
+    assert knowledge["BBX"].verified is True
     assert knowledge["BOT"].company_name == "RoboStrategy, Inc."
     assert {"机器人产业投资", "Physical AI", "机器人公司投资"} <= set(knowledge["BOT"].business_tags)
     assert knowledge["BOT"].verified is True
     assert knowledge["FWDI"].company_name == "Forward Industries, Inc."
     assert {"加密财库", "Solana", "SOL财库策略"} <= set(knowledge["FWDI"].business_tags)
     assert knowledge["FWDI"].verified is True
+    assert knowledge["LYTE"].company_name == "Roundhill Photonics & Optics ETF"
+    assert knowledge["LYTE"].exchange_ticker == "Cboe:LYTE"
+    assert knowledge["LYTE"].verified is True
     assert knowledge["MU"].company_name == "Micron Technology"
     assert {"DRAM", "NAND", "存储芯片"} <= set(knowledge["MU"].business_tags)
     assert knowledge["INTC"].verified is True
@@ -90,13 +103,19 @@ def test_instrument_knowledge_covers_current_us_symbols_and_marks_unknown_profil
     assert knowledge["DRAM"].company_name == "Roundhill Memory ETF"
     assert {"存储ETF", "存储芯片", "DRAM", "NAND", "HBM"} <= set(knowledge["DRAM"].business_tags)
     assert knowledge["DRAM"].verified is True
+    assert knowledge["QNTX"].company_name == "Quantinuum Inc."
+    assert knowledge["QNTX"].exchange_ticker == "NASDAQ:QNT"
+    assert knowledge["QNTX"].verified is True
+    assert knowledge["USDEX"].company_name == "StablecoinX Inc."
+    assert knowledge["USDEX"].exchange_ticker == "NASDAQ:USDE"
+    assert knowledge["USDEX"].verified is True
     assert knowledge["ZCSH"].company_name == "Zcash ETF"
     assert {"Zcash ETF", "Zcash", "加密资产敞口"} <= set(knowledge["ZCSH"].business_tags)
     assert knowledge["ZCSH"].verified is True
     assert {
         symbol for symbol, profile in knowledge.items()
         if not profile.verified or not profile.business_tags
-    } == {"BBX", "LYTE", "QNTX", "USDEX"}
+    } == set()
 
 
 def test_headline_generation_uses_business_knowledge_and_generates_single_concept_title() -> None:
@@ -184,16 +203,18 @@ def test_repeated_concept_with_singleton_group_does_not_require_majority_coverag
                 {"symbol": "GOOGL", "confidence": 0.94},
             ]},
         ],
-        "unclassified_symbols": ["DRAM", "BBX", "BOT"],
+        "unclassified_symbols": ["DRAM", "UNVER1", "BOT"],
     })
+    knowledge = dict(load_instrument_knowledge())
+    knowledge["UNVER1"] = InstrumentKnowledge(company_name=None, business_tags=(), verified=False)
     classifier = StockThemeClassifier(
-        client=_FakeTextGenerationClient(response), model="test-model",
+        client=_FakeTextGenerationClient(response), model="test-model", knowledge=knowledge,
     )
 
     result = classifier.generate_title(
         members=(
             _member("AAPL", "-12"), _member("GOOGL", "-11"), _member("AMD", "-10"),
-            _member("DRAM", "-9"), _member("BBX", "-8"), _member("BOT", "-7"),
+            _member("DRAM", "-9"), _member("UNVER1", "-8"), _member("BOT", "-7"),
         ),
         direction="down",
         broad=False,
@@ -202,7 +223,7 @@ def test_repeated_concept_with_singleton_group_does_not_require_majority_coverag
 
     assert result.title == "美股多类股票下跌，包括消费科技概念、芯片设计概念"
     assert [concept.label for concept in result.concepts] == ["消费科技", "芯片设计"]
-    assert result.unclassified_symbols == ("BBX", "BOT", "DRAM")
+    assert result.unclassified_symbols == ("BOT", "DRAM", "UNVER1")
 
 
 def test_all_singleton_concepts_use_top_two_stock_title() -> None:
@@ -264,38 +285,44 @@ def test_unverified_symbol_cannot_be_classified_from_its_code_alone() -> None:
     response = json.dumps({
         "title": "CPU架构概念美股普涨",
         "concepts": [{"label": "CPU架构", "members": [{"symbol": "ARM", "confidence": 0.99}]}],
-        "unclassified_symbols": ["BBX"],
+        "unclassified_symbols": ["UNVER1"],
     })
     client = _FakeTextGenerationClient(response)
-    classifier = StockThemeClassifier(client=client, model="test-model")
+    knowledge = dict(load_instrument_knowledge())
+    knowledge["UNVER1"] = InstrumentKnowledge(company_name=None, business_tags=(), verified=False)
+    classifier = StockThemeClassifier(client=client, model="test-model", knowledge=knowledge)
 
     result = classifier.generate_title(
-        members=(_member("ARM", "9.8"), _member("BBX", "9.4")),
+        members=(_member("ARM", "9.8"), _member("UNVER1", "9.4")),
         direction="up",
         broad=True,
-        fallback_title="多只美股上涨，ARM上涨10%、BBX上涨9%",
+        fallback_title="多只美股上涨，ARM上涨10%、UNVER1上涨9%",
     )
 
-    assert result.title == "多只美股上涨，ARM上涨10%、BBX上涨9%"
+    assert result.title == "多只美股上涨，ARM上涨10%、UNVER1上涨9%"
     assert result.fallback_reason == "no_repeated_concept"
     assert result.concepts[0].symbols == ("ARM",)
-    assert result.unclassified_symbols == ("BBX",)
+    assert result.unclassified_symbols == ("UNVER1",)
     prompt = str(client.calls[0]["prompt"])
-    assert '"symbol":"BBX","company_name":null,"business_tags":[],"knowledge_verified":false' in prompt
+    assert '"symbol":"UNVER1","company_name":null,"business_tags":[],"knowledge_verified":false' in prompt
 
 
 def test_unverified_symbols_without_any_profile_use_generic_title_without_model_call() -> None:
     client = _FakeTextGenerationClient("should not be requested")
-    classifier = StockThemeClassifier(client=client, model="test-model")
+    knowledge = {
+        "UNVER1": InstrumentKnowledge(company_name=None, business_tags=(), verified=False),
+        "UNVER2": InstrumentKnowledge(company_name=None, business_tags=(), verified=False),
+    }
+    classifier = StockThemeClassifier(client=client, model="test-model", knowledge=knowledge)
 
     result = classifier.generate_title(
-        members=(_member("BBX", "9.4"), _member("LYTE", "8.2")),
+        members=(_member("UNVER1", "9.4"), _member("UNVER2", "8.2")),
         direction="up",
         broad=True,
-        fallback_title="多只美股上涨，BBX上涨9%、LYTE上涨8%",
+        fallback_title="多只美股上涨，UNVER1上涨9%、UNVER2上涨8%",
     )
 
-    assert result.title == "多只美股上涨，BBX上涨9%、LYTE上涨8%"
+    assert result.title == "多只美股上涨，UNVER1上涨9%、UNVER2上涨8%"
     assert result.fallback_reason == "knowledge_missing"
     assert result.unclassified_symbols == ()
     assert client.calls == []
@@ -308,23 +335,25 @@ def test_model_cannot_assign_unverified_symbol_to_a_concept() -> None:
             "label": "存储芯片",
             "members": [
                 {"symbol": "MU", "confidence": 0.99},
-                {"symbol": "BBX", "confidence": 0.99},
+                {"symbol": "UNVER1", "confidence": 0.99},
             ],
         }],
         "unclassified_symbols": ["WDC", "SNDK"],
     })
+    knowledge = dict(load_instrument_knowledge())
+    knowledge["UNVER1"] = InstrumentKnowledge(company_name=None, business_tags=(), verified=False)
     classifier = StockThemeClassifier(
-        client=_FakeTextGenerationClient(response), model="test-model",
+        client=_FakeTextGenerationClient(response), model="test-model", knowledge=knowledge,
     )
 
     result = classifier.generate_title(
-        members=(_member("MU", "10"), _member("BBX", "9"), _member("WDC", "8"), _member("SNDK", "7")),
+        members=(_member("MU", "10"), _member("UNVER1", "9"), _member("WDC", "8"), _member("SNDK", "7")),
         direction="up",
         broad=True,
-        fallback_title="多只美股上涨，MU上涨10%、BBX上涨9%",
+        fallback_title="多只美股上涨，MU上涨10%、UNVER1上涨9%",
     )
 
-    assert result.title == "多只美股上涨，MU上涨10%、BBX上涨9%"
+    assert result.title == "多只美股上涨，MU上涨10%、UNVER1上涨9%"
     assert result.fallback_reason == "invalid_response"
     assert result.unclassified_symbols == ()
 
@@ -575,9 +604,9 @@ def test_discovery_includes_stock_markets_but_filters_leveraged_etfs() -> None:
             *[
                 _exchange_symbol(f"{symbol}USDT", "EQUITY")
                 for symbol in (
-                    "INTW", "KORU", "MSTU", "MUU", "MVLL", "NVDL", "RAM",
-                    "SKDD", "SKUU", "SNXX", "SQQQ", "SOXL", "SOXS", "STXX",
-                    "TBT", "TMF", "TQQQ", "TSLL", "TZA", "UVXY",
+                    "AMDL", "ANDD", "ANUU", "DAMD", "INTW", "KORU", "MSTU", "MUU", "MVLL",
+                    "NVD", "NVDL", "RAM", "SKDD", "SKUU", "SNXX", "SQQQ", "SOXL", "SOXS",
+                    "STXX", "TBT", "TMF", "TQQQ", "TSLL", "TZA", "UVXY",
                 )
             ],
             _exchange_symbol("0700USDT", "HK_EQUITY"),
@@ -1390,3 +1419,276 @@ def test_state_from_dict_tolerates_legacy_lock_without_crossed_tier():
         "groups": {},
     })
     assert restored.assets["MSTRUSDT"].locks["up"].crossed_tier is None
+
+
+def _fake_search_payload(
+    body: dict[str, object],
+    *,
+    sources: list[str] | None = None,
+    include_search_call: bool = True,
+) -> dict[str, object]:
+    output: list[dict[str, object]] = []
+    if include_search_call:
+        output.append({
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"sources": [{"url": url} for url in (sources or [])]},
+        })
+    output.append({
+        "type": "message",
+        "content": [{
+            "type": "output_text",
+            "text": json.dumps(body, ensure_ascii=False),
+            "annotations": [],
+        }],
+    })
+    return {"output": output}
+
+
+class _RecordingPushClient:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def push(self, **kwargs: object) -> PushResult:
+        self.calls.append(kwargs)
+        return PushResult(ok=True)
+
+
+def test_sanitize_news_text_strips_markdown_links_urls_and_lead_phrases() -> None:
+    raw = (
+        "消息面上，GoPro于12月31日宣布推迟股东特别会议至2月18日。"
+        "([stocktitan.net](https://www.stocktitan.net/news/GPRO/demo?utm_source=openai)) "
+        "详见 https://example.com/a"
+    )
+    assert sanitize_news_text(raw) == "GoPro于12月31日宣布推迟股东特别会议至2月18日。 详见"
+
+
+def test_news_enricher_formats_single_stock_news_without_prefix_or_links() -> None:
+    captured_prompts: list[str] = []
+
+    def _search(prompt: str) -> dict[str, object]:
+        captured_prompts.append(prompt)
+        return _fake_search_payload(
+            {
+                "has_news": True,
+                "news_text": (
+                    "消息面上，GoPro于12月31日宣布将Starman Optical收购案股东特别会议推迟至2月18日。"
+                    "([stocktitan.net](https://www.stocktitan.net/news/GPRO/123?utm_source=openai))"
+                ),
+                "event_date": "2026-12-31",
+                "event_scope": "company",
+                "reason_if_empty": "",
+            },
+            sources=["https://www.sec.gov/example", "https://www.stocktitan.net/news/GPRO/123"],
+        )
+
+    enricher = StockNewsEnricher(search_fn=_search, model="gpt-6.1-terra")
+    result = enricher.enrich(
+        member=_member("GPRO", "-14.5"),
+        title="GPRO 24小时下跌14.5%",
+        base_content="Odaily星球日报讯 据 MSX.COM 数据，GPRO 24 小时下跌 14.5%，现报 100 USDT。",
+        now=1_798_754_262,
+    )
+
+    assert result.status == "enriched"
+    assert result.event_scope == "company"
+    assert result.event_date == "2026-12-31"
+    assert len(result.sources) == 2
+    assert "http" not in result.content
+    assert "消息面上" not in result.content
+    lines = result.content.splitlines()
+    assert len(lines) == 2
+    assert lines[0] == "Odaily星球日报讯 据 MSX.COM 数据，GPRO 24 小时下跌 14.5%，现报 100 USDT。"
+    assert "GoPro" in lines[1] and "2 月 18 日" in lines[1]
+    assert captured_prompts and "GPRO" in captured_prompts[0]
+
+
+def test_news_enricher_includes_exchange_ticker_mapping_and_allows_empty() -> None:
+    prompts: list[str] = []
+
+    def _search(prompt: str) -> dict[str, object]:
+        prompts.append(prompt)
+        return _fake_search_payload({
+            "has_news": False,
+            "news_text": "",
+            "event_date": "",
+            "event_scope": "none",
+            "reason_if_empty": "no recent major news",
+        })
+
+    enricher = StockNewsEnricher(search_fn=_search, model="gpt-6.1-terra")
+    base = "Odaily星球日报讯 据 MSX.COM 数据，BBX 24 小时上涨 11.2%，现报 14.3 USDT。"
+    res_bbx = enricher.enrich(
+        member=_member("BBX", "11.2"),
+        title="BBX 24小时上涨11.2%",
+        base_content=base,
+        now=1_798_754_262,
+    )
+    assert res_bbx.status == "empty"
+    assert res_bbx.content == base
+    assert "Binance 合约代码 BBX 对应美股 NYSE:BB" in prompts[0]
+
+    enricher.enrich(
+        member=_member("USDEX", "10.5"),
+        title="USDEX 24小时上涨10.5%",
+        base_content=base,
+        now=1_798_754_262,
+    )
+    assert "Binance 合约代码 USDEX 对应美股 NASDAQ:USDE" in prompts[1]
+
+
+def test_news_enricher_handles_errors_missing_search_call_and_unverified_symbol() -> None:
+    base = "Odaily星球日报讯 据 MSX.COM 数据，GPRO 24 小时下跌 14.5%，现报 100 USDT。"
+
+    def _fail(_prompt: str) -> dict[str, object]:
+        raise TimeoutError("timed out")
+
+    r_err = StockNewsEnricher(search_fn=_fail, model="gpt-6.1-terra").enrich(
+        member=_member("GPRO", "-14.5"), title="t", base_content=base, now=1_798_754_262,
+    )
+    assert r_err.status == "fallback" and r_err.reason == "search_error" and r_err.content == base
+
+    r_no_call = StockNewsEnricher(
+        search_fn=lambda _p: _fake_search_payload(
+            {"has_news": True, "news_text": "足够长度的测试新闻内容描述。", "event_date": "", "event_scope": "company", "reason_if_empty": ""},
+            include_search_call=False,
+        ),
+        model="gpt-6.1-terra",
+    ).enrich(member=_member("GPRO", "-14.5"), title="t", base_content=base, now=1_798_754_262)
+    assert r_no_call.status == "fallback" and r_no_call.reason == "no_web_search_call" and r_no_call.content == base
+
+    called = False
+
+    def _spy(_prompt: str) -> dict[str, object]:
+        nonlocal called
+        called = True
+        return {}
+
+    r_unknown = StockNewsEnricher(search_fn=_spy, model="gpt-6.1-terra").enrich(
+        member=_member("UNVER1", "11.0"), title="t", base_content=base, now=1_798_754_262,
+    )
+    assert r_unknown.status == "fallback" and r_unknown.reason == "knowledge_missing" and not called
+
+
+def test_store_recent_enriched_news_and_service_scope_and_dedup(tmp_path: Path, monkeypatch) -> None:
+    store = StockMarketStore(tmp_path / "news.sqlite")
+    store.initialize()
+    now = 1_798_754_262
+
+    # Seed one enriched alert within 24h, one old (>24h), and one empty alert.
+    store.record_cycle(
+        quotes={}, changes_1h={}, state=BroadcastState(),
+        alerts=[
+            StockAlert(
+                event_key="old:1", market="us", tier="live", direction="down",
+                members=(_member("GPRO", "-11.0"),), title="old", content="old",
+                news_diagnostics={"status": "enriched", "news_text": "超过24小时的旧新闻内容。", "event_date": "2026-12-29"},
+            ),
+        ],
+        errors={}, now=now - 25 * 3600, startup_baseline=False,
+    )
+    store.mark_event("old:1", status="published", error=None, now=now - 25 * 3600)
+    store.record_cycle(
+        quotes={}, changes_1h={}, state=BroadcastState(),
+        alerts=[
+            StockAlert(
+                event_key="recent:1", market="us", tier="live", direction="down",
+                members=(_member("GPRO", "-10.5"),), title="recent", content="recent",
+                news_diagnostics={"status": "enriched", "news_text": "GoPro推迟收购股东特别会议至2月18日。", "event_date": "2026-12-31"},
+            ),
+            StockAlert(
+                event_key="empty:1", market="us", tier="live", direction="down",
+                members=(_member("GPRO", "-12.0"),), title="empty", content="empty",
+                news_diagnostics={"status": "empty", "event_scope": "none", "reason": "no_news"},
+            ),
+        ],
+        errors={}, now=now - 3600, startup_baseline=False,
+    )
+    store.mark_event("recent:1", status="published", error=None, now=now - 3600)
+    store.mark_event("empty:1", status="published", error=None, now=now - 3600)
+
+    recent = store.recent_enriched_news("GPROUSDT", since=now - 24 * 3600)
+    assert len(recent) == 1
+    assert recent[0]["news_text"] == "GoPro推迟收购股东特别会议至2月18日。"
+    assert store.dashboard()["recent_events"][0]["news"] is not None
+
+    # Verify service only enriches single US live (10%) alerts and passes recent_news for dedup.
+    instruments = [
+        StockInstrument("GPROUSDT", "us", 3),
+        StockInstrument("DJTUSDT", "us", 3),
+        StockInstrument("0700USDT", "hk", 2),
+    ]
+    quotes = {
+        "GPROUSDT": StockQuote("GPROUSDT", Decimal("0.60"), Decimal("-15.0"), now),
+        "DJTUSDT": StockQuote("DJTUSDT", Decimal("1.60"), Decimal("-6.0"), now),
+        "0700USDT": StockQuote("0700USDT", Decimal("400"), Decimal("-12.0"), now),
+    }
+    captured_prompts: list[str] = []
+
+    def _search(prompt: str) -> dict[str, object]:
+        captured_prompts.append(prompt)
+        return _fake_search_payload({
+            "has_news": True,
+            "news_text": "GoPro披露已与富国银行修订循环信贷协议。",
+            "event_date": "2026-12-31",
+            "event_scope": "company",
+            "reason_if_empty": "",
+        })
+
+    alerts = [
+        StockAlert(
+            event_key="us:live:single", market="us", tier="live", direction="down",
+            members=(AlertMember(instruments[0], {"24h": Decimal("-15.0")}, Decimal("0.60"), now),),
+            title="GPRO 24小时下跌15.0%",
+            content="Odaily星球日报讯 据 MSX.COM 数据，GPRO 24 小时下跌 15.0%，现报 0.6 USDT。",
+        ),
+        StockAlert(
+            event_key="us:backend:single", market="us", tier="backend", direction="down",
+            members=(AlertMember(instruments[1], {"24h": Decimal("-6.0")}, Decimal("1.60"), now),),
+            title="DJT 24小时下跌6.0%",
+            content="Odaily星球日报讯 据 MSX.COM 数据，DJT 24 小时下跌 6.0%，现报 1.6 USDT。",
+        ),
+        StockAlert(
+            event_key="hk:live:single", market="hk", tier="live", direction="down",
+            members=(AlertMember(instruments[2], {"24h": Decimal("-12.0")}, Decimal("400"), now),),
+            title="腾讯 24小时下跌12.0%",
+            content="Odaily星球日报讯 据行情数据，腾讯 24 小时下跌 12.0%，现报 400 USDT。",
+        ),
+    ]
+    monkeypatch.setattr(
+        "packages.stock_market_broadcast.service.advance_broadcast",
+        lambda *_args, **_kwargs: (alerts, 0),
+    )
+
+    class _NoopFeedWriter:
+        def upsert_stock_market_breadth(self, **_kwargs: object) -> None:
+            return None
+
+    push_client = _RecordingPushClient()
+    service = StockMarketBroadcastService(
+        settings=StockMarketSettings(
+            database_path=tmp_path / "news.sqlite",
+            binance_api_base="https://fapi.binance.com",
+            push_endpoint="http://127.0.0.1/push",
+            request_timeout_seconds=5.0,
+            theme_classification_enabled=False,
+            news_enrichment_enabled=True,
+        ),
+        store=store,
+        push_client=push_client,  # type: ignore[arg-type]
+        news_enricher=StockNewsEnricher(search_fn=_search, model="gpt-6.1-terra"),
+        feed_writer=_NoopFeedWriter(),  # type: ignore[arg-type]
+    )
+    service._process_quotes(instruments, quotes, now=now, started=time.monotonic())
+
+    assert len(captured_prompts) == 1
+    assert "GoPro推迟收购股东特别会议至2月18日。" in captured_prompts[0]
+    pushed_by_key = {call["idempotency_key"]: call for call in push_client.calls}
+    gpro_push = pushed_by_key["stock-market:us:live:single"]
+    assert gpro_push["is_publish"] is True
+    assert gpro_push["is_push"] is False
+    assert gpro_push["title"] == "GPRO 24小时下跌15.0%"
+    assert "富国银行修订循环信贷协议" in str(gpro_push["content"])
+    assert pushed_by_key["stock-market:us:backend:single"]["content"] == alerts[1].content
+    assert pushed_by_key["stock-market:hk:live:single"]["content"] == alerts[2].content
+

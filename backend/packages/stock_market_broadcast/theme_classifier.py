@@ -75,6 +75,7 @@ class InstrumentKnowledge:
     company_name: str | None
     business_tags: tuple[str, ...]
     verified: bool
+    exchange_ticker: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,8 +131,11 @@ def load_instrument_knowledge() -> dict[str, InstrumentKnowledge]:
         company_name = raw.get("company_name")
         tags = raw.get("business_tags")
         verified = raw.get("verified")
+        exchange_ticker = raw.get("exchange_ticker")
         if company_name is not None and (not isinstance(company_name, str) or not company_name.strip()):
             raise ValueError(f"stock market company name is invalid for {symbol}")
+        if exchange_ticker is not None and (not isinstance(exchange_ticker, str) or not exchange_ticker.strip()):
+            raise ValueError(f"stock market exchange ticker is invalid for {symbol}")
         if (
             not isinstance(tags, list)
             or any(not isinstance(tag, str) or not tag.strip() for tag in tags)
@@ -144,6 +148,7 @@ def load_instrument_knowledge() -> dict[str, InstrumentKnowledge]:
             company_name=company_name.strip() if isinstance(company_name, str) else None,
             business_tags=tuple(tag.strip() for tag in tags),
             verified=verified,
+            exchange_ticker=exchange_ticker.strip() if isinstance(exchange_ticker, str) else None,
         )
     return knowledge
 

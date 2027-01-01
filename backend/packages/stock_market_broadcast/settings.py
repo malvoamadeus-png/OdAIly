@@ -16,6 +16,7 @@ class StockMarketSettings:
     push_endpoint: str
     request_timeout_seconds: float
     theme_classification_enabled: bool = False
+    news_enrichment_enabled: bool = True
     poll_interval_seconds: int = 30
     instrument_refresh_seconds: int = 3600
     quote_max_age_seconds: int = 90
@@ -34,6 +35,10 @@ def load_stock_market_settings() -> StockMarketSettings:
         request_timeout_seconds=max(1.0, float(os.getenv("STOCK_MARKET_REQUEST_TIMEOUT_SECONDS") or 8)),
         theme_classification_enabled=(
             (os.getenv("STOCK_MARKET_THEME_CLASSIFICATION_ENABLED") or "true").strip().lower()
+            not in {"0", "false", "no", "off"}
+        ),
+        news_enrichment_enabled=(
+            (os.getenv("STOCK_MARKET_NEWS_ENRICHMENT_ENABLED") or "true").strip().lower()
             not in {"0", "false", "no", "off"}
         ),
     )

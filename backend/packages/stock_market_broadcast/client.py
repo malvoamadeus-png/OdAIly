@@ -19,9 +19,9 @@ EQUITY_TYPES: dict[str, Market] = {
 }
 
 LEVERAGED_ETF_SYMBOLS = {
-    "INTW", "KORU", "MSTU", "MUU", "MVLL", "NVDL", "RAM",
-    "SKDD", "SKUU", "SNXX", "SQQQ", "SOXL", "SOXS", "STXX",
-    "TBT", "TMF", "TQQQ", "TSLL", "TZA", "UVXY",
+    "AMDL", "ANDD", "ANUU", "DAMD", "INTW", "KORU", "MSTU", "MUU", "MVLL",
+    "NVD", "NVDL", "RAM", "SKDD", "SKUU", "SNXX", "SQQQ", "SOXL", "SOXS",
+    "STXX", "TBT", "TMF", "TQQQ", "TSLL", "TZA", "UVXY",
 }
 
 
