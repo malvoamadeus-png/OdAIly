@@ -163,21 +163,49 @@ def export_hottopic_split(slots: list[str], state_dir: Path) -> int:
         rows = conn.execute(
             "SELECT screen_name, screen_name_lower, cumulative_content_count "
             "FROM hottopic.hottopic_accounts "
-            "WHERE status='followed' AND hot_topic_enabled=true "
+            "WHERE status='followed' AND (hot_topic_enabled=true OR market_sentiment_enabled=true) "
             "ORDER BY cumulative_content_count DESC, screen_name_lower ASC"
         ).fetchall()
 
+    # Preserve existing slot assignments so already-synced members never migrate between lists.
+    assigned_slot: dict[str, str] = {}
+    for slot in slots:
+        state_path = state_dir / f"sync_state_{slot}.json"
+        if not state_path.exists():
+            continue
+        try:
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for key in ("existing_members", "added", "skipped_existing"):
+            for item in payload.get(key) or []:
+                handle = str(item.get("username") if isinstance(item, dict) else item).strip().lstrip("@").lower()
+                if handle and handle not in assigned_slot:
+                    assigned_slot[handle] = slot
+
     state_dir.mkdir(parents=True, exist_ok=True)
     buckets: dict[str, list[dict[str, Any]]] = {slot: [] for slot in slots}
-    for idx, (screen_name, screen_name_lower, content_count) in enumerate(rows):
-        slot = slots[idx % len(slots)]
-        buckets[slot].append(
-            {
-                "username": str(screen_name).strip(),
-                "username_lower": str(screen_name_lower).strip().lower(),
-                "cumulative_content_count": int(content_count or 0),
-            }
-        )
+    unassigned: list[dict[str, Any]] = []
+    preserved = 0
+    for screen_name, screen_name_lower, content_count in rows:
+        entry = {
+            "username": str(screen_name).strip(),
+            "username_lower": str(screen_name_lower).strip().lower(),
+            "cumulative_content_count": int(content_count or 0),
+        }
+        prev_slot = assigned_slot.get(entry["username_lower"])
+        if prev_slot is not None and prev_slot in buckets:
+            buckets[prev_slot].append(entry)
+            preserved += 1
+        else:
+            unassigned.append(entry)
+
+    for entry in unassigned:
+        # Assign to the slot with the fewest targets (tie-break by slot order).
+        target_slot = min(slots, key=lambda s: (len(buckets[s]), slots.index(s)))
+        buckets[target_slot].append(entry)
 
     summary: dict[str, int] = {}
     for slot in slots:
@@ -192,6 +220,8 @@ def export_hottopic_split(slots: list[str], state_dir: Path) -> int:
             {
                 "exported_at_cst": now_cst(),
                 "total": len(rows),
+                "preserved": preserved,
+                "newly_assigned": len(unassigned),
                 "slots": summary,
                 "state_dir": str(state_dir),
             },
